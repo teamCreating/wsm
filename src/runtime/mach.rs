@@ -1,6 +1,7 @@
 //! ARM64 Mach traps and MIG request/reply layouts. The fast traps and the
 //! corresponding MIG routines always operate on the same session objects.
 use super::*;
+use crate::vm::VmRegion;
 mod iokit;
 pub(super) use iokit::IoKit;
 
@@ -21,6 +22,14 @@ const MAP_MEM_VM_COPY: u32 = 0x200000;
 const MAP_MEM_NAMED_CREATE: u32 = 0x20000;
 const MAP_MEM_PURGABLE: u32 = 0x40000;
 const VM_PROT_IS_MASK: u32 = 0x40;
+const VM_REGION_BASIC_INFO_64: u32 = 9;
+const VM_REGION_BASIC_INFO: u32 = 10;
+const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+const VM_INHERIT_DEFAULT: u32 = 1;
+const VM_REGION_SUBMAP_SHORT: usize = 12;
+const VM_REGION_SUBMAP_V0: usize = 16;
+const VM_REGION_SUBMAP_V1: usize = 17;
+const VM_REGION_SUBMAP_V2: usize = 19;
 
 fn word(buf: &[u8], n: usize) -> u32 {
     u32::from_le_bytes(buf[n..n + 4].try_into().unwrap())
@@ -313,7 +322,7 @@ fn request_size(id: u32, send_size: u32) -> usize {
         // mach_port_set_attributes carries a variable array. A receiver
         // option has zero words, whereas a queue limit has one.
         3218 if send_size == 44 => 44,
-        3218 | 3616 | 3802 | 4801 => 48,
+        3218 | 3616 | 3802 | 4801 | 4815 | 4816 => 48,
         3410 | 3214 | 3242 | 3801 | 4800 => 52,
         3803 | 4802 | 617206 => 56,
         3213 => 60,
@@ -336,6 +345,8 @@ enum Reply {
     Info(Vec<u32>),
     Address(u64),
     Remap(u64, u32, u32),
+    Region(VmRegion),
+    RegionRecurse(VmRegion, usize),
     MemoryEntry(u32, u64),
     Port(u32, u8),
     Ports([u32; 3]),
@@ -351,6 +362,7 @@ impl Reply {
             Reply::Port(..)
                 | Reply::Ports(_)
                 | Reply::NoExceptionHandlers
+                | Reply::Region(_)
                 | Reply::MemoryEntry(..)
                 | Reply::Open(_)
                 | Reply::Properties(..)
@@ -385,6 +397,32 @@ impl Reply {
             }
             data.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
             data.extend_from_slice(&0u32.to_le_bytes());
+        } else if let Self::Region(region) = self {
+            // mach_vm_region returns a complex reply even when object_name
+            // is MACH_PORT_NULL. The descriptor conveys no actual right.
+            data.extend(1u32.to_le_bytes());
+            data.extend(MACH_PORT_NULL.to_le_bytes());
+            data.extend([
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                MACH_MSG_TYPE_MOVE_SEND,
+                MACH_MSG_PORT_DESCRIPTOR,
+            ]);
+            data.extend([0, 0, 0, 0, 1, 0, 0, 0]); // NDR
+            data.extend(region.base.to_le_bytes());
+            data.extend(region.len.to_le_bytes());
+            data.extend(VM_REGION_BASIC_INFO_COUNT_64.to_le_bytes());
+            data.extend(region.prot.to_le_bytes());
+            data.extend(region.max_prot.to_le_bytes());
+            data.extend(VM_INHERIT_DEFAULT.to_le_bytes());
+            data.extend(u32::from(region.shared).to_le_bytes());
+            data.extend(0u32.to_le_bytes()); // reserved
+            data.extend(region.offset.to_le_bytes());
+            data.extend([0; 8]); // behavior, user_wired_count, padding
         } else if let Self::MemoryEntry(port, size) = self {
             data.extend_from_slice(&1u32.to_le_bytes());
             data.extend_from_slice(&port.to_le_bytes());
@@ -427,6 +465,33 @@ impl Reply {
                     data.extend(values.into_iter().flat_map(u32::to_le_bytes));
                 }
                 Self::Address(addr) => data.extend_from_slice(&addr.to_le_bytes()),
+                Self::RegionRecurse(region, count) => {
+                    data.extend(region.base.to_le_bytes());
+                    data.extend(region.len.to_le_bytes());
+                    data.extend(0u32.to_le_bytes()); // flat guest map, nesting_depth = 0
+                    data.extend((count as u32).to_le_bytes());
+                    // vm_region_submap_short_info_64 omits the four page
+                    // counters in the middle of the full structure. Leave
+                    // untracked residency and reference counts unspecified.
+                    let mut info = [0u32; VM_REGION_SUBMAP_V2];
+                    info[0] = region.prot;
+                    info[1] = region.max_prot;
+                    info[2] = VM_INHERIT_DEFAULT;
+                    info[3] = region.offset as u32;
+                    info[4] = (region.offset >> 32) as u32;
+                    let mode = if region.shared { 4 } else { 2 }; // SM_SHARED / SM_PRIVATE
+                    let flags = if count == VM_REGION_SUBMAP_SHORT {
+                        7
+                    } else {
+                        11
+                    };
+                    info[flags] = u32::from_le_bytes([0, 0, region.external_pager.into(), mode]);
+                    // is_submap and behavior are both zero for leaves.
+                    info[flags + 3] = region.object_id as u32;
+                    info[17] = region.object_id as u32;
+                    info[18] = (region.object_id >> 32) as u32;
+                    data.extend(info.into_iter().take(count).flat_map(u32::to_le_bytes));
+                }
                 Self::Remap(addr, cur, max) => {
                     data.extend_from_slice(&addr.to_le_bytes());
                     data.extend_from_slice(&cur.to_le_bytes());
@@ -648,7 +713,10 @@ impl DarwinProcess {
             3242 if w(36) == 8 && w(40) == 2 => Ok(Code(self.ipc.assert_guard(w(32), d(44)))),
             3242 => Err(invalid),
             3218 if send_size == 44
-                && matches!(w(36), MACH_PORT_IMPORTANCE_RECEIVER | MACH_PORT_DENAP_RECEIVER)
+                && matches!(
+                    w(36),
+                    MACH_PORT_IMPORTANCE_RECEIVER | MACH_PORT_DENAP_RECEIVER
+                )
                 && w(40) == 0 =>
             {
                 Ok(Code(self.ipc.enable_donation(w(32))))
@@ -741,6 +809,39 @@ impl DarwinProcess {
                 .protect_with_maximum(d(32), d(40), w(52), w(48) != 0)
                 .map(|_| Code(0))
                 .map_err(|kr| kr as u32),
+            4815 | 4816 => {
+                if send_size != 48 || w(0) & MACH_MSGH_BITS_COMPLEX != 0 {
+                    return Err((-304i32) as u32); // MIG_BAD_ARGUMENTS
+                }
+                let region = || {
+                    self.vm
+                        .region_at_or_after(d(32))
+                        .ok_or(KERN_INVALID_ADDRESS as u32)
+                };
+                if id == 4816 {
+                    // XNU converts legacy VM_REGION_BASIC_INFO to the
+                    // 64-bit flavor before checking the caller's capacity.
+                    if !matches!(w(40), VM_REGION_BASIC_INFO_64 | VM_REGION_BASIC_INFO)
+                        || w(44) < VM_REGION_BASIC_INFO_COUNT_64
+                    {
+                        return Err(invalid);
+                    }
+                    return Ok(Region(region()?));
+                }
+                // mach_vm_region_recurse returns the newest complete
+                // layout that fits. A leaf is at depth 0 for any input limit.
+                let capacity = w(44) as usize;
+                let count = [
+                    VM_REGION_SUBMAP_V2,
+                    VM_REGION_SUBMAP_V1,
+                    VM_REGION_SUBMAP_V0,
+                    VM_REGION_SUBMAP_SHORT,
+                ]
+                .into_iter()
+                .find(|&n| n <= capacity)
+                .ok_or(invalid)?;
+                Ok(RegionRecurse(region()?, count))
+            }
             4817 => {
                 // Core Animation requests the data address even for aligned buffers.
                 // Retain the byte displacement on the port across IPC.
@@ -794,22 +895,22 @@ impl DarwinProcess {
                         size,
                     ));
                 }
+                let available = self
+                    .vm
+                    .entry_protection(addr, size)
+                    .ok_or(KERN_INVALID_ADDRESS as u32)?;
+                let prot = if w(64) & VM_PROT_IS_MASK != 0 {
+                    prot & available
+                } else {
+                    prot
+                };
+                if prot & PROT_READ == 0 || prot & !available != 0 {
+                    return Err(KERN_PROTECTION_FAILURE as u32);
+                }
                 if snapshot {
                     // A VM_COPY entry is detached even when both sides are
                     // writable. VM_PROT_IS_MASK limits the requested rights to
                     // those common to every page in the source range.
-                    let available = self
-                        .vm
-                        .entry_protection(addr, size)
-                        .ok_or(KERN_INVALID_ADDRESS as u32)?;
-                    let prot = if w(64) & VM_PROT_IS_MASK != 0 {
-                        prot & available
-                    } else {
-                        prot
-                    };
-                    if prot & PROT_READ == 0 || prot & !available != 0 {
-                        return Err(KERN_PROTECTION_FAILURE as u32);
-                    }
                     let mapping = std::sync::Arc::new(
                         crate::shared::SharedMapping::create(len)
                             .map_err(|_| KERN_NO_SPACE as u32)?,
@@ -820,6 +921,26 @@ impl DarwinProcess {
                     return Ok(MemoryEntry(
                         self.ipc.make_memory_entry(&mapping, prot, 0)?,
                         size,
+                    ));
+                }
+                if prot == PROT_READ && self.vm.entry_is_immutable(addr, size) {
+                    // Core Animation shares read-only image backings with
+                    // MAP_MEM_VM_SHARE | MAP_MEM_USE_DATA_ADDR | PROT_READ once
+                    // mach_vm_region reports max_protection == PROT_READ. No
+                    // writer can mutate these pages, so a read-only section
+                    // preserves exact sharing semantics even for file views or
+                    // subranges without altering source PTEs.
+                    let mapping = std::sync::Arc::new(
+                        crate::shared::SharedMapping::create(len)
+                            .map_err(|_| KERN_NO_SPACE as u32)?,
+                    );
+                    self.vm
+                        .export_shared(addr, len, mapping.clone(), false)
+                        .map_err(|_| KERN_INVALID_ADDRESS as u32)?;
+                    return Ok(MemoryEntry(
+                        self.ipc
+                            .make_memory_entry(&mapping, PROT_READ, data_offset)?,
+                        size - data_offset,
                     ));
                 }
                 let mapping = if let Some(mapping) = self.vm.shared_mapping(addr, len) {

@@ -75,12 +75,20 @@ pub fn probe(
     query_session(ipc, |target| print(worker, target, deadline))
 }
 
+enum Response {
+    Missing,
+    Transition,
+    Printed(String),
+}
+
 fn query_session(
     ipc: &mut Client,
-    mut query: impl FnMut(&str) -> Result<Option<String>, String>,
+    mut query: impl FnMut(&str) -> Result<Response, String>,
 ) -> Result<State, String> {
-    let Some(domain) = query(DOMAIN)? else {
-        return Ok(State::Absent);
+    let domain = match query(DOMAIN)? {
+        Response::Missing => return Ok(State::Absent),
+        Response::Transition => return Ok(State::Pending),
+        Response::Printed(text) => text,
     };
     let services = launchctl::services(&domain);
     for &label in AQUA {
@@ -93,7 +101,7 @@ fn query_session(
         let target = format!("{DOMAIN}/{label}");
         // A domain that vanished between the two queries is an inconsistent
         // sample. Only a new, direct domain query can establish absence.
-        let Some(detail) = query(&target)? else {
+        let Response::Printed(detail) = query(&target)? else {
             return Ok(State::Pending);
         };
         if running(&detail, pid)
@@ -135,11 +143,16 @@ fn missing_service(target: &str, code: Option<i32>, stderr: &str) -> bool {
     code == Some(113) && stderr.lines().any(|line| line.trim() == expected)
 }
 
+fn transient_domain(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(125)
+        && stderr.trim() == "Could not print domain: 125: Domain does not support specified action"
+}
+
 fn print(
     worker: &impl Fn() -> Command,
     target: &str,
     deadline: Instant,
-) -> Result<Option<String>, String> {
+) -> Result<Response, String> {
     let query = || -> std::io::Result<_> {
         if Instant::now() >= deadline {
             return Err(std::io::ErrorKind::TimedOut.into());
@@ -181,9 +194,19 @@ fn print(
         }
         Ok((status, text))
     };
-    let (status, text) = query().map_err(|err| format!("launchctl print {target}: {err}"))?;
+    let (status, text) = match query() {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!("launchctl print {target} timed out during session transition");
+            return Ok(Response::Transition);
+        }
+        Err(err) => return Err(format!("launchctl print {target}: {err}")),
+    };
     if missing_domain(status.code(), &text) || missing_service(target, status.code(), &text) {
-        return Ok(None);
+        return Ok(Response::Missing);
+    }
+    if transient_domain(status.code(), &text) {
+        return Ok(Response::Transition);
     }
     if !status.success() {
         return Err(format!(
@@ -195,7 +218,7 @@ fn print(
     {
         return Err(format!("unexpected launchctl print response for {target}"));
     }
-    Ok(Some(text))
+    Ok(Response::Printed(text))
 }
 
 #[test]
@@ -230,12 +253,12 @@ fn domain_lost_during_detail_lookup_needs_a_fresh_probe() {
     let mut replies = [
         (
             DOMAIN,
-            Some(format!(
+            Response::Printed(format!(
                 "gui/501 = {{\n services = {{\n  {pid} - com.apple.sharingd\n }}\n}}"
             )),
         ),
-        ("gui/501/com.apple.sharingd", None),
-        (DOMAIN, None),
+        ("gui/501/com.apple.sharingd", Response::Missing),
+        (DOMAIN, Response::Missing),
     ]
     .into_iter();
     let mut query = |target: &str| {
@@ -246,6 +269,19 @@ fn domain_lost_during_detail_lookup_needs_a_fresh_probe() {
     assert_eq!(query_session(&mut ipc, &mut query), Ok(State::Pending));
     assert_eq!(query_session(&mut ipc, query), Ok(State::Absent));
     assert!(replies.next().is_none());
+}
+
+#[test]
+fn domain_transition_never_establishes_logout() {
+    let msg = "Could not print domain: 125: Domain does not support specified action\n";
+    assert!(transient_domain(Some(125), msg));
+    assert!(!transient_domain(Some(112), msg));
+    assert!(!transient_domain(Some(125), "other failure"));
+    assert!(!missing_domain(Some(125), msg));
+    assert_eq!(
+        query_session(&mut Client::default(), |_| Ok(Response::Transition)),
+        Ok(State::Pending)
+    );
 }
 
 #[test]

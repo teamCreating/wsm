@@ -109,6 +109,18 @@ impl Window {
         self.key(scan, false);
     }
 
+    /// Option-Shift-Command-Q requests logout without the confirmation dialog.
+    pub fn logout(&self) {
+        let modifiers = [0x38, 0x2a, 0xe05b];
+        for scan in modifiers {
+            self.key(scan, true);
+        }
+        self.tap(0x10);
+        for scan in modifiers.into_iter().rev() {
+            self.key(scan, false);
+        }
+    }
+
     /// Use the US guest layout independently of the host keyboard layout.
     /// Keep the fixture's plaintext and individual keys out of diagnostics.
     pub fn type_ascii(&self, text: &str) {

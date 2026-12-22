@@ -29,6 +29,8 @@ const GRAPHICS: &[&str] = &[
     "com.apple.trustd",
     "com.apple.trustdFileHelper",
     "com.apple.containermanagerd.system",
+    "com.apple.mobile.usermanagerd",
+    "com.apple.runningboardd",
     "com.apple.security.agent.login",
     "com.apple.security.authhost",
     "com.apple.loginwindow",
@@ -100,7 +102,9 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
     match uid {
         0 => {
             make_dir(vfs, "/private/var/root/Library/Preferences")?;
-            make_dir(vfs, "/private/var/root/Library/Containers")?;
+            for kind in ["Containers", "Group Containers"] {
+                make_dir(vfs, &format!("/private/var/root/Library/{kind}"))?;
+            }
         }
         88 => make_dir(vfs, "/private/var/empty")?,
         92 => make_dir(vfs, "/private/var/db/securityagent")?,
@@ -109,6 +113,11 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
             // System trustd stores its databases here. Leave each per-user
             // private/<UUID> directory and all trust data to the guest.
             make_dir(vfs, "/private/var/protected/trustd/private")?;
+        }
+        501.. => {
+            for kind in ["Containers", "Group Containers"] {
+                make_dir(vfs, &format!("{}/Library/{kind}", user.home))?;
+            }
         }
         _ => {}
     }
@@ -268,7 +277,9 @@ impl Profile {
 }
 
 fn graphics_agent(path: &str) -> bool {
-    path.rsplit('/').next().and_then(|s| s.strip_suffix(".plist"))
+    path.rsplit('/')
+        .next()
+        .and_then(|s| s.strip_suffix(".plist"))
         .is_some_and(|stem| GRAPHICS_AGENTS.contains(&stem))
 }
 
@@ -431,6 +442,12 @@ mod tests {
         assert!(!vfs.data_dir.join("Users/lee").exists());
         fs::create_dir_all(vfs.data_dir.join("Users/lee")).unwrap();
         prepare_user(&vfs, 501).unwrap();
+        for kind in ["Containers", "Group Containers"] {
+            let dir = vfs
+                .stat("/", &format!("/Users/lee/Library/{kind}"), true)
+                .unwrap();
+            assert_eq!((dir.uid, dir.gid, dir.mode & 0o777), (501, 501, 0o700));
+        }
         let existing = folders.join("xq/m6wr2l7x1dggxw_t5rk0w_lc0000gn/C/saved");
         fs::write(&existing, b"keep").unwrap();
         let saved = vfs

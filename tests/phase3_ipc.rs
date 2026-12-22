@@ -67,6 +67,157 @@ fn optional_port_descriptors_have_receive_dispositions() {
     }
 }
 
+#[test]
+fn dead_names_copy_into_message_descriptors_as_mach_port_dead() {
+    let mut c = Client::default();
+    let inbox = c.allocate(1).unwrap();
+    let mut m = vm();
+
+    for (disposition, received, remaining) in [(19, 17, 4), (17, 17, 3), (18, 18, 3)] {
+        let dead = c.allocate(4).unwrap();
+        assert_eq!(c.modify(dead, 4, 3), 0);
+        header(&mut m, 0x8000_0014, inbox, 0, 43);
+        assert!(m.write_u32(BUF + 24, 1));
+        assert!(m.write_u32(BUF + 28, dead));
+        assert!(m.write_u32(BUF + 36, disposition << 16));
+
+        assert_eq!(send(&mut c, &mut m, 40), 0);
+        assert_eq!(c.refs(dead, 4), Ok(remaining));
+        assert_eq!(recv(&mut c, &mut m, inbox), 43);
+        assert_eq!(m.read_u32(BUF + 28), Some(u32::MAX));
+        assert_eq!(m.read_u32(BUF + 36), Some(received << 16));
+    }
+
+    // Copying a dead name preserves every uref. Moving send and send-once
+    // each consume exactly one, even when several remain on the same name.
+    let dead = c.allocate(4).unwrap();
+    assert_eq!(c.modify(dead, 4, 2), 0);
+    for (disposition, remaining) in [(17, 2), (18, 1), (19, 1)] {
+        header(&mut m, 0x8000_0014, inbox, 0, 43);
+        assert!(m.write_u32(BUF + 24, 1));
+        assert!(m.write_u32(BUF + 28, dead));
+        assert!(m.write_u32(BUF + 36, disposition << 16));
+        assert_eq!(send(&mut c, &mut m, 40), 0);
+        assert_eq!(c.refs(dead, 4), Ok(remaining));
+        assert_eq!(recv(&mut c, &mut m, inbox), 43);
+        assert_eq!(m.read_u32(BUF + 28), Some(u32::MAX));
+    }
+
+    for disposition in [16, 20, 21] {
+        let dead = c.allocate(4).unwrap();
+        header(&mut m, 0x8000_0014, inbox, 0, 44);
+        assert!(m.write_u32(BUF + 24, 1));
+        assert!(m.write_u32(BUF + 28, dead));
+        assert!(m.write_u32(BUF + 36, disposition << 16));
+        assert_eq!(send(&mut c, &mut m, 40), 0x1000_000a);
+        assert_eq!(c.refs(dead, 4), Ok(1));
+        assert_eq!(c.peek_port(inbox), Ok(None));
+    }
+}
+
+#[test]
+fn dead_name_message_copyin_preserves_send_rights_and_header_reply_references() {
+    let mut c = Client::default();
+    let inbox = c.allocate(1).unwrap();
+    let mut m = vm();
+    let dead = c.allocate(4).unwrap();
+    assert_eq!(c.modify(dead, 4, 2), 0);
+
+    // The reply field uses the header's local disposition. COPY_SEND must
+    // preserve all dead-name references while carrying MACH_PORT_DEAD.
+    header(&mut m, 20 | (19 << 8), inbox, dead, 49);
+    assert_eq!(send(&mut c, &mut m, 24), 0);
+    assert_eq!(c.refs(dead, 4), Ok(3));
+    assert_eq!(recv(&mut c, &mut m, inbox), 49);
+    assert_eq!(m.read_u32(BUF + 8), Some(u32::MAX));
+    assert_eq!(m.read_u32(BUF).unwrap() & 255, 17);
+
+    // Once the last reference is moved, the old local name is removed.
+    header(&mut m, 20 | (18 << 8), inbox, dead, 50);
+    assert_eq!(send(&mut c, &mut m, 24), 0);
+    assert_eq!(c.refs(dead, 4), Ok(2));
+    assert_eq!(recv(&mut c, &mut m, inbox), 50);
+    assert_eq!(m.read_u32(BUF + 8), Some(u32::MAX));
+    assert_eq!(m.read_u32(BUF).unwrap() & 255, 18);
+}
+
+#[test]
+fn dead_names_copy_into_ool_port_arrays_and_reply_headers() {
+    let mut c = Client::default();
+    let inbox = c.allocate(1).unwrap();
+    let mut m = vm();
+    m.map_anon_fixed(MEM, GUEST_PAGE_SIZE, 3, 3).unwrap();
+
+    for (disposition, received, remaining) in [(19, 17, 4), (17, 17, 3), (18, 18, 3)] {
+        let dead = c.allocate(4).unwrap();
+        assert_eq!(c.modify(dead, 4, 3), 0);
+        assert!(m.write_u32(MEM, dead));
+        header(&mut m, 0x8000_0014, inbox, 0, 45);
+        assert!(m.write_u32(BUF + 24, 1));
+        ool_ports(&mut m, 28, MEM, 1, disposition, false);
+        assert_eq!(send(&mut c, &mut m, 44), 0);
+        assert_eq!(c.refs(dead, 4), Ok(remaining));
+        assert_eq!(recv(&mut c, &mut m, inbox), 45);
+        assert_eq!(m.read_u32(BUF + 36), Some(0x0200_0101 | (received << 16)));
+        let array = m.read_u64(BUF + 28).unwrap();
+        assert_eq!(m.read_u32(array), Some(u32::MAX));
+    }
+
+    let dead = c.allocate(4).unwrap();
+    assert_eq!(c.modify(dead, 4, 2), 0);
+    for (disposition, received, remaining) in [(17, 17, 2), (18, 18, 1), (19, 17, 1)] {
+        assert!(m.write_u32(MEM, dead));
+        header(&mut m, 0x8000_0014, inbox, 0, 45);
+        assert!(m.write_u32(BUF + 24, 1));
+        ool_ports(&mut m, 28, MEM, 1, disposition, false);
+        assert_eq!(send(&mut c, &mut m, 44), 0);
+        assert_eq!(c.refs(dead, 4), Ok(remaining));
+        assert_eq!(recv(&mut c, &mut m, inbox), 45);
+        let array = m.read_u64(BUF + 28).unwrap();
+        assert_eq!(m.read_u32(array), Some(u32::MAX));
+        assert_eq!(m.read_u32(BUF + 36), Some(0x0200_0101 | (received << 16)));
+    }
+
+    for disposition in [16, 20, 21] {
+        let dead = c.allocate(4).unwrap();
+        assert!(m.write_u32(MEM, dead));
+        header(&mut m, 0x8000_0014, inbox, 0, 46);
+        assert!(m.write_u32(BUF + 24, 1));
+        ool_ports(&mut m, 28, MEM, 1, disposition, false);
+        assert_eq!(send(&mut c, &mut m, 44), 0x1000_000a);
+        assert_eq!(c.refs(dead, 4), Ok(1));
+        assert_eq!(c.peek_port(inbox), Ok(None));
+    }
+
+    for (disposition, received, remaining) in [(19, 17, 1), (17, 17, 0), (18, 18, 0)] {
+        let dead = c.allocate(4).unwrap();
+        if disposition == 17 {
+            assert_eq!(c.modify(dead, 4, 1), 0);
+        }
+        header(&mut m, 20 | (disposition << 8), inbox, dead, 47);
+        assert_eq!(send(&mut c, &mut m, 24), 0);
+        assert_eq!(
+            c.refs(dead, 4),
+            match (disposition, remaining) {
+                (17, 0) => Ok(1),
+                (_, 0) => Err(15),
+                _ => Ok(remaining),
+            }
+        );
+        assert_eq!(recv(&mut c, &mut m, inbox), 47);
+        assert_eq!(m.read_u32(BUF + 8), Some(u32::MAX));
+        assert_eq!(m.read_u32(BUF).unwrap() & 255, received);
+    }
+
+    for disposition in [20, 21] {
+        let dead = c.allocate(4).unwrap();
+        header(&mut m, 20 | (disposition << 8), inbox, dead, 48);
+        assert_eq!(send(&mut c, &mut m, 24), 0x1000_0009);
+        assert_eq!(c.refs(dead, 4), Ok(1));
+        assert_eq!(c.peek_port(inbox), Ok(None));
+    }
+}
+
 fn guest_send(proc: &mut DarwinProcess, len: u32) -> u32 {
     trap(proc, -31, &[BUF, 0x11, len as u64, 0, 0, 0, 0]) as u32
 }
@@ -138,12 +289,12 @@ fn handles(pid: u32) -> u32 {
         count
     }
 }
-fn until(mut check: impl FnMut() -> bool) {
+fn until(label: &str, mut check: impl FnMut() -> bool) {
     let stop = Instant::now() + Duration::from_secs(10);
     while !check() {
         assert!(
             Instant::now() < stop,
-            "no progress in worker handshake or cleanup"
+            "no progress while waiting for {label}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -175,7 +326,7 @@ fn cross_process_ool_and_forced_exit() {
             .env("WSM_TEST_PEER", &fixture.0);
         let mut b = Worker(session.configure(&mut command).spawn().unwrap());
         let mut dest = 0;
-        until(|| {
+        until("peer inbox publication", || {
             assert!(b.0.try_wait().unwrap().is_none());
             if let Ok(n) = a.ipc.lookup("inbox") {
                 dest = n;
@@ -216,7 +367,7 @@ fn cross_process_ool_and_forced_exit() {
         for i in (0..SIZE).step_by(GUEST_PAGE_SIZE as usize) {
             assert_eq!(a.vm.read_u32(MEM + i as u64), Some(!(i as u32)));
         }
-        until(|| a.ipc.stats().unwrap().waiters == 1);
+        until("peer receive waiter", || a.ipc.stats().unwrap().waiters == 1);
         // Leave a fresh snapshot and a live entry in an orphaned queue.
         prepare(&mut a.vm);
         assert_eq!(guest_send(&mut a, 68), 0);
@@ -238,7 +389,7 @@ fn cross_process_ool_and_forced_exit() {
         assert_eq!(guest_receive(&mut a, reply), 71);
         assert_eq!(a.ipc.stats().unwrap(), baseline);
         assert!(SharedMapping::open(&name, SIZE).is_err());
-        until(|| handles(session.id()) <= before);
+        until("session handle cleanup", || handles(session.id()) <= before);
     }
 }
 
@@ -640,7 +791,7 @@ fn semaphore_send_right_wakes_a_waiter_and_destruction_terminates_a_wait() {
     for broadcast in [false, true] {
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| b.semaphore(-38, &[remote as u64, 10, 0]));
-            until(|| a.stats().unwrap().waiters == 1);
+            until("semaphore receive waiter", || a.stats().unwrap().waiters == 1);
             if broadcast {
                 assert_eq!(a.semaphore(-34, &[sem as u64]), 0);
             } else {
@@ -651,7 +802,7 @@ fn semaphore_send_right_wakes_a_waiter_and_destruction_terminates_a_wait() {
     }
     std::thread::scope(|scope| {
         let waiter = scope.spawn(|| b.semaphore(-38, &[remote as u64, 10, 0]));
-        until(|| a.stats().unwrap().waiters == 1);
+        until("callback receive waiter", || a.stats().unwrap().waiters == 1);
         assert_eq!(a.semaphore_destroy(sem), 0);
         assert_eq!(waiter.join().unwrap(), 37);
     });

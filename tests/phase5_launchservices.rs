@@ -116,7 +116,9 @@ fn launchservices_database_dump() {
             "unexpected GUI job {path}"
         );
         if path == "/usr/libexec/lsd" {
-            lsd = Some(pid);
+            // A respawn can finish building the database after a worker fault.
+            // Require the original daemon to survive the entire cold start.
+            assert_eq!(*lsd.get_or_insert(pid), pid, "lsd restarted during setup");
         }
         path == "/usr/libexec/configd"
     };

@@ -160,6 +160,17 @@ pub(crate) enum Readiness {
     Process(Option<u32>),
 }
 
+/// One guest process as observed under the session kernel's state lock.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ProcessInfo {
+    pub pid: u32,
+    pub parent: u32,
+    pub pgid: u32,
+    pub comm: [u8; 16],
+    pub user: [u32; 3],
+    pub group: [u32; 3],
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
     AuditPort(u32),
@@ -190,6 +201,7 @@ pub(crate) enum Request {
     ProcessGeneration(u32),
     SetImage(String, u32, u32),
     Image(u32),
+    Processes,
     Ready(u32),
     Peek(u32),
     Poll(Vec<Poll>),
@@ -303,6 +315,7 @@ pub(crate) enum Reply {
     TimerDeadline(u64),
     Context(u64),
     Image(String, u32, u32),
+    Processes(Vec<ProcessInfo>),
     Status([u32; 10]),
     Peek(Option<(u32, u32)>),
     Readiness(Vec<Readiness>),
@@ -515,6 +528,12 @@ impl Client {
         match self.call(Request::Image(pid)) {
             Reply::Image(path, parent, group) => Some((path, parent, group)),
             _ => None,
+        }
+    }
+    pub(crate) fn processes(&mut self) -> Result<Vec<ProcessInfo>, i32> {
+        match self.call(Request::Processes) {
+            Reply::Processes(processes) => Ok(processes),
+            _ => Err(5), // EIO
         }
     }
     pub(crate) fn task_name(&mut self, pid: u32) -> Kr<u32> {

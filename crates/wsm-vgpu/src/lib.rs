@@ -182,6 +182,13 @@ impl Reims {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Serialize Vulkan initialization across ignored tests in the same process:
+    // `wsm_reims_bgra_v1` and `GraphicsDevice::new` use separate RtPlatform
+    // instances whose concurrent `vkEnumerateInstanceExtensionProperties` calls
+    // race in the Windows Vulkan loader (VK_INCOMPLETE / HostResources -2).
+    static VULKAN_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
     fn rejects_relative_dll() {
@@ -191,6 +198,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU and WSM_REIMS_DLL, see docs/reims-vgpu.md"]
     fn native_control_and_context_lifetime() {
+        let _guard = VULKAN_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let mut gpu = Reims::from_env().unwrap().expect("WSM_REIMS_DLL");
         let info = gpu.device_info().unwrap();
         assert_eq!(info.len(), 11672);
@@ -333,6 +341,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan GPU and WSM_REIMS_DLL, see docs/reims-vgpu.md"]
     fn reims_vulkan_bgra_blit() {
+        let _guard = VULKAN_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let mut gpu = Reims::from_env().unwrap().expect("WSM_REIMS_DLL");
         for (width, height, stride) in [(17, 11, 91), (17, 11, 68), (1280, 720, 5120), (1, 1, 4)] {
             let size = (stride * height) as usize;

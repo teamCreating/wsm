@@ -62,6 +62,77 @@ fn xpc_connection_checks_service_and_delivers_no_senders_once() {
 const RW: u32 = PROT_READ | PROT_WRITE;
 const NAMED_PURGEABLE_RW: u32 = 0x60003;
 
+// The Metal bundle checks an application's mappings before accepting
+// newBufferWithBytesNoCopy. Exercise the same packed Mach requests.
+fn region(p: &mut DarwinProcess, id: u32, address: u64, flavor: u32, count: u32) -> u64 {
+    let msg = p.loaded.initial_sp - 512;
+    let words = [
+        0x1513,
+        48,
+        MACH_PORT_TASK_SELF,
+        0x9003,
+        0,
+        id,
+        0,
+        1,
+        address as u32,
+        (address >> 32) as u32,
+        flavor,
+        count,
+    ];
+    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(p.vm.guest_write_bytes(msg, &bytes));
+    assert_eq!(trap(p, -31, &[msg, 3, 48, 256, 0x9003, 0, 0]), 0);
+    assert_eq!(p.vm.read_u32(msg + 20), Some(id + 100));
+    msg
+}
+
+#[test]
+fn metal_buffer_queries_observe_permissions_holes_and_object_offsets() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let addr = p.vm.map_anon(0, PAGE * 3, RW, false).unwrap();
+    p.vm.protect(addr + PAGE, PAGE, PROT_READ).unwrap();
+    let msg = region(&mut p, 4816, addr + 16, 9, 9);
+    assert_eq!(p.vm.read_u32(msg + 4), Some(104));
+    assert_eq!(p.vm.read_u32(msg + 24), Some(1));
+    assert_eq!(p.vm.read_u32(msg + 28), Some(0));
+    assert_eq!(p.vm.read_u32(msg + 36), Some(17 << 16));
+    assert_eq!(p.vm.read_u64(msg + 48), Some(addr));
+    assert_eq!(p.vm.read_u64(msg + 56), Some(PAGE));
+    assert_eq!(p.vm.read_u32(msg + 64), Some(9));
+    assert_eq!(p.vm.read_u32(msg + 68), Some(RW));
+    let msg = region(&mut p, 4815, addr, 0, 19);
+    assert_eq!(p.vm.read_u32(msg + 4), Some(136));
+    assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+    assert_eq!(p.vm.read_u64(msg + 36), Some(addr));
+    assert_eq!(p.vm.read_u64(msg + 44), Some(PAGE));
+    assert_eq!(p.vm.read_u32(msg + 52), Some(0));
+    assert_eq!(p.vm.read_u32(msg + 56), Some(19));
+    assert_eq!(p.vm.read_u32(msg + 60), Some(RW));
+    assert_eq!(p.vm.read_u32(msg + 108), Some(0));
+    let object = p.vm.read_u64(msg + 128).unwrap();
+    assert_ne!(object, 0);
+    let msg = region(&mut p, 4815, addr + PAGE, 3, 19);
+    assert_eq!(p.vm.read_u32(msg + 60), Some(PROT_READ));
+    assert_eq!(p.vm.read_u64(msg + 72), Some(PAGE));
+    assert_eq!(p.vm.read_u64(msg + 128), Some(object));
+    p.vm.unmap(addr + PAGE, PAGE);
+    let msg = region(&mut p, 4816, addr + PAGE + 1, 9, 9);
+    assert_eq!(p.vm.read_u64(msg + 48), Some(addr + 2 * PAGE));
+    assert_eq!(p.vm.read_u64(msg + 88), Some(2 * PAGE));
+    for (id, address, flavor, count, error) in [
+        (4816, addr, 9, 8, 4),
+        (4816, addr, u32::MAX, 9, 4),
+        (4816, u64::MAX, 9, 9, 1),
+        (4815, u64::MAX, 0, 19, 1),
+    ] {
+        let msg = region(&mut p, id, address, flavor, count);
+        assert_eq!(p.vm.read_u32(msg + 4), Some(36));
+        assert_eq!(p.vm.read_u32(msg + 32), Some(error));
+    }
+}
+
 #[test]
 fn remote_map_requires_task_control_and_shares_live_entry_pages() {
     let fixture = Fixture::new();
@@ -382,4 +453,92 @@ fn memory_entry_respects_bounds_and_survives_last_send_right() {
     assert_eq!(p.vm.read_u32(dst), Some(42));
     assert!(p.vm.write_u32(dst, 73));
     assert_eq!(p.vm.read_u32(src + page), Some(73));
+}
+
+#[test]
+fn core_animation_immutable_read_only_entries_preserve_data_offset_and_reject_writes() {
+    use std::io::Write;
+    use wsm::vm::MappedFile;
+
+    const SHARE_DATA: u32 = 0x400000 | 0x100000;
+    const ANYWHERE_RETURN_DATA: u32 = 1 | 0x100000;
+
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+
+    // 1. Subrange of a read-only FileView with non-zero data_offset (CA::Render::Shmem::port()).
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let mut payload = vec![0u8; (3 * PAGE) as usize];
+    let file_off = (PAGE + 64) as usize;
+    payload[file_off..file_off + 4].copy_from_slice(&0x11223344u32.to_le_bytes());
+    payload[file_off + PAGE as usize..file_off + PAGE as usize + 4]
+        .copy_from_slice(&0x55667788u32.to_le_bytes());
+    file.write_all(&payload).unwrap();
+    file.flush().unwrap();
+    let mapped = MappedFile::open_readonly(file.path()).unwrap();
+    let file_base = p.vm.find_free_range(3 * PAGE, 0, false).unwrap();
+    p.vm.map_file_fixed(file_base, 3 * PAGE, mapped, 0, PROT_READ, PROT_READ, false)
+        .unwrap();
+
+    let start = file_base + PAGE + 64;
+    // Write request on immutable read-only file mapping must fail with KERN_PROTECTION_FAILURE (2).
+    assert_eq!(
+        make_entry(&mut p, start, PAGE + 128, SHARE_DATA | RW),
+        Err(2)
+    );
+    // Read-only share request (0x0050_0001) succeeds and preserves data_offset.
+    let (entry, span) = make_entry(&mut p, start, PAGE + 128, SHARE_DATA | PROT_READ).unwrap();
+    assert_eq!(span, 2 * PAGE - 64);
+    assert_eq!(
+        memory_entry::map_with_flags(
+            &mut p,
+            MACH_PORT_TASK_SELF,
+            entry,
+            PAGE + 128,
+            0,
+            RW,
+            false,
+            ANYWHERE_RETURN_DATA,
+        ),
+        Err(2)
+    );
+    let dst = memory_entry::map_with_flags(
+        &mut p,
+        MACH_PORT_TASK_SELF,
+        entry,
+        PAGE + 128,
+        0,
+        PROT_READ,
+        false,
+        ANYWHERE_RETURN_DATA,
+    )
+    .unwrap();
+    assert_eq!(dst % PAGE, 64);
+    assert_eq!(p.vm.read_u32(dst), Some(0x11223344));
+    assert_eq!(p.vm.read_u32(dst + PAGE), Some(0x55667788));
+    assert_eq!(p.ipc.deallocate(entry), 0);
+
+    // 2. Immutable read-only anonymous mapping (prot=R, max_prot=R).
+    let ro_anon = p
+        .vm
+        .map_anon_aligned(0, PAGE, 0, PROT_READ, PROT_READ, false)
+        .unwrap();
+    assert!(p.vm.write_bytes_force(ro_anon + 16, &0xdeadbeefu32.to_le_bytes()));
+    assert_eq!(make_entry(&mut p, ro_anon, PAGE, SHARE_DATA | RW), Err(2));
+    let (ro_entry, ro_span) =
+        make_entry(&mut p, ro_anon, PAGE, SHARE_DATA | PROT_READ).unwrap();
+    assert_eq!(ro_span, PAGE);
+    let ro_dst = map_entry(&mut p, ro_entry, PAGE, 0, PROT_READ).unwrap();
+    assert_eq!(p.vm.read_u32(ro_dst + 16), Some(0xdeadbeef));
+    assert_eq!(map_entry(&mut p, ro_entry, PAGE, 0, RW), Err(2));
+    assert_eq!(p.ipc.deallocate(ro_entry), 0);
+
+    // 3. Read-only mapping with writable max_prot (prot=R, max_prot=RW):
+    //    write request must fail with KERN_PROTECTION_FAILURE (2).
+    let rw_then_ro = p.vm.map_anon(0, PAGE, RW, false).unwrap();
+    p.vm.protect(rw_then_ro, PAGE, PROT_READ).unwrap();
+    assert_eq!(
+        make_entry(&mut p, rw_then_ro, PAGE, SHARE_DATA | RW),
+        Err(2)
+    );
 }

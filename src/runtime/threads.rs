@@ -2,7 +2,7 @@
 //! The current register file stays in DarwinProcess::ctx for syscall handlers.
 use super::*;
 use crate::vm::align_up_16k;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 #[path = "psynch.rs"]
@@ -47,7 +47,7 @@ struct Thread {
     signal_mask: u32,
     polling: bool,
     suspend_count: u32,
-    event_queue: Option<u64>,
+    event_queue: Option<(u64, events::Queue)>,
     started: bool,
 }
 
@@ -71,8 +71,16 @@ enum WaitKind {
     Ulock(u64),
     Mutex(u64, u32),
     Cond(u64, u32),
+    RwLock {
+        addr: u64,
+        ticket: u32,
+        writer: bool,
+    },
     Signal(u32),
-    Workloop { id: u64, ident: u64 },
+    Workloop {
+        id: u64,
+        ident: u64,
+    },
 }
 
 #[derive(Default)]
@@ -87,28 +95,12 @@ pub(super) struct Threads {
     parked: Vec<Thread>,
     waiting: VecDeque<Waiter>,
     preposts: Vec<psynch::Prepost>,
+    rwlocks: BTreeMap<u64, psynch::RwWaitQueue>,
     // Park or retire the current context before choosing the next one.
     discard: bool,
 }
 
 impl DarwinProcess {
-    pub(super) fn sample_stacks(&mut self) {
-        let image = self.loaded.canonical_exe_path.rsplit('/').next().unwrap();
-        let t = &self.threads;
-        for (thread,c) in std::iter::once((&t.current,&self.ctx)).chain(t.ready.iter().map(|(a,b)|(a,b))).chain(t.waiting.iter().map(|w|(&w.thread,&w.context))) {
-            let mut fp = c.x[29];
-            let mut stack = vec![c.pc,c.x[30]];
-            for _ in 0..22 {
-                let Some(lr) = self.vm.read_u64(fp.wrapping_add(8)) else {break};
-                stack.push(lr);
-                let Some(next) = self.vm.read_u64(fp) else {break};
-                if next <= fp {break}
-                fp = next;
-            }
-            eprintln!("traceback {image} {} svc={:x} stack={:x?}",thread.id,c.x[16],stack);
-        }
-    }
-
     pub(super) fn thread_id(&self) -> u64 {
         self.threads.current.id + 1
     }
@@ -776,11 +768,11 @@ impl DarwinProcess {
             && self.has_workq_watch()
     }
 
-    pub(super) fn workq_busy(&self, id: u64) -> bool {
+    pub(super) fn workq_busy(&self, queue: &events::Queue) -> bool {
         std::iter::once(&self.threads.current)
             .chain(self.threads.ready.iter().map(|(t, _)| t))
             .chain(self.threads.waiting.iter().map(|w| &w.thread))
-            .any(|t| t.event_queue == Some(id))
+            .any(|t| t.event_queue.as_ref().is_some_and(|(_, q)| queue.same(q)))
     }
 
     fn dispatch_workq_event(&mut self) {
@@ -808,7 +800,7 @@ impl DarwinProcess {
         // (including the workloop id below it), not only the initial event.
         let event = worker.pthread - 32 * 72;
         let sp = event - 16 - 32768;
-        let Some((id, priority)) = self.take_workq_event(event, sp, 32768) else {
+        let Some((id, queue, priority)) = self.take_workq_event(event, sp, 32768) else {
             self.threads.parked.push(t);
             self.threads.next_workq_scan = Some(Instant::now() + Duration::from_millis(1));
             return;
@@ -833,7 +825,7 @@ impl DarwinProcess {
         context.x[3] = event;
         context.x[5] = 1;
         context.sp = sp;
-        t.event_queue = Some(id);
+        t.event_queue = Some((id, queue));
         self.threads.ready.push_back((t, context));
     }
 
@@ -935,12 +927,13 @@ impl DarwinProcess {
                     return Err(EINVAL);
                 }
                 if op != 4 {
-                    let id = self.threads.current.event_queue.ok_or(EINVAL)?;
+                    let (id, queue) = self.threads.current.event_queue.clone().ok_or(EINVAL)?;
                     if (id == 0) != (op == 0x40) {
                         return Err(EINVAL);
                     }
-                    self.return_workq_events(id, item, count)?;
+                    self.return_workq_events(id, &queue, item, count)?;
                 }
+                self.threads.current.event_queue = None;
                 self.threads
                     .parked
                     .push(std::mem::take(&mut self.threads.current));

@@ -17,6 +17,7 @@ const ENOEXEC: i32 = 8;
 #[derive(Serialize, Deserialize)]
 struct Start {
     nice: i32,
+    umask: u32,
     io_policy: BTreeMap<u32, u32>,
     credentials: crate::ipc::Credentials,
     supplementary_groups: Vec<u32>,
@@ -47,6 +48,7 @@ pub fn run_child() -> Result<i32, String> {
     )?;
     child.trace_exec = start.trace_exec;
     child.nice = start.nice;
+    child.umask = start.umask;
     child.io_policy = start.io_policy;
     child.credentials = start.credentials;
     child.supplementary_groups = start.supplementary_groups;
@@ -216,7 +218,7 @@ impl DarwinProcess {
             match kind {
                 0 => {
                     let path = self.spawn_string(a + 14, 1024)?;
-                    let file = self.open_fd(cwd, &path, word(8)?)?;
+                    let file = self.open_fd_with_mode(cwd, &path, word(8)?, word(12)? & 0xffff)?;
                     fds.insert(fd, file);
                 }
                 1 => {
@@ -322,6 +324,12 @@ impl DarwinProcess {
         if num == 59 || flags & SETEXEC != 0 {
             let mut vm = VmSpace::new();
             let mut vfs = GuestVfs::open(&self.vfs.runtime_dir).map_err(|_| ENOEXEC)?;
+            // Reserve inherited identities before the loader allocates new ones.
+            for entry in fds.values() {
+                if let FdKind::File { stat, .. } | FdKind::Dir { stat, .. } = &entry.kind {
+                    vfs.inherit_data_inode(&self.vfs, stat);
+                }
+            }
             let loaded =
                 load_guest_process(&mut vm, &mut vfs, &self.clock, &cwd, &program, &argv, &env)
                     .map_err(|_| ENOEXEC)?;
@@ -371,6 +379,7 @@ impl DarwinProcess {
             .map_err(|_| EINVAL)?;
         let start = Start {
             nice: self.nice,
+            umask: self.umask,
             io_policy: self.io_policy.clone(),
             credentials: self.credentials,
             supplementary_groups: self.supplementary_groups.clone(),

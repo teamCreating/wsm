@@ -45,15 +45,33 @@ try {
 }
 ```
 
-实测日志按顺序出现 `IOAccelerator` 匹配、`reims-vgpu opened RGFX context=1`、RGFX 命令与队列完成、`SwapEnd token=1`、`Vulkan BGRA8 1920x1080 upload and readback completed` 和 `reims-vgpu -> DXGI Present frame=1`。测试比对提交者 PID 与 WindowServer 的可执行文件路径，并检查 launchd、WindowServer 和 loginwindow 是否存活。
+实测日志包含 `IOAccelerator` 匹配、`reims-vgpu opened RGFX context=1`、RGFX 命令与队列完成、`SwapEnd token=1`、`Vulkan BGRA8 1920x1080 upload and readback completed` 和 `reims-vgpu -> DXGI Present frame=1`。测试比对提交者 PID 与 WindowServer 的可执行文件路径，并检查 launchd、WindowServer 和 loginwindow 是否存活。
 
 图形测试默认在首帧后观察 600 秒。首次启动时，LaunchServices 需要建库，登录画面可能几分钟后才出现。请在 Windows 前台查看 `WSM — macOS`，确认壁纸、时钟、账户和密码框实际可见。测试结束后窗口自动关闭。
 
 默认启用 `WSM_REQUIRE_STABLE_CONTENT=1`。在观察结束时，至少连续三帧需有超出单个 256×256 光标范围的颜色变化，且持续至少五秒。会话服务忽略 alpha、行尾填充和独立光标层，用累计计数检测轮询间隔内的中断。`WSM_REQUIRE_STABLE_CONTENT=0` 可单独跑首帧检查，默认观察十秒。此时加 `WSM_REQUIRE_CONTENT=1` 只要求出现一次非纯色帧，光标也可能满足条件。`WSM_REQUIRE_CURSOR_MOVEMENT=1` 要求同一个 WindowServer 进程提供的可见独立光标层在尺寸不变时，沿至少一条轴移动 32 像素。
 
-如需核对像素，可将 `WSM_CAPTURE_FRAMES_DIR` 设为现有的独立空目录。会话服务保存成功呈现的首帧，以及非纯色帧和超出光标范围的帧各自的第 1、8、64 张为 BMP，排除独立光标。截图可能包含客体屏幕上的个人信息，默认关闭。诊断结束后清除此变量。`WSM_TRACE_RGFX_PIXELS=1` 可另行查看 GPU 写回差异。
+如需核对像素，可将 `WSM_CAPTURE_FRAMES_DIR` 设为独立目录，图形测试会自动创建。会话服务保存成功呈现的首帧，以及非纯色帧和超出光标范围的帧各自的第 1、8、64 张为 BMP，排除独立光标。截图可能包含客体屏幕上的个人信息，诊断结束后清除此变量。
 
-在 26C62 上，修复前曾连续收到 3,697 张桌面帧，只有两张发生局部颜色变化，前台只见黑底和指针。修复后，前台窗口可见金门大桥壁纸、日期时间、`WSM Test` 账户和密码框。一次复用 LaunchServices 数据库的诊断运行中，最后 678 帧连续约 251 秒满足持续内容条件。这里尚未验证密码认证、用户桌面或注销返回。
+### 键鼠登录与注销
+
+以下命令从空的临时 Data 卷启动，不复用 LaunchServices 数据库。每次创建一次性本地测试账户，用真实的 Windows 窗口消息操作本会话的键鼠。不要同时运行其他固件测试，也不要在口令输入期间录屏或启用输入追踪。
+
+```powershell
+$env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
+$env:WSM_TEST_LOGIN = '1'
+$env:WSM_OBSERVE_SECONDS = '2100'
+$env:WSM_CAPTURE_FRAMES_DIR = "target/phase5/login-$(Get-Date -Format yyyyMMdd-HHmmss)"
+try {
+    cargo test --locked --release --test phase5_graphics window_server_desktop -- --ignored --nocapture --test-threads=1
+} finally {
+    Remove-Item Env:WSM_TEST_LOGIN, Env:WSM_OBSERVE_SECONDS, Env:WSM_CAPTURE_FRAMES_DIR, Env:WSM_REIMS_DLL
+}
+```
+
+登录模式自动测量六次鼠标移动，检查同一 WindowServer 提交的新光标层、热点和位置。单独测量可用 `WSM_MEASURE_CURSOR=1`。测试在登录控件稳定且所有自动截图完成后才输入随机口令。后续单帧截图用于核对桌面和返回的登录页，未设置保存目录时使用临时目录。
+
+通过 `launchctl print gui/501` 及作业详情确认同一个 Aqua 进程持续运行，审计令牌的登录 UID、有效 UID 均为 501，并有独立的审计会话。注销前还要检查应用菜单栏。注销后需确认原进程退出、直接查询原域返回 112 且明确报告域不存在、新 SecurityAgent 已启动。返回的密码框应对测试字符和退格产生可逆的像素变化。最后目视检查各阶段截图，排除黑屏、过渡动画和残留登录页。
 
 ## 登录服务的跨进程依赖
 

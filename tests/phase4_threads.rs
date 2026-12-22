@@ -36,6 +36,31 @@ fn register(p: &mut DarwinProcess, start: u64) {
 }
 
 #[test]
+fn fp16_fallback_resumes_at_the_next_instruction() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let data = p.ctx.sp - 128;
+    assert!(p.vm.write_u64(data + 16, data + 48));
+    assert!(p.vm.write_u64(data + 24, 42));
+    assert!(p.vm.write_u32(data + 64, 0));
+    p.ctx.x[19] = data;
+    p.ctx.x[22] = 256;
+    p.ctx.pc = code(
+        &mut p,
+        &[
+            0x9ee3_02c0, // ucvtf h0, x22
+            0xa941_2269, // ldp x9, x8, [x19, #16]
+            0x7d00_2120, // str h0, [x9, #16]
+            0xaa08_03e0, // mov x0, x8
+            mov(16, 1),
+            SVC,
+        ],
+    );
+    assert_eq!(p.run().unwrap(), 42);
+    assert_eq!(p.vm.read_u32(data + 64), Some(0x5c00));
+}
+
+#[test]
 fn custom_stack_tls_identity_and_termination() {
     let f = Fixture::new();
     let mut p = f.spawn("/").unwrap();

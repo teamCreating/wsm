@@ -8,10 +8,31 @@ const MUTEX_GRANT: u32 = 3; // exclusive + kernel-managed
 const CV_CLEAR: u32 = 1;
 const CV_PREPOST: u32 = 2;
 const EBUSY: i32 = 16;
+const RW_KERNEL: u32 = 1;
+const RW_EXCLUSIVE: u32 = 2;
+const RW_WRITERS: u32 = 4;
+const RW_OVERLAP: u32 = 0x40;
+const RW_RESET: u32 = 0x80;
+const RW_SAVED_WRITER: u32 = 4;
 
 pub(super) enum Prepost {
     Mutex { addr: u64, ticket: u32 },
     Cond { addr: u64, through: u32, count: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct RwHandoff {
+    through: u32,
+    unlocked: u32,
+    sequence: u32,
+}
+
+#[derive(Default)]
+pub(super) struct RwWaitQueue {
+    handoff: Option<RwHandoff>,
+    last_unlock: Option<u32>,
+    readers_through: Option<u32>,
+    reset_seen: bool,
 }
 
 fn newer(a: u32, b: u32) -> bool {
@@ -184,13 +205,146 @@ impl Threads {
         Ok(woke | self.cv_bits(addr))
     }
 
+    fn grant_rwlock(&mut self, addr: u64, queue: &mut RwWaitQueue) -> Option<u32> {
+        let handoff = queue.handoff?;
+        let tickets = || {
+            self.waiting.iter().filter_map(|w| match w.kind {
+                WaitKind::RwLock {
+                    addr: lock,
+                    ticket,
+                    writer,
+                } if lock == addr => Some((ticket, writer)),
+                _ => None,
+            })
+        };
+        // libpthread reserves tickets before entering the kernel. Wait for
+        // all reservations covered by the unlock before choosing the cohort.
+        let expected = handoff.through.wrapping_sub(handoff.unlocked) / INC;
+        let arrived = tickets()
+            .filter(|&(ticket, _)| !newer(ticket, handoff.through))
+            .count() as u32;
+        if arrived < expected {
+            return None;
+        }
+        queue.handoff = None;
+        queue.last_unlock = Some(handoff.unlocked);
+        queue.reset_seen = false;
+        if expected == 0 {
+            return Some(0);
+        }
+
+        let writer_tickets = || tickets().filter_map(|(ticket, writer)| writer.then_some(ticket));
+        let first_writer = writer_tickets().reduce(|a, b| if newer(a, b) { b } else { a });
+        let reader_can_run = |ticket| first_writer.is_none_or(|writer| newer(writer, ticket));
+        let readers = tickets()
+            .filter(|&(ticket, writer)| !writer && reader_can_run(ticket))
+            .count() as u32;
+        let writers = writer_tickets().count();
+        let (count, flags) = if readers == 0 {
+            let more_writers = if writers > 1 { RW_WRITERS } else { 0 };
+            (1, RW_KERNEL | RW_EXCLUSIVE | more_writers)
+        } else if writers != 0 {
+            (readers, RW_KERNEL | RW_WRITERS)
+        } else {
+            queue.readers_through = Some(handoff.sequence.wrapping_add(readers * INC) & COUNT);
+            (readers, 0)
+        };
+        let grant = count * INC | flags;
+        for _ in 0..self.waiting.len() {
+            let mut w = self.waiting.pop_front().unwrap();
+            let selected = match w.kind {
+                WaitKind::RwLock {
+                    addr: lock,
+                    ticket,
+                    writer,
+                } if lock == addr => {
+                    if readers == 0 {
+                        writer && first_writer == Some(ticket)
+                    } else {
+                        !writer && reader_can_run(ticket)
+                    }
+                }
+                _ => false,
+            };
+            if selected {
+                w.context.x[0] = grant.into();
+                if w.thread.suspend_count == 0 {
+                    self.ready.push_back((w.thread, w.context));
+                    continue;
+                }
+                w.kind = WaitKind::Suspended;
+            }
+            self.waiting.push_back(w);
+        }
+        Some(grant)
+    }
+
+    fn rwlock(
+        &mut self,
+        ctx: &mut ThreadContext,
+        num: u32,
+        addr: u64,
+        l: u32,
+        u: u32,
+        s: u32,
+    ) -> u32 {
+        let mut queue = self.rwlocks.remove(&addr).unwrap_or_default();
+        if l & RW_RESET != 0 && !queue.reset_seen {
+            queue = RwWaitQueue {
+                reset_seen: true,
+                ..Default::default()
+            };
+        }
+        let result = if num == 308 {
+            let u = u & COUNT;
+            let stale = queue.last_unlock.is_some_and(|last| !newer(u, last))
+                || queue
+                    .handoff
+                    .is_some_and(|handoff| newer(handoff.unlocked, u));
+            if stale {
+                0
+            } else {
+                queue.readers_through = None;
+                queue.handoff = Some(RwHandoff {
+                    through: l & COUNT,
+                    unlocked: u,
+                    sequence: s,
+                });
+                self.grant_rwlock(addr, &mut queue).unwrap_or(l)
+            }
+        } else if num == 306
+            && l & RW_WRITERS == 0
+            && s & RW_SAVED_WRITER == 0
+            && let Some(through) = queue.readers_through.filter(|&through| !newer(s, through))
+        {
+            // The reader reached the kernel while the previous batch was
+            // being installed by libpthread. Its grant advances S by one.
+            queue.readers_through = Some(through.wrapping_add(INC));
+            INC | RW_OVERLAP
+        } else {
+            self.park_psynch(
+                ctx,
+                WaitKind::RwLock {
+                    addr,
+                    ticket: l & COUNT,
+                    writer: num == 307,
+                },
+                None,
+            );
+            self.grant_rwlock(addr, &mut queue);
+            0
+        };
+        self.rwlocks.insert(addr, queue);
+        result
+    }
+
     fn psynch(&mut self, ctx: &mut ThreadContext, num: u32, args: [u64; 8]) -> Result<u32, i32> {
         let [addr, ls, ud, a3, a4, a5, a6, a7] = args;
         let l = ls as u32 & COUNT;
         let s = (ls >> 32) as u32 & COUNT;
         let u = ud as u32 & COUNT;
         let flags = match num {
-            301 | 302 => a4,
+            301 | 302 | 306..=308 => a4,
             303 => a3,
             304 => a7,
             305 => a5,
@@ -253,6 +407,7 @@ impl Threads {
                 }
                 self.park_psynch(ctx, WaitKind::Cond(addr, l), deadline);
             }
+            306..=308 => return Ok(self.rwlock(ctx, num, addr, ls as u32, u, a3 as u32)),
             312 => self.preposts.retain(|p| match p {
                 Prepost::Mutex { addr: a, ticket } => {
                     flags & 0x2000 == 0 || *a != addr || newer(*ticket, l)
@@ -273,6 +428,7 @@ mod tests {
 
     const M: u64 = 0x540;
     const CV: u64 = 0x580;
+    const RW: u64 = 0x5c0;
 
     fn call(t: &mut Threads, port: u32, num: u32, args: &[u64]) -> Result<u32, i32> {
         let mut regs = [0; 8];
@@ -281,6 +437,55 @@ mod tests {
         t.current.port = port;
         t.discard = false;
         t.psynch(&mut ThreadContext::default(), num, regs)
+    }
+
+    #[test]
+    fn rwlock_grants_readers_before_the_next_writer() {
+        let t = &mut Threads::default();
+        assert_eq!(call(t, 3, 307, &[RW, 0x487, 0, 0x100, 0x20]), Ok(0));
+        assert_eq!(call(t, 4, 306, &[RW, 0x383, 0, 0x100, 0x20]), Ok(0));
+        assert_eq!(call(t, 5, 306, &[RW, 0x283, 0, 0x100, 0x20]), Ok(0));
+        assert!(t.ready.is_empty());
+
+        assert_eq!(call(t, 2, 308, &[RW, 0x487, 0x100, 0x106, 0x20]), Ok(0x205));
+        assert_eq!(t.waiting.len(), 1);
+        for port in [4, 5] {
+            let (thread, context) = t.ready.pop_front().unwrap();
+            assert_eq!(thread.port, port);
+            assert_eq!(context.x[0], 0x205);
+        }
+        assert_eq!(call(t, 5, 308, &[RW, 0x405, 0x300, 0x306, 0x20]), Ok(0x103));
+        let (writer, context) = t.ready.pop_front().unwrap();
+        assert_eq!(writer.port, 3);
+        assert_eq!(context.x[0], 0x103);
+        assert!(t.waiting.is_empty());
+    }
+
+    #[test]
+    fn rwlock_unlock_before_wait_keeps_ticket_order_across_wrap() {
+        let t = &mut Threads::default();
+        assert_eq!(
+            call(t, 2, 308, &[RW, 0x187, 0xffff_ff00, 0xffff_ff06, 0x20]),
+            Ok(0x187)
+        );
+        assert_eq!(
+            call(t, 4, 306, &[RW, 0x181, 0xffff_ff00, 0xffff_ff06, 0x20]),
+            Ok(0)
+        );
+        assert!(t.ready.is_empty());
+        assert_eq!(
+            call(t, 3, 307, &[RW, 0x85, 0xffff_ff00, 0xffff_ff02, 0x20]),
+            Ok(0)
+        );
+        let (writer, context) = t.ready.pop_front().unwrap();
+        assert_eq!(writer.port, 3);
+        assert_eq!(context.x[0], 0x103);
+        assert_eq!(call(t, 3, 308, &[RW, 0x103, 0, 2, 0x20]), Ok(0x100));
+        let (reader, context) = t.ready.pop_front().unwrap();
+        assert_eq!(reader.port, 4);
+        assert_eq!(context.x[0], 0x100);
+        assert_eq!(call(t, 5, 306, &[RW, 0x201, 0, 2, 0x20]), Ok(0x140));
+        assert!(!t.discard);
     }
 
     #[test]

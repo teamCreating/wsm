@@ -247,6 +247,16 @@ type Key = (u64, i16, Option<u64>);
 #[derive(Default, Debug, Clone)]
 pub(super) struct Queue(Rc<RefCell<BTreeMap<Key, Registration>>>);
 
+impl Queue {
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+fn active_workloop(workloops: &BTreeMap<u64, Queue>, id: u64, queue: &Queue) -> bool {
+    workloops.get(&id).is_some_and(|current| current.same(queue))
+}
+
 #[derive(Default)]
 pub(super) struct Queues {
     workq: Queue,
@@ -291,7 +301,7 @@ impl DarwinProcess {
             .chain(self.events.workloops.iter().map(|(&id, q)| (id, q)))
             .any(|(id, q)| {
                 !self.events.owners.contains_key(&id)
-                    && !self.workq_busy(id)
+                    && !self.workq_busy(q)
                     && q.0
                         .borrow()
                         .values()
@@ -302,6 +312,7 @@ impl DarwinProcess {
     pub(super) fn return_workq_events(
         &mut self,
         id: u64,
+        queue: &Queue,
         addr: u64,
         count: u32,
     ) -> Result<(), i32> {
@@ -311,11 +322,11 @@ impl DarwinProcess {
         if count > i32::MAX as u32 {
             return Err(EINVAL);
         }
-        let queue = if id == 0 {
-            self.events.workq.clone()
-        } else {
-            self.events.workloops.get(&id).ok_or(ENOENT)?.clone()
-        };
+        // workloop_ctl can retire the loop during the upcall. Finish parking
+        // that worker without replaying changes onto a new loop with the same id.
+        if id != 0 && !active_workloop(&self.events.workloops, id, queue) {
+            return Ok(());
+        }
         for i in 0..count {
             let at = addr
                 .checked_add(i as u64 * Abi::Qos.size() as u64)
@@ -324,7 +335,7 @@ impl DarwinProcess {
             if self.trace_syscalls {
                 eprintln!("[wsm] return workq {change:x?}");
             }
-            self.change(&queue, change)?;
+            self.change(queue, change)?;
         }
         Ok(())
     }
@@ -334,10 +345,10 @@ impl DarwinProcess {
         buffer: u64,
         data: u64,
         size: u64,
-    ) -> Option<(u64, u32)> {
+    ) -> Option<(u64, Queue, u32)> {
         let queues = std::iter::once((0, self.events.workq.clone()))
             .chain(self.events.workloops.iter().map(|(&id, q)| (id, q.clone())))
-            .filter(|(id, _)| !self.events.owners.contains_key(id) && !self.workq_busy(*id))
+            .filter(|(id, q)| !self.events.owners.contains_key(id) && !self.workq_busy(q))
             .collect::<Vec<_>>();
         let mut scan = Scan::default();
         for (_, queue) in &queues {
@@ -361,7 +372,8 @@ impl DarwinProcess {
                     } else if ev.flags & DISPATCH != 0 {
                         note.disabled = true;
                     }
-                    return Some((id, ev.qos));
+                    drop(notes);
+                    return Some((id, queue, ev.qos));
                 }
             }
         }
@@ -825,7 +837,7 @@ impl DarwinProcess {
                 .events
                 .workloops
                 .iter()
-                .find_map(|(&id, q)| Rc::ptr_eq(&q.0, &queue.0).then_some(id))
+                .find_map(|(&id, q)| q.same(queue).then_some(id))
                 .ok_or(EINVAL)?;
             if ev.fflags & THREAD_REQUEST != 0 && ev.id != id {
                 return Err(EINVAL);
@@ -956,6 +968,22 @@ struct DataBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_workloop_return_cannot_target_a_reused_id() {
+        let mut workloops = BTreeMap::new();
+        let original = Queue::default();
+        workloops.insert(91, original.clone());
+        assert!(active_workloop(&workloops, 91, &original));
+
+        workloops.remove(&91);
+        assert!(!active_workloop(&workloops, 91, &original));
+
+        let replacement = Queue::default();
+        workloops.insert(91, replacement.clone());
+        assert!(!active_workloop(&workloops, 91, &original));
+        assert!(active_workloop(&workloops, 91, &replacement));
+    }
 
     #[test]
     fn poll_batches_only_enabled_session_notes_and_refreshes_at_the_chunk_boundary() {

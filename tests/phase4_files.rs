@@ -17,6 +17,126 @@ fn call(p: &mut DarwinProcess, number: i32, args: &[u64]) -> Result<u64, i32> {
 }
 
 #[test]
+fn madv_zero_clears_reused_calloc_storage_and_keeps_adjacent_pages() {
+    use wsm::vm::GUEST_PAGE_SIZE as PAGE;
+
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = 0x74_8140_0000;
+    let size = 0x28000;
+    let table = base + PAGE;
+    p.vm.map_anon_fixed(base, 2 * PAGE + size, 3, 7).unwrap();
+    for offset in (0..size + 2 * PAGE).step_by(PAGE as usize) {
+        assert!(p.vm.write_u64(base + offset, u64::MAX));
+    }
+    assert!(p.vm.write_u64(table + size - 8, 123));
+    // Darwin malloc reuses dirty pages and asks the kernel to zero them.
+    assert_eq!(call(&mut p, 75, &[table, size, 11]), Ok(0));
+    let mut bytes = vec![1; size as usize];
+    assert!(p.vm.guest_read_bytes(table, &mut bytes));
+    assert!(bytes.iter().all(|&b| b == 0));
+    assert_eq!(p.vm.read_u64(base), Some(u64::MAX));
+    assert_eq!(p.vm.read_u64(table + size), Some(u64::MAX));
+    assert!(p.vm.write_u64(table, 42));
+    assert_eq!(p.vm.read_u64(table), Some(42));
+}
+
+#[test]
+fn madv_zero_validates_the_range_and_rejects_executable_or_read_only_memory() {
+    use wsm::vm::GUEST_PAGE_SIZE as PAGE;
+
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = 0x7_0000_0000;
+    p.vm.map_anon_fixed(base, PAGE, 3, 7).unwrap();
+    assert!(p.vm.write_u64(base, 42));
+    assert_eq!(call(&mut p, 75, &[base, PAGE + 1, 11]), Err(22));
+    assert_eq!(call(&mut p, 75, &[base, u64::MAX, 11]), Err(22));
+    assert_eq!(call(&mut p, 75, &[base, 0, 11]), Ok(0));
+    for prot in [1, 7] {
+        p.vm.map_anon_fixed(base + PAGE, PAGE, prot, 7).unwrap();
+        assert_eq!(call(&mut p, 75, &[base, 2 * PAGE, 11]), Err(1));
+        assert_eq!(p.vm.read_u64(base), Some(42));
+    }
+}
+
+#[test]
+fn data_creation_uses_umask_once_and_fchmod_preserves_the_file_type() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    let out = path + 256;
+    assert!(p.vm.guest_write_bytes(path, b"/tmp/metadata\0"));
+    assert_eq!(call(&mut p, 60, &[0o077]), Ok(0o022));
+    let fd = call(&mut p, 5, &[path, 0x202, 0o666]).unwrap();
+    let dup = call(&mut p, 41, &[fd]).unwrap();
+    assert_eq!(call(&mut p, 339, &[fd, out]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4).unwrap() & 0xffff, 0o100600);
+    // Opening an existing file with O_CREAT must not overwrite the mode.
+    assert_eq!(call(&mut p, 60, &[0]), Ok(0o077));
+    let other = call(&mut p, 398, &[path, 0x200, 0o777]).unwrap();
+    assert_eq!(call(&mut p, 339, &[other, out]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4).unwrap() & 0xffff, 0o100600);
+    assert_eq!(call(&mut p, 60, &[0o077]), Ok(0));
+    assert_eq!(call(&mut p, 124, &[fd, 0o47640]), Ok(0));
+    for n in [fd, dup, other] {
+        assert_eq!(call(&mut p, 339, &[n, out]), Ok(0));
+        assert_eq!(p.vm.read_u32(out + 4).unwrap() & 0xffff, 0o100640);
+    }
+    assert_eq!(call(&mut p, 124, &[other, 0o600]), Ok(0));
+    assert!(p.vm.guest_write_bytes(path + 64, b"/tmp/renamed\0"));
+    assert_eq!(call(&mut p, 128, &[path, path + 64]), Ok(0));
+    let mut after = fixture.spawn("/").unwrap();
+    let st = after.vfs.stat("/", "/tmp/renamed", true).unwrap();
+    assert_eq!(st.mode, 0o100600);
+    assert_eq!(st.size, 0);
+}
+
+#[test]
+fn directory_creation_and_relative_open_persist_data_permissions() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    assert_eq!(call(&mut p, 60, &[0o027]), Ok(0o022));
+    assert!(p.vm.guest_write_bytes(path, b"/tmp/private\0"));
+    assert_eq!(call(&mut p, 136, &[path, 0o777]), Ok(0));
+    let dir = call(&mut p, 5, &[path, 0, 0]).unwrap();
+    assert_eq!(p.vfs.stat("/", "/tmp/private", true).unwrap().mode, 0o40750);
+    assert_eq!(call(&mut p, 124, &[dir, 0o700]), Ok(0));
+    assert!(p.vm.guest_write_bytes(path, b"subdir\0"));
+    assert_eq!(call(&mut p, 475, &[dir, path, 0o777]), Ok(0));
+    assert!(p.vm.guest_write_bytes(path, b"subdir/file\0"));
+    call(&mut p, 463, &[dir, path, 0x202, 0o666]).unwrap();
+    let mut after = fixture.spawn("/").unwrap();
+    for (path, mode) in [
+        ("/tmp/private", 0o40700),
+        ("/tmp/private/subdir", 0o40750),
+        ("/tmp/private/subdir/file", 0o100640),
+    ] {
+        assert_eq!(after.vfs.stat("/", path, true).unwrap().mode, mode);
+    }
+}
+
+#[test]
+fn fchmod_respects_the_data_boundary_and_guest_owner() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    assert_eq!(call(&mut p, 124, &[9876, 0o700]), Err(9));
+    assert!(p.vm.guest_write_bytes(path, b"/bin/testprog\0"));
+    let system = call(&mut p, 5, &[path, 0, 0]).unwrap();
+    assert_eq!(call(&mut p, 124, &[system, 0o700]), Err(30));
+    assert!(p.vm.guest_write_bytes(path, b"/tmp/owned\0"));
+    let fd = call(&mut p, 5, &[path, 0x202, 0o600]).unwrap();
+    assert_eq!(call(&mut p, 23, &[501]), Ok(0));
+    assert_eq!(call(&mut p, 124, &[fd, 0o777]), Err(1));
+    assert_eq!(p.vfs.stat("/", "/tmp/owned", true).unwrap().mode, 0o100600);
+    // A guest cannot name the host metadata stream directly.
+    assert!(p.vm.guest_write_bytes(path, b"/tmp/owned:wsm.mode\0"));
+    assert!(call(&mut p, 5, &[path, 2, 0]).is_err());
+}
+
+#[test]
 fn guarded_writes_preserve_offset_for_positioned_io() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();
@@ -246,7 +366,7 @@ fn guest_files_preserve_offsets_flags_and_object_identity() {
     assert!(p.vm.write_u32(attrs + 16, 0x200));
     for (num, arg) in [(220, dest), (228, fd)] {
         assert_eq!(call(&mut p, num, &[arg, attrs, out, 256, 0]), Ok(0));
-        assert_eq!(p.vm.read_u32(out + 12), Some(GUEST_DEV_DATA));
+        assert_eq!(p.vm.read_u32(out + 12), Some(GUEST_DEV_ROOTFS));
         assert_eq!(p.vm.read_u64(out + 20), Some(ino));
         assert_eq!(p.vm.read_u64(out + 36), Some(3));
         for (pos, text) in [(out + 4, "moved"), (out + 28, "/private/tmp/moved")] {
@@ -255,6 +375,8 @@ fn guest_files_preserve_offsets_flags_and_object_identity() {
             assert_eq!(p.vm.read_u32(pos + 4), Some(text.len() as u32 + 1));
         }
     }
+    // The four-argument syscall must ignore any live caller value in x4.
+    p.ctx.x[4] = 0xdead_beef;
     assert_eq!(call(&mut p, 427, &[data, 4, out + 12, ino]), Err(34));
     assert_eq!(call(&mut p, 427, &[data, 256, out + 12, ino]), Ok(19));
     assert_eq!(p.vm.read_cstring(data, 256).unwrap(), "/private/tmp/moved");
@@ -321,6 +443,121 @@ fn volume_enumeration_matches_statfs_and_directory_attributes() {
     assert_eq!(p.vm.read_u32(out + 4), Some(0x5001));
     assert_eq!(p.vm.read_u32(out + 12), Some(2));
     assert_eq!(p.vm.read_u32(out + 28), Some(2));
+}
+
+#[test]
+fn mounted_data_and_the_home_firmlink_share_one_directory() {
+    let fixture = Fixture::new();
+    let mount = "/System/Volumes/Data";
+    let home = "/Users/phase-test";
+    fs::create_dir_all(fixture.0.join("rootfs/System/Volumes/Data")).unwrap();
+    fs::create_dir_all(fixture.0.join("rootfs/Users")).unwrap();
+    fs::create_dir_all(fixture.0.join("Data/Users/phase-test")).unwrap();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    let list = path + 256;
+    let out = path - 4096;
+    let put_path = |p: &mut DarwinProcess, name: &str| {
+        assert!(p.vm.guest_write_bytes(path, format!("{name}\0").as_bytes()));
+    };
+    let attr_string = |p: &mut DarwinProcess, pos| {
+        let offset = p.vm.read_u32(pos).unwrap() as u64;
+        p.vm.read_cstring(pos + offset, 1024).unwrap()
+    };
+
+    put_path(&mut p, mount);
+    assert_eq!(call(&mut p, 345, &[path, out]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 48), Some(GUEST_DEV_DATA));
+    assert_eq!(p.vm.read_cstring(out + 88, 1024).unwrap(), mount);
+    assert_eq!(call(&mut p, 338, &[path, out]), Ok(0));
+    let mount_ino = p.vm.read_u64(out + 8).unwrap();
+    assert!(p.vm.guest_write_bytes(list, &[0; 24]));
+    assert!(p.vm.write_u32(list, 5));
+    assert!(p.vm.write_u32(list + 12, 4)); // ATTR_DIR_MOUNTSTATUS
+    assert_eq!(call(&mut p, 220, &[path, list, out, 8, 0]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4), Some(1));
+
+    let users = p.vfs.stat("/", "/Users", true).unwrap();
+    assert_eq!(users.dev, GUEST_DEV_DATA);
+    let root = p.vfs.stat("/", "/", true).unwrap();
+    put_path(&mut p, "/");
+    assert_eq!(call(&mut p, 338, &[path, out]), Ok(0));
+    assert_eq!(p.vm.read_u32(out), Some(GUEST_DEV_ROOTFS));
+
+    for dir in ["/", mount] {
+        let entries = p.vfs.read_dir(dir).unwrap();
+        let item = entries.iter().find(|entry| entry.name == "Users").unwrap();
+        assert_eq!(item.ino, users.ino);
+    }
+    put_path(&mut p, "/Users");
+    assert!(p.vm.guest_write_bytes(list, &[0; 24]));
+    assert!(p.vm.write_u32(list, 5));
+    assert!(p.vm.write_u32(list + 4, 0x0400_0000)); // ATTR_CMN_PARENTID
+    assert_eq!(call(&mut p, 220, &[path, list, out, 16, 0]), Ok(0));
+    assert_eq!(p.vm.read_u64(out + 4), Some(root.ino));
+    assert_eq!(call(&mut p, 220, &[path, list, out, 16, 0x200]), Ok(0));
+    assert_eq!(p.vm.read_u64(out + 4), Some(mount_ino));
+
+    // Finder walks /Users using device ID, type, full path and mount status.
+    assert!(p.vm.write_u32(list + 4, 0x0800_000a));
+    assert!(p.vm.write_u32(list + 12, 4));
+    assert_eq!(call(&mut p, 220, &[path, list, out, 64, 0x21]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4), Some(GUEST_DEV_ROOTFS));
+    assert_eq!(p.vm.read_u32(out + 20), Some(0));
+    assert_eq!(attr_string(&mut p, out + 12), "/Users");
+    assert_eq!(call(&mut p, 220, &[path, list, out, 64, 0x221]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4), Some(GUEST_DEV_DATA));
+
+    let canonical = p.vfs.stat("/", home, true).unwrap();
+    put_path(&mut p, &format!("{mount}{home}"));
+    let fd = call(&mut p, 5, &[path, 0, 0]).unwrap();
+    assert_eq!(call(&mut p, 339, &[fd, out]), Ok(0));
+    assert_eq!(p.vm.read_u32(out), Some(GUEST_DEV_ROOTFS));
+    assert_eq!(p.vm.read_u64(out + 8), Some(canonical.ino));
+    assert_eq!(call(&mut p, 470, &[fd, 0, out, 0x600]), Ok(0));
+    assert_eq!(p.vm.read_u32(out), Some(GUEST_DEV_DATA));
+    assert_eq!(p.vm.read_u64(out + 8), Some(canonical.ino));
+
+    assert!(p.vm.write_u32(list + 4, 0x0e00_0005)); // Name, fsid, file ID, parent ID, full path.
+    assert!(p.vm.write_u32(list + 12, 0));
+    assert_eq!(call(&mut p, 228, &[fd, list, out, 512, 0]), Ok(0));
+    assert_eq!(attr_string(&mut p, out + 4), "phase-test");
+    assert_eq!(p.vm.read_u32(out + 12), Some(GUEST_DEV_ROOTFS));
+    assert_eq!(p.vm.read_u64(out + 20), Some(canonical.ino));
+    assert_eq!(p.vm.read_u64(out + 28), Some(users.ino));
+    assert_eq!(attr_string(&mut p, out + 36), home);
+    assert_eq!(
+        call(&mut p, 427, &[path, 256, out + 12, canonical.ino]),
+        Ok(home.len() as u64 + 1)
+    );
+    assert_eq!(p.vm.read_cstring(path, 256).unwrap(), home);
+    assert_eq!(
+        call(&mut p, 217, &[path, 256, out + 12, canonical.ino, 0x200]),
+        Err(2)
+    );
+    assert_eq!(call(&mut p, 92, &[fd, 50, out]), Ok(0));
+    assert_eq!(p.vm.read_cstring(out, 256).unwrap(), home);
+    assert_eq!(call(&mut p, 92, &[fd, 102, out]), Ok(0));
+    assert_eq!(
+        p.vm.read_cstring(out, 256).unwrap(),
+        format!("{mount}{home}")
+    );
+    assert!(p.vm.write_u32(list + 4, 0));
+    assert!(p.vm.write_u32(list + 20, 0xa0)); // Physical path and real fsid.
+    assert_eq!(call(&mut p, 228, &[fd, list, out, 512, 0x20]), Ok(0));
+    assert_eq!(attr_string(&mut p, out + 4), format!("{mount}{home}"));
+    assert_eq!(p.vm.read_u32(out + 12), Some(GUEST_DEV_DATA));
+    assert!(p.vm.write_u64(list, GUEST_DEV_DATA as u64));
+    assert_eq!(
+        call(&mut p, 217, &[out, 256, list, canonical.ino, 0x280]),
+        Ok((mount.len() + home.len() + 1) as u64)
+    );
+    assert_eq!(
+        p.vm.read_cstring(out, 256).unwrap(),
+        format!("{mount}{home}")
+    );
+    put_path(&mut p, &format!("{mount}/phase-test"));
+    assert_eq!(call(&mut p, 338, &[path, out]), Err(2));
 }
 
 #[test]
@@ -414,4 +651,61 @@ fn data_is_writable_and_system_stays_read_only() {
         assert!(p.vm.guest_write_bytes(path, format!("{value}\0").as_bytes()));
         assert!(call(&mut p, 5, &[path, 0x201, 0]).is_err());
     }
+}
+
+#[test]
+fn getattrlist_omits_cmn_error_on_successful_entries() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.0.join("rootfs/System/FeatureFlags/Domain")).unwrap();
+    fs::write(
+        fixture
+            .0
+            .join("rootfs/System/FeatureFlags/Domain/MenuBar.plist"),
+        b"plist",
+    )
+    .unwrap();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    let list = path + 128;
+    let out = path - 4096;
+
+    // Request ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE.
+    assert!(p.vm.guest_write_bytes(list, &[0; 24]));
+    assert!(p.vm.write_u32(list, 5));
+    assert!(p.vm.write_u32(list + 4, 0xa000_0009));
+
+    // Directory getattrlist: ATTR_CMN_ERROR must be cleared in returned_attrs and omitted from payload.
+    assert!(p.vm.guest_write_bytes(path, b"/System/FeatureFlags/Domain\0"));
+    assert_eq!(call(&mut p, 220, &[path, list, out, 256, 0x25]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4), Some(0x8000_0009));
+    // Layout: [len:4][returned:20][name_attrref:8][objtype:4] -> objtype at +32 = VDIR (2).
+    assert_eq!(p.vm.read_u32(out + 32), Some(2));
+    let name_off = p.vm.read_u32(out + 24).unwrap() as u64;
+    assert_eq!(
+        p.vm.read_cstring(out + 24 + name_off, 64).unwrap(),
+        "Domain"
+    );
+
+    // Regular file getattrlist: same layout, objtype = VREG (1).
+    assert!(p.vm.guest_write_bytes(path, b"/System/FeatureFlags/Domain/MenuBar.plist\0"));
+    assert_eq!(call(&mut p, 220, &[path, list, out, 256, 0x25]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4), Some(0x8000_0009));
+    assert_eq!(p.vm.read_u32(out + 32), Some(1));
+
+    // getattrlistbulk on the directory also clears ATTR_CMN_ERROR on successful entries.
+    assert!(p.vm.guest_write_bytes(path, b"/System/FeatureFlags/Domain\0"));
+    let dir = call(&mut p, 5, &[path, 0x0010_0000, 0]).unwrap();
+    assert_eq!(call(&mut p, 461, &[dir, list, out, 256, 0x25]), Ok(1));
+    assert_eq!(p.vm.read_u32(out + 4), Some(0x8000_0009));
+    assert_eq!(p.vm.read_u32(out + 32), Some(1));
+    let bulk_off = p.vm.read_u32(out + 24).unwrap() as u64;
+    assert_eq!(
+        p.vm.read_cstring(out + 24 + bulk_off, 64).unwrap(),
+        "MenuBar.plist"
+    );
+    assert_eq!(call(&mut p, 6, &[dir]), Ok(0));
+
+    // Requesting ATTR_CMN_ERROR without ATTR_CMN_RETURNED_ATTRS fails with EINVAL.
+    assert!(p.vm.write_u32(list + 4, 0x2000_0008));
+    assert_eq!(call(&mut p, 220, &[path, list, out, 256, 0]), Err(22));
 }

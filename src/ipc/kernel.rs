@@ -310,6 +310,26 @@ impl Space {
         }
         Ok(Transfer { id, kind })
     }
+    fn take_message(&mut self, n: u32, disposition: u32) -> Kr<Transfer> {
+        let Some(Right::Dead(_)) = self.names.get(&n) else {
+            return self.take(n, disposition);
+        };
+        let kind = match disposition {
+            17 | 19 => 17,
+            18 => 18,
+            _ => return Err(INVALID_RIGHT),
+        };
+        if disposition != 19 {
+            let Some(Right::Dead(refs)) = self.names.get_mut(&n) else {
+                unreachable!();
+            };
+            *refs = updated(*refs, -1)?;
+            if *refs == 0 {
+                self.remove(n);
+            }
+        }
+        Ok(Transfer { id: Id::MAX, kind })
+    }
     fn insert(&mut self, n: u32, source: u32, d: u32) -> Kr<u32> {
         if n == 0 || n == u32::MAX {
             return Err(INVALID_NAME);
@@ -1559,7 +1579,8 @@ impl Kernel {
             }
             Request::Audit(request) => Reply::Audit(state.audit(t, request)),
             Request::CaptureNextFrame => {
-                self.capture_next.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.capture_next
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Reply::Value(Ok(0));
             }
             Request::LastPresentation => {
@@ -1621,6 +1642,29 @@ impl Kernel {
             Request::SetImage(path, parent, group) => {
                 state.tasks.get_mut(&t).unwrap().image = Some((path, parent, group));
                 return Reply::Value(Ok(0));
+            }
+            Request::Processes => {
+                let mut processes = Vec::new();
+                for (&id, task) in &state.tasks {
+                    // Observers have a Mach namespace but no guest image.
+                    let Some((path, parent, pgid)) = &task.image else {
+                        continue;
+                    };
+                    let name = path.rsplit('/').next().unwrap_or("").as_bytes();
+                    let mut comm = [0; 16];
+                    let len = name.len().min(comm.len());
+                    comm[..len].copy_from_slice(&name[..len]);
+                    let init = state.init == Some(id);
+                    processes.push(ProcessInfo {
+                        pid: if init { 1 } else { id as u32 },
+                        parent: if init { 0 } else { *parent },
+                        pgid: *pgid,
+                        comm,
+                        user: task.credentials.user,
+                        group: task.credentials.group,
+                    });
+                }
+                return Reply::Processes(processes);
             }
             Request::Image(pid) => {
                 let id = if pid == 1 {

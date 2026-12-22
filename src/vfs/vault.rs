@@ -66,6 +66,8 @@ mod tests {
         fs::write(&secret, b"content").unwrap();
         let st = owner.stat("/", &path, true).unwrap();
         assert_eq!(st.size, 7);
+        let mounted = format!("{DATA_MOUNT}{path}");
+        assert_eq!(owner.stat("/", &mounted, true).unwrap().ino, st.ino);
         let mut guest = GuestVfs::empty_at(tmp.path());
         guest.storage_classes.push(CLASS.to_ascii_lowercase());
         let alias = path.strip_prefix("/private").unwrap();
@@ -78,6 +80,7 @@ mod tests {
             &dir,
             &path,
             alias,
+            &mounted,
             &format!("{PARENT}/link"),
             &format!("{dir}/../other"),
         ] {

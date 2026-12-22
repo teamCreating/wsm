@@ -4,7 +4,7 @@
 //! allocation granularity and maintains a sparse 16 MiB reserved `page_table` (on-demand
 //! `MEM_COMMIT` per 4 KiB host page) for `x86sim/dynarmic` inline fast-path accesses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::fs::File;
 use std::path::Path;
@@ -50,6 +50,7 @@ pub const PROT_EXEC: u32 = 0x4;
 const PROT_ALL: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 const KERN_INVALID_ADDRESS: i32 = 1;
 const KERN_PROTECTION_FAILURE: i32 = 2;
+const KERN_NO_ACCESS: i32 = 8;
 
 fn check_protection(prot: u32, max_prot: u32) -> Result<(), String> {
     if prot & !max_prot != 0 || max_prot & !PROT_ALL != 0 {
@@ -91,6 +92,162 @@ pub struct VmFault {
     pub addr: u64,
     pub is_write: bool,
     pub is_exec: bool,
+}
+
+/// One leaf of the guest map. Object IDs never contain host addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmRegion {
+    pub base: u64,
+    pub len: u64,
+    pub prot: u32,
+    pub max_prot: u32,
+    pub offset: u64,
+    pub object_id: u64,
+    pub shared: bool,
+    pub external_pager: bool,
+}
+
+impl VmRegion {
+    fn end(self) -> u64 {
+        self.base + self.len
+    }
+
+    fn slice(self, start: u64, end: u64) -> Self {
+        debug_assert!(self.base <= start && start < end && end <= self.end());
+        Self {
+            base: start,
+            len: end - start,
+            offset: self.offset + (start - self.base),
+            ..self
+        }
+    }
+}
+
+/// Object boundaries are independent of demand paging. Keep one entry per
+/// mapping or protection run, including reservations without individual PTEs.
+#[derive(Default)]
+struct RegionMap {
+    entries: BTreeMap<u64, VmRegion>,
+    next_id: u64,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    sections: std::hash::RandomState,
+}
+
+impl RegionMap {
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn section_id(&self, mapping: &SharedMapping) -> u64 {
+        use std::hash::BuildHasher;
+        // A section can be opened through multiple handles in this task.
+        // Use a task-local opaque ID, separate from sequential private IDs.
+        self.sections.hash_one(mapping.name()) | (1 << 63)
+    }
+
+    fn containing(&self, addr: u64) -> Option<VmRegion> {
+        let (_, region) = self.entries.range(..=addr).next_back()?;
+        (addr < region.end()).then_some(*region)
+    }
+
+    fn split(&mut self, addr: u64) {
+        if let Some(region) = self.containing(addr)
+            && addr != region.base
+        {
+            self.entries
+                .insert(region.base, region.slice(region.base, addr));
+            self.entries.insert(addr, region.slice(addr, region.end()));
+        }
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        self.split(start);
+        self.split(end);
+        while let Some((&base, _)) = self.entries.range(start..end).next() {
+            self.entries.remove(&base);
+        }
+    }
+
+    fn replace(&mut self, region: VmRegion) {
+        self.remove(region.base, region.end());
+        self.entries.insert(region.base, region);
+    }
+
+    fn new_region(&mut self, base: u64, len: u64, prot: u32, max_prot: u32) -> VmRegion {
+        VmRegion {
+            base,
+            len,
+            prot,
+            max_prot,
+            offset: 0,
+            object_id: self.next_id(),
+            shared: false,
+            external_pager: false,
+        }
+    }
+
+    fn edit(&mut self, start: u64, end: u64, mut change: impl FnMut(&mut VmRegion)) {
+        self.split(start);
+        self.split(end);
+        for (_, region) in self.entries.range_mut(start..end) {
+            change(region);
+        }
+        // Rejoin matching neighbours when a protection change is undone.
+        let mut key = self
+            .entries
+            .range(..start)
+            .next_back()
+            .filter(|(_, region)| region.end() == start)
+            .map_or(start, |(&k, _)| k);
+        while key < end {
+            let Some(&left) = self.entries.get(&key) else {
+                break;
+            };
+            let Some(&right) = self.entries.get(&left.end()) else {
+                break;
+            };
+            if left.object_id == right.object_id
+                && left.offset + left.len == right.offset
+                && left.prot == right.prot
+                && left.max_prot == right.max_prot
+                && left.shared == right.shared
+                && left.external_pager == right.external_pager
+            {
+                self.entries.remove(&right.base);
+                self.entries.get_mut(&key).unwrap().len += right.len;
+            } else {
+                key = right.base;
+            }
+        }
+    }
+
+    fn remap(&mut self, src: u64, dst: u64, size: u64, copy: bool, prot: Option<u32>) {
+        // Snapshot all source runs first, including overlapping remaps.
+        let mut views = Vec::new();
+        let mut at = src;
+        while at < src + size {
+            let region = self.containing(at).expect("validated remap source");
+            let mut view = region.slice(at, region.end().min(src + size));
+            view.base = dst + (at - src);
+            view.prot = prot.unwrap_or(view.prot);
+            view.shared = !copy;
+            if copy {
+                view.object_id = self.next_id();
+                view.offset = 0;
+                view.external_pager = false;
+            }
+            views.push(view);
+            at += view.len;
+        }
+        if !copy {
+            self.edit(src, src + size, |region| region.shared = true);
+        }
+        self.remove(dst, dst + size);
+        self.entries
+            .extend(views.into_iter().map(|region| (region.base, region)));
+    }
 }
 
 /// Read-only memory-mapped host file (e.g., `dyld_shared_cache_arm64e` subcaches) backed by
@@ -469,6 +626,7 @@ impl Drop for SparsePageTable {
 /// Unified 16 KiB guest virtual memory space.
 pub struct VmSpace {
     pages: HashMap<u64, PageEntry>,
+    regions: RegionMap,
     // XZM reserves tens of GiB per process with current and maximum
     // protection NONE. Only subsequent fixed replacements need PTEs.
     guards: Vec<std::ops::Range<u64>>,
@@ -497,6 +655,7 @@ impl VmSpace {
         page_table.commit_all_demand_zero();
         Self {
             pages: HashMap::new(),
+            regions: RegionMap::default(),
             guards: Vec::new(),
             page_table,
             page_table_fully_committed: true,
@@ -510,6 +669,18 @@ impl VmSpace {
 
     pub fn page_table_ptr(&self) -> *mut *mut c_void {
         self.page_table.as_ptr()
+    }
+
+    /// Mach VM enumeration returns the containing mapping or the first mapping
+    /// beyond a hole. No lookup may materialize lazy or copy-on-write pages.
+    pub fn region_at_or_after(&self, addr: u64) -> Option<VmRegion> {
+        self.regions.containing(addr).or_else(|| {
+            self.regions
+                .entries
+                .range(addr..)
+                .next()
+                .map(|(_, region)| *region)
+        })
     }
 
     pub fn take_icache_invalidations(&mut self) -> Vec<(u64, u64)> {
@@ -681,6 +852,8 @@ impl VmSpace {
         }
         let start_vpn = base >> GUEST_PAGE_SHIFT;
         let count = size >> GUEST_PAGE_SHIFT;
+        let region = self.regions.new_region(base, size, prot, max_prot);
+        self.regions.replace(region);
         if max_prot == PROT_NONE && count > 65536 && self.is_range_free(base, size) {
             self.guards.push(base..base + size);
             return Ok(base);
@@ -787,6 +960,13 @@ impl VmSpace {
             }
         }
         let owner: Arc<dyn std::any::Any> = owner;
+        let region = self.regions.new_region(base, size, RW, RW);
+        self.regions.replace(VmRegion {
+            offset,
+            shared: true,
+            external_pager: true,
+            ..region
+        });
         for vpn in start..end {
             let index = offset + ((vpn - start) << GUEST_PAGE_SHIFT);
             // SAFETY: every complete page is in the caller's allocation.
@@ -831,6 +1011,21 @@ impl VmSpace {
             .checked_add(size)
             .ok_or("file mapping offset overflow")?;
         self.remove_guards(base, base + size);
+        let file_len = align_up_16k((file.len() as u64).saturating_sub(file_offset).min(size));
+        if file_len > 0 {
+            let region = self.regions.new_region(base, file_len, prot, max_prot);
+            self.regions.replace(VmRegion {
+                offset: file_offset,
+                external_pager: true,
+                ..region
+            });
+        }
+        if file_len < size {
+            let bss = self
+                .regions
+                .new_region(base + file_len, size - file_len, prot, max_prot);
+            self.regions.replace(bss);
+        }
         let start_vpn = base >> GUEST_PAGE_SHIFT;
         let count = size >> GUEST_PAGE_SHIFT;
         for i in 0..count {
@@ -885,6 +1080,8 @@ impl VmSpace {
             ));
         }
         self.remove_guards(base, base + size);
+        let region = self.regions.new_region(base, size, prot, max_prot);
+        self.regions.replace(region);
         let start_vpn = base >> GUEST_PAGE_SHIFT;
         let count = size >> GUEST_PAGE_SHIFT;
         for i in 0..count {
@@ -990,6 +1187,7 @@ impl VmSpace {
             aliases.push(alias);
         }
         self.remove_guards(dst_base, dst_base + size);
+        self.regions.remap(src_base, dst_base, size, copy, dst_prot);
         for (i, aliased) in aliases.into_iter().enumerate() {
             let dst_vpn = (dst_base >> GUEST_PAGE_SHIFT) + i as u64;
             let fast_ptr = aliased.fast_rw_ptr();
@@ -1011,6 +1209,7 @@ impl VmSpace {
             return;
         }
         self.remove_guards(start, end);
+        self.regions.remove(start, end);
         let start_vpn = start >> GUEST_PAGE_SHIFT;
         let end_vpn = end >> GUEST_PAGE_SHIFT;
         for vpn in start_vpn..end_vpn {
@@ -1018,6 +1217,51 @@ impl VmSpace {
             self.update_page_table_entry(vpn, std::ptr::null_mut());
         }
         self.pending_icache_invalidations.push((start, end - start));
+    }
+
+    /// Darwin MADV_ZERO clears resident anonymous pages in place. In particular,
+    /// keep aliases coherent and don't allocate backing for demand-zero pages.
+    pub(crate) fn zero_pages(&mut self, base: u64, size: u64) -> Result<(), i32> {
+        if size == 0 {
+            return Ok(());
+        }
+        let end = base.checked_add(size).ok_or(KERN_INVALID_ADDRESS)?;
+        if base < GUEST_VA_MIN || end > GUEST_VA_MAX {
+            return Err(KERN_INVALID_ADDRESS);
+        }
+        let pages = (base >> GUEST_PAGE_SHIFT)..(align_up_16k(end) >> GUEST_PAGE_SHIFT);
+        // Check the whole range before touching a single byte.
+        for vpn in pages.clone() {
+            let Some(entry) = self.pages.get(&vpn) else {
+                return Err(
+                    if self.regions.containing(vpn << GUEST_PAGE_SHIFT).is_some() {
+                        KERN_PROTECTION_FAILURE // sparse guard
+                    } else {
+                        KERN_INVALID_ADDRESS
+                    },
+                );
+            };
+            if entry.prot & (PROT_WRITE | PROT_EXEC) != PROT_WRITE {
+                return Err(KERN_PROTECTION_FAILURE);
+            }
+            if entry.cow {
+                return Err(KERN_NO_ACCESS);
+            }
+            if matches!(
+                entry.backing,
+                PageBacking::FileView { .. } | PageBacking::Device(_)
+            ) {
+                return Err(KERN_PROTECTION_FAILURE);
+            }
+        }
+        for vpn in pages {
+            let entry = &self.pages[&vpn];
+            if !matches!(entry.backing, PageBacking::LazyZero) {
+                // SAFETY: preflight proved this is a full writable RAM page.
+                unsafe { std::ptr::write_bytes(entry.writable_ptr(), 0, GUEST_PAGE_SIZE as usize) };
+            }
+        }
+        Ok(())
     }
 
     /// Update page permissions for `[base, base + size)` at 16 KiB granularity.
@@ -1061,6 +1305,14 @@ impl VmSpace {
                 return Err(KERN_PROTECTION_FAILURE);
             }
         }
+        self.regions.edit(start, end, |region| {
+            if set_maximum {
+                region.max_prot = new_prot;
+                region.prot &= new_prot;
+            } else {
+                region.prot = new_prot;
+            }
+        });
         for vpn in start_vpn..end_vpn {
             let Some(entry) = self.pages.get_mut(&vpn) else {
                 continue;
@@ -1093,6 +1345,10 @@ impl VmSpace {
                 file_offset,
                 valid_len,
             } => {
+                // The guest now sees a private page rather than file bytes.
+                let start = vpn << GUEST_PAGE_SHIFT;
+                self.regions
+                    .edit(start, start + GUEST_PAGE_SIZE, |r| r.external_pager = false);
                 let slice = &file.as_slice()[*file_offset..*file_offset + *valid_len];
                 AlignedPage16K::from_slice(slice)
             }
@@ -1382,6 +1638,22 @@ impl VmSpace {
             })
     }
 
+    /// True when every page in the page-aligned range is mapped readable and
+    /// cannot become writable (maximum protection excludes `PROT_WRITE`).
+    pub(crate) fn entry_is_immutable(&self, addr: u64, size: u64) -> bool {
+        let Some(end) = addr.checked_add(size) else {
+            return false;
+        };
+        if size == 0 || end > GUEST_VA_MAX || (addr | size) & GUEST_PAGE_MASK != 0 {
+            return false;
+        }
+        ((addr >> GUEST_PAGE_SHIFT)..(end >> GUEST_PAGE_SHIFT)).all(|vpn| {
+            self.pages
+                .get(&vpn)
+                .is_some_and(|e| e.prot & PROT_READ != 0 && e.max_prot & PROT_WRITE == 0)
+        })
+    }
+
     /// Reuse a previous export only when the entire section still matches.
     /// In particular, do not expose pages outside a requested subrange.
     pub fn shared_mapping(&self, addr: u64, size: usize) -> Option<Arc<SharedMapping>> {
@@ -1471,6 +1743,7 @@ impl VmSpace {
             }
         }
         if promote {
+            let id = self.regions.section_id(&mapping);
             // An existing local remap must continue to see the same storage.
             if !aliases.is_empty() {
                 let mut views = Vec::new();
@@ -1484,9 +1757,22 @@ impl VmSpace {
                     }
                 }
                 for (vpn, source) in views {
+                    let base = vpn << GUEST_PAGE_SHIFT;
+                    self.regions.edit(base, base + GUEST_PAGE_SIZE, |r| {
+                        r.object_id = id;
+                        r.offset = (source - start) << GUEST_PAGE_SHIFT;
+                        r.shared = true;
+                        r.external_pager = false;
+                    });
                     self.share_page(vpn, &mapping, source - start);
                 }
             }
+            self.regions.edit(addr, addr + size as u64, |r| {
+                r.object_id = id;
+                r.offset = r.base - addr;
+                r.shared = true;
+                r.external_pager = false;
+            });
             for vpn in start..end {
                 self.share_page(vpn, &mapping, vpn - start);
             }
@@ -1542,6 +1828,16 @@ impl VmSpace {
             return Err("invalid shared mapping range".into());
         }
         self.remove_guards(base, base + size);
+        self.regions.replace(VmRegion {
+            base,
+            len: size,
+            prot,
+            max_prot,
+            offset,
+            object_id: self.regions.section_id(&mapping),
+            shared: true,
+            external_pager: false,
+        });
         let start = base >> GUEST_PAGE_SHIFT;
         for index in 0..(size >> GUEST_PAGE_SHIFT) {
             let entry = PageEntry {
@@ -1559,5 +1855,144 @@ impl VmSpace {
         }
         self.pending_icache_invalidations.push((base, size));
         Ok(base)
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+    const A: u64 = GUEST_VA_MIN;
+    const P: u64 = GUEST_PAGE_SIZE;
+    const B: u64 = A + 128 * P;
+    const RW: u32 = PROT_READ | PROT_WRITE;
+
+    #[test]
+    fn zero_preserves_lazy_pages_and_aliases() {
+        let mut vm = VmSpace::new();
+        vm.map_anon_fixed(A, 65 * P, RW, RW).unwrap();
+        vm.remap(A + P, B, P, false).unwrap();
+        assert!(vm.write_u64(B, 42));
+        let original = vm.region_at_or_after(A + P);
+        vm.zero_pages(A + 1, 2 * P).unwrap();
+        assert!(matches!(vm.pages[&(A / P)].backing, PageBacking::LazyZero));
+        assert_eq!(vm.region_at_or_after(A + P), original);
+        assert_eq!(vm.read_u64(B), Some(0));
+        assert!(vm.write_u64(A + P, 43));
+        assert_eq!(vm.read_u64(B), Some(43));
+    }
+
+    #[test]
+    fn region_walk_tracks_protection_holes_and_replacement() {
+        let mut vm = VmSpace::new();
+        assert!(vm.region_at_or_after(0).is_none());
+        vm.map_anon_fixed(A, 3 * P, RW, RW).unwrap();
+        vm.map_anon_fixed(A + 3 * P, P, RW, RW).unwrap();
+        let first = vm.region_at_or_after(0).unwrap();
+        assert_eq!((first.base, first.len, first.offset), (A, 3 * P, 0));
+        assert_ne!(first.object_id, 0);
+        assert!(!first.shared && !first.external_pager);
+        assert_eq!(vm.region_at_or_after(A + 3 * P - 1), Some(first));
+        let next = vm.region_at_or_after(A + 3 * P).unwrap();
+        assert_ne!(next.object_id, first.object_id);
+        assert!(vm.region_at_or_after(A + 4 * P).is_none());
+        assert!(vm.region_at_or_after(u64::MAX).is_none());
+        assert!(vm.protect(A, 5 * P, PROT_READ).is_err());
+        assert_eq!(vm.region_at_or_after(A), Some(first));
+        vm.protect(A + P, P, PROT_READ).unwrap();
+        let mid = vm.region_at_or_after(A + P + 1).unwrap();
+        assert_eq!(
+            (mid.base, mid.len, mid.prot, mid.max_prot),
+            (A + P, P, PROT_READ, RW)
+        );
+        assert_eq!((mid.offset, mid.object_id), (P, first.object_id));
+        vm.protect(A + P, P, RW).unwrap();
+        assert_eq!(vm.region_at_or_after(A), Some(first));
+        vm.unmap(A + P, P);
+        let tail = vm.region_at_or_after(A + P).unwrap();
+        assert_eq!((tail.base, tail.len, tail.offset), (A + 2 * P, P, 2 * P));
+        vm.map_anon_fixed(A + P, P, RW, RW).unwrap();
+        assert_ne!(
+            vm.region_at_or_after(A + P).unwrap().object_id,
+            first.object_id
+        );
+        assert_eq!(vm.region_at_or_after(A + 2 * P), Some(tail));
+    }
+
+    #[test]
+    fn remap_identity_follows_aliases_but_not_copies() {
+        let mut vm = VmSpace::new();
+        vm.map_anon_fixed(A, 65 * P, RW, RW).unwrap();
+        let original = vm.region_at_or_after(A).unwrap();
+        assert!(vm.write_u32(A + P, 42));
+        assert_eq!(vm.region_at_or_after(A + P), Some(original));
+        vm.map_shared_alias(A + P, B, P, PROT_READ).unwrap();
+        let alias = vm.region_at_or_after(B).unwrap();
+        assert_eq!(
+            (alias.object_id, alias.offset, alias.prot),
+            (original.object_id, P, PROT_READ)
+        );
+        assert!(alias.shared && vm.region_at_or_after(A + P).unwrap().shared);
+        vm.remap(B, B + P, P, true).unwrap();
+        let private = vm.region_at_or_after(B + P).unwrap();
+        assert_ne!(private.object_id, alias.object_id);
+        assert!(!private.shared && !private.external_pager);
+        vm.remap(A, A + P, 2 * P, false).unwrap();
+        let moved = vm.region_at_or_after(A + 2 * P).unwrap();
+        assert_eq!(moved.object_id, original.object_id);
+        assert_eq!(moved.offset + (A + 2 * P - moved.base), P);
+        assert_eq!(vm.read_u32(A + 2 * P), Some(42));
+    }
+
+    #[test]
+    fn sparse_reservations_have_regions_without_materializing_pages() {
+        let mut vm = VmSpace::new();
+        let size = 131072 * P;
+        vm.map_anon_fixed(A, size, 0, 0).unwrap();
+        let guard = vm.region_at_or_after(A + size - 1).unwrap();
+        assert_eq!((guard.base, guard.len, guard.max_prot), (A, size, 0));
+        assert!(vm.pages.is_empty());
+        vm.map_bytes_fixed(B, P, &[1, 2], RW, RW, false).unwrap();
+        assert_eq!(vm.region_at_or_after(A).unwrap().len, B - A);
+        let tail = vm.region_at_or_after(B + P).unwrap();
+        assert_eq!((tail.object_id, tail.offset), (guard.object_id, B + P - A));
+        assert_eq!(vm.pages.len(), 1);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn shared_sections_keep_identity_across_local_handles_and_offsets() {
+        let mut vm = VmSpace::new();
+        let len = (2 * P) as usize;
+        let section = Arc::new(SharedMapping::create(len).unwrap());
+        vm.map_anon_fixed(A, 2 * P, RW, RW).unwrap();
+        vm.remap(A + P, B, P, false).unwrap();
+        vm.export_shared(A, len, section.clone(), true).unwrap();
+        let other = Arc::new(SharedMapping::open(section.name(), len).unwrap());
+        vm.map_shared_fixed(other, B + P, P, P, PROT_READ, RW)
+            .unwrap();
+        let head = vm.region_at_or_after(A).unwrap();
+        assert!(head.shared && !head.external_pager);
+        for base in [B, B + P] {
+            let alias = vm.region_at_or_after(base).unwrap();
+            assert_eq!((alias.object_id, alias.offset), (head.object_id, P));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_offset_and_external_pager_stop_at_anonymous_pages() {
+        let mut vm = VmSpace::new();
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        temp.as_file().set_len(3 * P).unwrap();
+        let file = MappedFile::open_readonly(temp.path()).unwrap();
+        vm.map_file_fixed(A, 3 * P, file, P, RW, RW, true).unwrap();
+        let view = vm.region_at_or_after(A).unwrap();
+        assert_eq!((view.offset, view.len), (P, 2 * P));
+        assert!(view.external_pager);
+        let bss = vm.region_at_or_after(A + 2 * P).unwrap();
+        assert!(!bss.external_pager);
+        assert!(vm.write_u32(A, 7));
+        assert!(!vm.region_at_or_after(A).unwrap().external_pager);
+        assert!(vm.region_at_or_after(A + P).unwrap().external_pager);
     }
 }

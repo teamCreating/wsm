@@ -14,8 +14,19 @@ const O_TRUNC: u32 = 0x400;
 const O_EXCL: u32 = 0x800;
 const O_DIRECTORY: u32 = 0x0010_0000;
 const O_CLOEXEC: u32 = 0x0100_0000;
-const EROFS: i32 = 30;
 const ELOOP: i32 = 62;
+
+// The caller has already resolved this host path through Data (including
+// any vault policy). Never write through the guest path or change host ACLs.
+fn write_mode(host: &std::path::Path, mode: u32) -> Result<(), i32> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(GuestVfs::mode_stream(host))
+        .and_then(|mut file| file.write_all(&((mode & 0o777) as u16).to_le_bytes()))
+        .map_err(errno)
+}
 
 fn create_guest_link(
     vfs: &mut GuestVfs,
@@ -223,6 +234,60 @@ impl FdEntry {
 }
 
 impl DarwinProcess {
+    pub(super) fn set_data_mode(&mut self, st: &GuestStat, mode: u32) -> Result<(), i32> {
+        if st.dev != GUEST_DEV_DATA {
+            return Err(EROFS);
+        }
+        let path = &st.canonical_path;
+        let host = self.vfs.data_overlay_host_path(path).ok_or(EACCES)?;
+        // A stale descriptor must not chmod a replacement at the same name.
+        if self.vfs.path_for_dev_ino(st.dev, st.ino) != Some(path.as_str()) {
+            return Err(ENOENT);
+        }
+        let current = self.vfs.stat_canonical(path)?;
+        if current.dev != st.dev || current.ino != st.ino {
+            return Err(ENOENT);
+        }
+        let uid = self.credentials.user[1];
+        if uid != 0 && uid != current.uid {
+            return Err(EPERM);
+        }
+        write_mode(&host, mode)?;
+        for entry in self.fds.values_mut() {
+            if let FdKind::File { stat, .. } | FdKind::Dir { stat, .. } = &mut entry.kind
+                && stat.dev == st.dev
+                && stat.ino == st.ino
+            {
+                stat.mode = (stat.mode & S_IFMT) | (mode as u16 & 0o777);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn sys_fchmod(&mut self, fd: i32, mode: u32) {
+        let result = (|| {
+            let entry = self.fds.get(&fd).ok_or(EBADF)?;
+            let mut st = entry.stat()?;
+            if let FdKind::File {
+                file, guest_path, ..
+            } = &entry.kind
+                && st.dev == GUEST_DEV_DATA
+                && vault_root(guest_path).is_none()
+            {
+                // Another worker may have renamed the open file.
+                let path = current_data_path(&self.vfs, file).ok_or(ENOENT)?;
+                if path != *guest_path {
+                    st = self.vfs.stat_canonical(&path)?;
+                }
+            }
+            self.set_data_mode(&st, mode)
+        })();
+        match result {
+            Ok(()) => self.set_bsd_ok(0),
+            Err(e) => self.set_bsd_err(e),
+        }
+    }
+
     fn vault_directory(&self, fd: i32) -> Result<&str, i32> {
         match &self.fds.get(&fd).ok_or(EBADF)?.kind {
             FdKind::Dir {
@@ -385,8 +450,8 @@ impl DarwinProcess {
 
     fn statfs64(dev: u32) -> [u8; 2168] {
         let (fs, mount, source) = volume_names(dev);
-        // Darwin struct statfs64. Capacity is synthetic, f_fsid matches stat
-        // and ATTR_CMN_FSID so fsgetpath works with any of these identifiers.
+        // Darwin struct statfs64. Capacity is synthetic. The physical f_fsid
+        // can be used with fsgetpath alongside the merged root's logical ID.
         let mut buf = [0u8; 2168];
         buf[0..4].copy_from_slice(&(GUEST_PAGE_SIZE as u32).to_le_bytes());
         buf[4..8].copy_from_slice(&(GUEST_PAGE_SIZE as u32).to_le_bytes());
@@ -428,11 +493,24 @@ impl DarwinProcess {
             return Err(16);
         }
         let domain = vault_root(&from);
-        if domain == Some(&from) {
-            if matches!(num, 136 | 292 | 475) {
+        if matches!(num, 136 | 292 | 475) {
+            let mode = match num {
+                292 => a3, // mkdir_extended(path, uid, gid, mode, ...)
+                475 => a2, // mkdirat(dirfd, path, mode)
+                _ => a1,
+            };
+            if domain == Some(&from) {
                 self.vfs.mkdir_vault(&from)?;
-                return Ok(0);
+            } else {
+                fs::create_dir(&host).map_err(errno)?;
             }
+            if let Err(err) = write_mode(&host, mode as u32 & !self.umask) {
+                let _ = fs::remove_dir(&host);
+                return Err(err);
+            }
+            return Ok(0);
+        }
+        if domain == Some(&from) {
             return Err(EPERM);
         }
         match num {
@@ -440,7 +518,6 @@ impl DarwinProcess {
                 let target = self.vm.read_cstring(a0, 1024).ok_or(EFAULT)?;
                 create_guest_link(&mut self.vfs, &from, &host, &target)?;
             }
-            136 | 292 | 475 => fs::create_dir(host).map_err(errno)?,
             10 | 137 | 472 => {
                 let source = self
                     .ipc
@@ -683,6 +760,16 @@ impl DarwinProcess {
     }
 
     pub(super) fn open_fd(&mut self, cwd: &str, path: &str, flags: u32) -> Result<FdEntry, i32> {
+        self.open_fd_with_mode(cwd, path, flags, 0o666)
+    }
+
+    pub(super) fn open_fd_with_mode(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        flags: u32,
+        mode: u32,
+    ) -> Result<FdEntry, i32> {
         if flags & O_ACCMODE == O_ACCMODE {
             return Err(EINVAL);
         }
@@ -740,14 +827,26 @@ impl DarwinProcess {
                         .ok_or(ENOENT)?
                 };
                 let creating = stat.is_none();
-                let file = OpenOptions::new()
+                let file = match OpenOptions::new()
                     .read(flags & O_ACCMODE != 1)
                     .write(writable || creating || truncate)
-                    .create(creating)
-                    .create_new(exclusive)
+                    .create_new(creating)
                     .truncate(truncate)
                     .open(&host)
-                    .map_err(errno)?;
+                {
+                    Ok(file) => file,
+                    // Only the winner of a concurrent O_CREAT may apply mode.
+                    Err(e)
+                        if creating && !exclusive && e.kind() == io::ErrorKind::AlreadyExists =>
+                    {
+                        return self.open_fd(cwd, path, flags & !O_CREAT);
+                    }
+                    Err(e) => return Err(errno(e)),
+                };
+                if creating && let Err(err) = write_mode(&host, mode & !self.umask) {
+                    let _ = fs::remove_file(&host);
+                    return Err(err);
+                }
                 let mut stat = self.vfs.stat_canonical(&guest_path)?;
                 let file = profile.open(&guest_path, file, &mut stat.size)?;
                 FdKind::File {
@@ -824,10 +923,10 @@ impl DarwinProcess {
         self.set_bsd_ok(fd as u64);
     }
 
-    pub(super) fn sys_openat(&mut self, dirfd: i32, path_va: u64, flags: u32, _mode: u32) {
+    pub(super) fn sys_openat(&mut self, dirfd: i32, path_va: u64, flags: u32, mode: u32) {
         match self
             .at_path(dirfd, path_va)
-            .and_then(|(cwd, path)| self.open_fd(&cwd, &path, flags))
+            .and_then(|(cwd, path)| self.open_fd_with_mode(&cwd, &path, flags, mode))
         {
             Ok(entry) => {
                 let fd = self.alloc_fd(entry);
@@ -879,7 +978,7 @@ fn volume_flags(dev: u32) -> u32 {
 fn volume_names(dev: u32) -> (&'static str, &'static str, &'static str) {
     match dev {
         GUEST_DEV_DEVFS => ("devfs", "/dev", "devfs"),
-        GUEST_DEV_DATA => ("apfs", "/System/Volumes/Data", "/dev/disk1"),
+        GUEST_DEV_DATA => ("apfs", crate::vfs::DATA_MOUNT, "/dev/disk1"),
         GUEST_DEV_PREBOOT => ("apfs", "/System/Volumes/Preboot", "/dev/disk2"),
         _ => ("apfs", "/", "/dev/disk0"),
     }

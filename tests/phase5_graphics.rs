@@ -3,19 +3,22 @@
 //! WSM_REQUIRE_STABLE_CONTENT=0 opts into the shorter first-frame smoke test.
 //! To check motion, set WSM_REQUIRE_CURSOR_MOVEMENT=1 and move the mouse
 //! inside the guest window.
+//! WSM_TEST_LOGIN=1 exercises the full login/logout cycle. Set
+//! WSM_CAPTURE_FRAMES_DIR to retain evidence for visual inspection.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use wsm::surface::{CursorPresentation, Presentation};
 use wsm::{ipc::Client, session::Session};
-#[path = "common/directory.rs"]
-mod directory;
 #[path = "common/cursor.rs"]
 mod cursor;
+#[path = "common/directory.rs"]
+mod directory;
 #[path = "common/gui_session.rs"]
 mod gui_session;
 #[path = "common/win_input.rs"]
@@ -27,6 +30,37 @@ const RESOLVED_SERVER: &str =
     "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer";
 const LOGIN: &str = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow";
 const LOGIND: &str = "/System/Library/CoreServices/logind";
+const SECURITY: &str = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent";
+
+fn canonical_job(path: String) -> String {
+    if path == RESOLVED_SERVER {
+        WINDOW_SERVER.to_string()
+    } else {
+        path
+    }
+}
+
+#[derive(Debug, Default)]
+enum Stage {
+    #[default]
+    Login,
+    Submitted {
+        agent: u32,
+    },
+    LoggingOut {
+        aqua: u32,
+        agent: u32,
+    },
+    Returning {
+        agent: u32,
+    },
+}
+
+impl Stage {
+    fn after_logout_request(&self) -> bool {
+        matches!(self, Self::LoggingOut { .. } | Self::Returning { .. })
+    }
+}
 
 #[derive(Default, Debug)]
 struct Content {
@@ -38,6 +72,15 @@ struct Content {
 }
 
 impl Content {
+    // The presenter retains its last frame and cumulative counts across
+    // session and producer changes. Start counting with the *next* swap.
+    fn restart(&mut self, frame: &Presentation) {
+        self.last_serial = frame.serial;
+        self.interruptions = frame.serial - frame.widespread_count;
+        self.frames = 0;
+        self.start = None;
+    }
+
     fn observe(&mut self, frame: &Presentation, elapsed: Duration) {
         assert!(frame.nonuniform_count <= frame.serial);
         assert!(frame.widespread_count <= frame.nonuniform_count);
@@ -45,6 +88,9 @@ impl Content {
         let interruptions = frame.serial - frame.widespread_count;
         assert!(frame.serial >= self.last_serial && interruptions >= self.interruptions);
         assert!(interruptions - self.interruptions <= frame.serial - self.last_serial);
+        if frame.serial == self.last_serial {
+            return;
+        }
         if !frame.widespread || interruptions != self.interruptions {
             self.start = None;
             self.frames = 0;
@@ -67,6 +113,32 @@ impl Content {
                 .start
                 .is_some_and(|t| elapsed - t >= Duration::from_secs(5))
     }
+
+    fn controls_ready(&self, elapsed: Duration) -> bool {
+        // SecurityAgent's wallpaper appears before its password controls.
+        self.stable(elapsed)
+            && self
+                .start
+                .is_some_and(|start| elapsed - start >= Duration::from_secs(34))
+    }
+}
+
+#[test]
+fn previous_session_cannot_supply_frames_for_the_next_stage() {
+    assert_eq!(canonical_job(RESOLVED_SERVER.into()), WINDOW_SERVER);
+    let mut content = Content::default();
+    let secs = Duration::from_secs;
+    let last = desktop(20, 15, true);
+    content.observe(&desktop(10, 5, true), secs(1));
+    content.observe(&last, secs(7));
+    assert!(content.stable(secs(7)));
+    content.restart(&last);
+    content.observe(&last, secs(8));
+    content.observe(&desktop(22, 17, true), secs(42));
+    assert!(!content.stable(secs(42)));
+    content.observe(&desktop(24, 19, true), secs(47));
+    assert!(content.stable(secs(47)));
+    assert!(!content.controls_ready(secs(47)));
 }
 
 #[derive(Default, Debug)]
@@ -219,17 +291,13 @@ fn window_server_desktop() {
     let data = tempfile::tempdir().unwrap();
     let password = directory::local_user(&data, &runtime);
     let login = std::env::var("WSM_TEST_LOGIN").as_deref() == Ok("1");
-    if let Ok(root)=std::env::var("WSM_LS_FIXTURE") {
-        for dir in std::fs::read_dir(root).unwrap().flatten() {
-            let dest=data.path().join(".wsm-vaults").join(dir.file_name());
-            std::fs::create_dir_all(&dest).unwrap();
-            std::fs::write(format!("{}:wsm.storage",dest.display()),"com.apple.LaunchServices.dv").unwrap();
-            std::fs::write(format!("{}:wsm.datavault",dest.display()),[0x80]).unwrap();
-            for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
-                if !f.file_name().to_string_lossy().contains("~"){std::fs::copy(f.path(),dest.join(f.file_name())).unwrap();}
-            }
-        }
-    }
+    let capture = std::env::var_os("WSM_CAPTURE_FRAMES_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let scratch = (login && capture.is_none()).then(|| tempfile::tempdir().unwrap());
+    let capture = capture
+        .as_deref()
+        .or_else(|| scratch.as_ref().map(|d| d.path()));
     // Model an installed system with an existing local account. Only the
     // isolated fixture has finished Setup Assistant.
     std::fs::File::create_new(data.path().join("private/var/db/.AppleSetupDone")).unwrap();
@@ -245,7 +313,12 @@ fn window_server_desktop() {
     ] {
         std::fs::create_dir_all(data.path().join(dir)).unwrap();
     }
-    let session = Session::start_phase5(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
+    let daemon = env!("CARGO_BIN_EXE_wsm-sessiond");
+    let session = match capture {
+        Some(dir) => Session::start_phase5_with_capture(daemon, dir),
+        None => Session::start_phase5(daemon),
+    }
+    .unwrap();
     let worker = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wsm"));
         session
@@ -312,12 +385,7 @@ fn window_server_desktop() {
             let (pid, path) = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|e| panic!("waiting for {image}: {e}"));
-            jobs.entry(if path == RESOLVED_SERVER {
-                WINDOW_SERVER.to_string()
-            } else {
-                path
-            })
-            .or_insert(pid);
+            jobs.insert(canonical_job(path), pid);
         }
         let ipc =
             observer.get_or_insert_with(|| Client::connect(session.connect().unwrap()).unwrap());
@@ -332,17 +400,12 @@ fn window_server_desktop() {
     let mut saw_widespread = false;
     let mut content = Content::default();
     let mut cursor = Cursor::default();
-    let mut measure = std::env::var("WSM_MEASURE_CURSOR").as_deref() == Ok("1");
-    let mut submitted = None;
-    let mut mouse_at = None;
+    let mut measure = login || std::env::var("WSM_MEASURE_CURSOR").as_deref() == Ok("1");
+    let mut stage = Stage::Login;
     let mut next_probe = Duration::ZERO;
-    let mut aqua = None;
-    let snap = |ipc: &mut Client, stage: &str| {
-        if std::env::var_os("WSM_CAPTURE_FRAMES_DIR").is_some() {
-            ipc.capture_next_frame().unwrap();
-            eprintln!("login: capture {stage}");
-        }
-    };
+    let mut next_desktop_check = Duration::ZERO;
+    let mut stable = gui_session::Stable::default();
+    let mut domain = gui_session::State::Pending;
     let require_stable = std::env::var("WSM_REQUIRE_STABLE_CONTENT").as_deref() != Ok("0");
     let require_movement = std::env::var("WSM_REQUIRE_CURSOR_MOVEMENT").as_deref() == Ok("1");
     let observe = std::env::var("WSM_OBSERVE_SECONDS")
@@ -350,103 +413,361 @@ fn window_server_desktop() {
             s.parse::<u64>()
                 .expect("WSM_OBSERVE_SECONDS must be an integer")
         })
-        .unwrap_or(if require_stable { 600 } else { 10 })
+        .unwrap_or(if login {
+            1800
+        } else if require_stable {
+            600
+        } else {
+            10
+        })
         .max(10);
     loop {
         assert!(init.try_wait().unwrap().is_none(), "launchd exited");
+        let mut replaced = false;
         for (pid, path) in rx.try_iter() {
-            jobs.insert(path,pid);
+            let path = canonical_job(path);
+            if matches!(path.as_str(), WINDOW_SERVER | LOGIN | SECURITY) {
+                eprintln!("login: {path} pid={pid} in {stage:?}");
+                if stage.after_logout_request() {
+                    replaced = true;
+                    cursor.anchor = None;
+                }
+            }
+            jobs.insert(path, pid);
         }
-        for path in [LOGIND, WINDOW_SERVER, LOGIN] {
-            if path == LOGIN && submitted.is_some() { continue; }
-            assert!(
-                ipc.process_alive(jobs[path]),
-                "{path} PID {} exited",
-                jobs[path]
+        assert!(ipc.process_alive(jobs[LOGIND]), "logind exited");
+        if !stage.after_logout_request() {
+            for path in [WINDOW_SERVER, LOGIN] {
+                assert!(
+                    ipc.process_alive(jobs[path]),
+                    "{path} PID {} exited",
+                    jobs[path]
+                );
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+        let Some(frame) = ipc.last_presentation().unwrap() else {
+            assert!(Instant::now() < deadline, "no WindowServer frame presented");
+            continue;
+        };
+        assert!(matches!(
+            frame.image.as_str(),
+            WINDOW_SERVER | RESOLVED_SERVER
+        ));
+        assert!(frame.width > 0 && frame.height > 0);
+        if frame.nonuniform_count > 0 && !saw_content {
+            eprintln!("WindowServer nonuniform content detected by frame {frame:?}");
+            saw_content = true;
+        }
+        if frame.widespread_count > 0 && !saw_widespread {
+            eprintln!("WindowServer widespread content detected by frame {frame:?}");
+            saw_widespread = true;
+        }
+        let start = *presented.get_or_insert_with(|| {
+            eprintln!("WindowServer frame {frame:?}");
+            Instant::now()
+        });
+        let elapsed = start.elapsed();
+        if login && elapsed >= Duration::from_secs(observe) {
+            panic!(
+                "login: timed out after {elapsed:?} in {stage:?}, gui/501 {domain:?}, {frame:?} {content:?}"
             );
         }
-        if let Some(frame) = ipc.last_presentation().unwrap() {
-            assert_eq!(frame.producer_pid, jobs[WINDOW_SERVER]);
-            assert!(matches!(
-                frame.image.as_str(),
-                WINDOW_SERVER | RESOLVED_SERVER
-            ));
-            assert!(frame.width > 0 && frame.height > 0);
-            if frame.nonuniform_count > 0 && !saw_content {
-                eprintln!("WindowServer nonuniform content detected by frame {frame:?}");
-                saw_content = true;
-            }
-            if frame.widespread_count > 0 && !saw_widespread {
-                eprintln!("WindowServer widespread content detected by frame {frame:?}");
-                saw_widespread = true;
-            }
-            if presented.is_none() {
-                eprintln!("WindowServer frame {frame:?}");
-                presented = Some(Instant::now());
-            }
-            let elapsed = presented.unwrap().elapsed();
-            content.observe(&frame, elapsed);
-            if let Some(layer) = ipc.last_cursor_presentation().unwrap() {
-                cursor.observe(layer, &frame);
-            }
-            if measure && content.stable(elapsed) && let Some(window) = win_input::Window::find(session.id()) {
-                cursor::measure(&window, &mut ipc, &frame);
-                measure = false;
-            }
-            if login && content.stable(elapsed) && content.start.is_some_and(|start|elapsed-start>Duration::from_secs(34) && frame.widespread_count >= 64) && submitted.is_none() {
-                if let Some(window) = win_input::Window::find(session.id()) {
-                    if mouse_at.is_none() {
-                        eprintln!("login: moving to password field at {elapsed:?}");
-                        window.move_to(0.49,0.89);
-                        mouse_at=Some(elapsed);
-                    }else if elapsed >= mouse_at.unwrap()+Duration::from_secs(5){
-                        eprintln!("login: click at {elapsed:?} cursor={:?}",ipc.last_cursor_presentation().unwrap());
-                        window.click(0.49,0.89);
-                        thread::sleep(Duration::from_secs(8));
-                        window.type_ascii(&password);
-                        thread::sleep(Duration::from_secs(5));
-                        window.tap(0x1c);
-                        let elapsed = presented.unwrap().elapsed();
-                        eprintln!("login: submitted test account at {elapsed:?}");
-                        submitted=Some(elapsed);
-                        next_probe=elapsed+Duration::from_secs(25);
-                    }
+        let probe = |ipc: &mut Client| {
+            let result = gui_session::probe(&worker, ipc, Duration::from_secs(45)).unwrap();
+            eprintln!("login: gui/501 {result:?} at {:?}", start.elapsed());
+            result
+        };
+        // The bootstrap domain can disappear while the old producer is
+        // still shutting down. Keep observing it across process restarts.
+        if let Stage::LoggingOut { aqua, agent } = stage {
+            if elapsed >= next_probe {
+                domain = probe(&mut ipc);
+                next_probe = start.elapsed() + Duration::from_secs(10);
+                if domain == gui_session::State::Absent && !ipc.process_alive(aqua) {
+                    stage = Stage::Returning { agent };
+                    content.restart(&ipc.last_presentation().unwrap().unwrap());
+                    eprintln!("login: original Aqua process exited and domain absent");
                 }
             }
-            if submitted.is_some() && elapsed >= next_probe {
+            continue;
+        }
+        if stage.after_logout_request()
+            && (replaced
+                || frame.producer_pid != jobs[WINDOW_SERVER]
+                || !ipc.process_alive(frame.producer_pid)
+                || !ipc.process_alive(jobs[LOGIN]))
+        {
+            // last_presentation survives the old WindowServer's exit.
+            content.restart(&frame);
+            continue;
+        }
+        assert_eq!(frame.producer_pid, jobs[WINDOW_SERVER]);
+        content.observe(&frame, elapsed);
+        if let Some(layer) = ipc.last_cursor_presentation().unwrap()
+            && (!stage.after_logout_request() || layer.producer_pid == frame.producer_pid)
+        {
+            cursor.observe(layer, &frame);
+        }
+        if measure
+            && content.stable(elapsed)
+            && let Some(window) = win_input::Window::find(session.id())
+        {
+            cursor::measure(&window, &mut ipc, &frame);
+            cursor.moved = true;
+            measure = false;
+        }
+        if !login {
+            if elapsed < Duration::from_secs(observe) {
+                continue;
+            }
+            eprintln!("WindowServer after {elapsed:?} last frame {frame:?} {content:?} {cursor:?}");
+            assert!(
+                !require_stable || content.stable(elapsed),
+                "expected consecutive widespread desktop frames for at least five seconds"
+            );
+            assert!(!measure, "cursor timing was requested but never ran");
+            if std::env::var_os("WSM_REQUIRE_CONTENT").is_some() {
+                assert!(
+                    saw_content,
+                    "only solid-color desktop frames were presented"
+                );
+            }
+            break;
+        }
 
-                next_probe=elapsed+Duration::from_secs(40);
-                let domain=gui_session::probe(&worker,&mut ipc,Duration::from_secs(45)).unwrap();
-                eprintln!("login: gui/501 {domain:?} at {elapsed:?}");
-                if let gui_session::State::Running{pid,..}=domain {snap(&mut ipc,"aqua");aqua=Some(pid);}
-            }
-            if elapsed >= Duration::from_secs(observe) {
-                eprintln!("WindowServer last frame {frame:?}");
-                eprintln!(
-                    "WindowServer after {elapsed:?} stable={} {content:?} {cursor:?}",
-                    content.stable(elapsed)
-                );
-                assert!(
-                    !require_stable || content.stable(elapsed),
-                    "expected at least three consecutive desktop frames with color variation beyond one 256×256 cursor and five seconds of uninterrupted content at observation end"
-                );
-                assert!(
-                    !require_movement || cursor.moved,
-                    "no visible WindowServer cursor displacement of at least 32 pixels on either axis"
-                );
-                assert!(!measure,"cursor timing was requested but never ran");
-                assert!(!login || aqua.is_some(),"no live Aqua session for wsmtest");
-                if std::env::var_os("WSM_REQUIRE_CONTENT").is_some() {
-                    assert!(
-                        saw_content,
-                        "only solid-color desktop frames were presented"
-                    );
+        let dir = capture.unwrap();
+        match stage {
+            Stage::Login
+                if !measure && content.controls_ready(elapsed)
+                // All automatic capture milestones must precede typing.
+                && frame.widespread_count >= 64 =>
+            {
+                let Some(&agent) = jobs.get(SECURITY) else {
+                    continue;
+                };
+                if !ipc.process_alive(agent) {
+                    continue;
                 }
+                let Some(window) = win_input::Window::find(session.id()) else {
+                    continue;
+                };
+                snapshot(&mut ipc, dir, session.id(), "login").expect("no desktop capture for login");
+                focus_field(&window);
+                window.type_ascii(&password);
+                thread::sleep(Duration::from_secs(5));
+                window.tap(0x1c);
+                eprintln!("login: submitted test account at {:?}", start.elapsed());
+                next_probe = start.elapsed() + Duration::from_secs(25);
+                stage = Stage::Submitted { agent };
+            }
+            Stage::Submitted { agent } if elapsed >= next_probe => {
+                let result = probe(&mut ipc);
+                if result != domain || ipc.process_alive(agent) || ipc.process_alive(jobs[SECURITY])
+                {
+                    content.restart(&ipc.last_presentation().unwrap().unwrap());
+                }
+                domain = result;
+                stable.observe(domain, start.elapsed());
+                next_probe = start.elapsed() + Duration::from_secs(8);
+                if let gui_session::State::Running { pid, .. } = domain
+                    && stable.ready()
+                    && content.stable(elapsed)
+                    && elapsed >= next_desktop_check
+                    && let Some(window) = win_input::Window::find(session.id())
+                {
+                    let Some(desktop) = snapshot(&mut ipc, dir, session.id(), "Aqua") else {
+                        next_desktop_check = start.elapsed() + Duration::from_secs(45);
+                        eprintln!(
+                            "login: Aqua desktop idle (no new frame in 30s), continuing to wait for menu bar"
+                        );
+                        continue;
+                    };
+                    next_desktop_check = start.elapsed() + Duration::from_secs(45);
+                    if !desktop.menu_visible {
+                        eprintln!("login: waiting for the foreground application's menu bar");
+                        continue;
+                    }
+                    let current = ipc.last_presentation().unwrap().unwrap();
+                    content.observe(&current, start.elapsed());
+                    if !content.stable(start.elapsed()) || !ipc.process_alive(pid) {
+                        continue;
+                    }
+                    window.logout();
+                    eprintln!("login: requested logout at {:?}", start.elapsed());
+                    stage = Stage::LoggingOut { aqua: pid, agent };
+                    next_probe = start.elapsed() + Duration::from_secs(5);
+                }
+            }
+            Stage::Returning { agent } if content.controls_ready(elapsed) => {
+                let Some(&new_agent) = jobs.get(SECURITY) else {
+                    continue;
+                };
+                if new_agent == agent || !ipc.process_alive(new_agent) {
+                    continue;
+                }
+                let Some(window) = win_input::Window::find(session.id()) else {
+                    continue;
+                };
+                focus_field(&window);
+                let empty = snapshot(&mut ipc, dir, session.id(), "returned login")
+                    .expect("no desktop capture for returned login");
+                window.type_ascii("x");
+                thread::sleep(Duration::from_secs(5));
+                let filled = snapshot(&mut ipc, dir, session.id(), "test character")
+                    .expect("no desktop capture for test character");
+                window.tap(0x0e);
+                thread::sleep(Duration::from_secs(5));
+                let cleared = snapshot(&mut ipc, dir, session.id(), "after backspace")
+                    .expect("no desktop capture for after backspace");
+                assert!(
+                    field_responded(&empty.field, &filled.field, &cleared.field),
+                    "no reversible input response in returned login field"
+                );
+                assert_eq!(probe(&mut ipc), gui_session::State::Absent);
+                assert!(
+                    ipc.process_alive(new_agent)
+                        && ipc.process_alive(jobs[LOGIN])
+                        && ipc.process_alive(frame.producer_pid)
+                );
+                let current = ipc.last_presentation().unwrap().unwrap();
+                assert_eq!(current.producer_pid, frame.producer_pid);
+                content.observe(&current, start.elapsed());
+                assert!(
+                    content.stable(start.elapsed()),
+                    "login page interrupted during input"
+                );
+                eprintln!(
+                    "login: returned login page accepted and cleared input at {:?}",
+                    start.elapsed()
+                );
                 break;
             }
-        } else {
-            assert!(Instant::now() < deadline, "no WindowServer frame presented");
+            _ => {}
+        }
+    }
+    assert!(
+        !require_movement || cursor.moved,
+        "no visible WindowServer cursor displacement of at least 32 pixels on either axis"
+    );
+}
+
+fn focus_field(window: &win_input::Window) {
+    window.move_to(0.49, 0.89);
+    thread::sleep(Duration::from_secs(5));
+    window.click(0.49, 0.89);
+    thread::sleep(Duration::from_secs(8));
+}
+
+struct Snapshot {
+    field: Vec<u8>,
+    menu_visible: bool,
+}
+
+// On the test display the foreground application's menus occupy the top
+// left. Require horizontal text edges across multiple labels. The gradient
+// that appears during login, the wallpaper and the clock are insufficient.
+fn menu_visible(bgra: &[u8], width: usize, height: usize) -> bool {
+    let mut bands = [0usize; 5];
+    for row in bgra.chunks_exact(width * 4).take(height / 40) {
+        for (i, count) in bands.iter_mut().enumerate() {
+            let left = width * i / 20;
+            let right = width * (i + 1) / 20;
+            *count += (left + 1..right)
+                .filter(|&x| {
+                    let g = 4 * x + 1;
+                    row[g].abs_diff(row[g - 4]) >= 64
+                })
+                .count();
+        }
+    }
+    bands.iter().filter(|&&n| n >= 40).count() >= 3
+}
+
+#[test]
+fn desktop_needs_application_menus_beyond_a_gradient_or_clock() {
+    let (width, height) = (1920, 1080);
+    let mut pixels = vec![0u8; 4 * width * height];
+    for (y, row) in pixels.chunks_exact_mut(width * 4).take(80).enumerate() {
+        row.fill(160 - 2 * y as u8);
+        row[4 * 1810..].fill(255);
+    }
+    assert!(!menu_visible(&pixels, width, height));
+    for row in pixels.chunks_exact_mut(width * 4).take(22).skip(6) {
+        for x in (20..330).step_by(6) {
+            row[4 * x..4 * x + 8].fill(255);
+        }
+    }
+    assert!(menu_visible(&pixels, width, height));
+}
+
+// Request exactly one completed desktop frame. The display writes its
+// top-down BGRA bitmap before publishing the corresponding serial.
+// Returns `None` if WindowServer emits no new frame within 30 seconds (e.g. a
+// static desktop); `capture_next_frame` remains armed for the next frame.
+fn snapshot(ipc: &mut Client, dir: &Path, session: u32, stage: &str) -> Option<Snapshot> {
+    let previous = ipc.last_presentation().unwrap().unwrap();
+    let mut serial = previous.serial;
+    ipc.capture_next_frame().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let current = ipc.last_presentation().unwrap().unwrap();
+        assert_eq!(previous.producer_pid, current.producer_pid);
+        while serial < current.serial {
+            serial += 1;
+            let path = dir.join(format!("wsm-{session}-frame-{serial:06}.bmp"));
+            if !path.exists() {
+                continue;
+            }
+            eprintln!("login: {stage} captured at {}", path.display());
+            let image = std::fs::read(path).unwrap();
+            let (w, h) = (current.width as usize, current.height as usize);
+            assert_eq!(image.len(), 54 + 4 * w * h);
+            // Central part of the password field, including the placeholder.
+            let stride = w * 4;
+            let field = image[54..]
+                .chunks_exact(stride)
+                .take(h * 90 / 100)
+                .skip(h * 86 / 100)
+                .flat_map(|row| row[w * 43 / 100 * 4..w * 57 / 100 * 4].iter().copied())
+                .collect();
+            return Some(Snapshot {
+                field,
+                menu_visible: menu_visible(&image[54..], w, h),
+            });
+        }
+        if Instant::now() >= deadline {
+            return None;
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+// A blinking caret alone changes fewer pixels than removing the placeholder.
+// Ignore alpha and slight changes in the translucent background.
+fn field_responded(empty: &[u8], typed: &[u8], cleared: &[u8]) -> bool {
+    if empty.len() != typed.len() || empty.len() != cleared.len() {
+        return false;
+    }
+    let restored = empty
+        .chunks_exact(4)
+        .zip(typed.chunks_exact(4))
+        .zip(cleared.chunks_exact(4))
+        .filter(|((a, b), c)| {
+            (0..3).any(|i| a[i].abs_diff(b[i]) > 32) && (0..3).all(|i| a[i].abs_diff(c[i]) < 12)
+        })
+        .count();
+    eprintln!("login: restored password field pixels {restored}");
+    restored > empty.len() / 4 / 40
+}
+
+#[test]
+fn input_response_requires_restoration_of_more_than_a_caret() {
+    let empty = vec![128; 4000];
+    let mut typed = empty.clone();
+    typed[..80].fill(255);
+    assert!(!field_responded(&empty, &typed, &empty));
+    typed[..400].fill(255);
+    assert!(!field_responded(&empty, &typed, &typed));
+    assert!(field_responded(&empty, &typed, &empty));
 }

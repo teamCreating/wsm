@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -206,18 +207,28 @@ pub struct Session {
 
 impl Session {
     pub fn start(program: impl AsRef<OsStr>) -> io::Result<Self> {
-        Self::start_profile(program.as_ref(), false)
+        Self::start_profile(program.as_ref(), false, None)
     }
 
     pub fn start_phase5(program: impl AsRef<OsStr>) -> io::Result<Self> {
-        Self::start_profile(program.as_ref(), true)
+        Self::start_profile(program.as_ref(), true, None)
     }
 
-    fn start_profile(program: &OsStr, phase5: bool) -> io::Result<Self> {
+    /// Scope frame capture to this daemon, without changing the environment
+    /// of other sessions or the test process.
+    pub fn start_phase5_with_capture(program: impl AsRef<OsStr>, dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        Self::start_profile(program.as_ref(), true, Some(dir))
+    }
+
+    fn start_profile(program: &OsStr, phase5: bool, capture: Option<&Path>) -> io::Result<Self> {
         let job = job::WorkerJob::new()?;
         let mut cmd = Command::new(program);
         if phase5 {
             cmd.env("WSM_PHASE5", "1");
+        }
+        if let Some(dir) = capture {
+            cmd.env("WSM_CAPTURE_FRAMES_DIR", dir);
         }
         let mut daemon = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut startup = BufReader::new(daemon.stdout.take().unwrap());

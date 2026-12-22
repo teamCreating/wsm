@@ -76,6 +76,26 @@ fn child_getppid_and_wait4_reap_exactly_once() {
 }
 
 #[test]
+fn spawn_inherits_umask_for_open_actions_and_the_child() {
+    let f = Fixture::new();
+    install(&f, &[mov(0, 0), mov(16, 60), SVC]); // exit(umask(0))
+    let mut p = f.spawn("/").unwrap();
+    assert_eq!(trap(&mut p, 60, &[0o027]), 0o022);
+    let args = request(&mut p, 0, 1);
+    let open = action(&mut p, &args, 0, 0, 7);
+    assert!(p.vm.write_u32(open, 0x201)); // O_CREAT | O_WRONLY
+    assert!(p.vm.guest_write_bytes(open + 4, &0o677u16.to_le_bytes()));
+    assert!(p.vm.guest_write_bytes(open + 6, b"/tmp/masked\0"));
+    assert_eq!(trap(&mut p, 244, &args), 0);
+    let pid = p.vm.read_u32(args[0]).unwrap();
+    let status = args[0] + 8;
+    assert_eq!(trap(&mut p, 7, &[pid.into(), status, 0, 0]), pid as i32);
+    assert_eq!(p.vm.read_u32(status), Some(0o027 << 8));
+    assert_eq!(p.vfs.stat("/", "/tmp/masked", true).unwrap().mode, 0o100650);
+    assert_eq!(trap(&mut p, 60, &[0]), 0o027);
+}
+
+#[test]
 fn ordered_chdir_open_dup2_close_redirect_child_only() {
     let f = Fixture::new();
     install(
@@ -176,6 +196,59 @@ fn execve_and_setexec_preserve_pid_and_replace_stack_and_entry() {
             let ptr = p.vm.read_u64(sp + offset).unwrap();
             assert_eq!(p.vm.read_cstring(ptr, 32).as_deref(), Some(expected));
         }
+    }
+}
+
+#[test]
+fn exec_preserves_live_data_descriptors_without_reviving_removed_ones() {
+    for number in [59, 244] {
+        let f = Fixture::new();
+        let mut p = f.spawn("/").unwrap();
+        let path = p.loaded.initial_sp - 4096;
+        assert!(p.vm.guest_write_bytes(path, b"/tmp/reused\0"));
+        assert_eq!(trap(&mut p, 136, &[path, 0o755]), 0);
+        let removed = p.vfs.stat("/", "/tmp/reused", true).unwrap();
+        let stale_fd = trap(&mut p, 5, &[path, 0, 0]);
+        assert_eq!(p.ctx.nzcv & (1 << 29), 0);
+        assert_eq!(trap(&mut p, 137, &[path]), 0);
+        assert_eq!(trap(&mut p, 136, &[path, 0o755]), 0);
+        let dir_fd = trap(&mut p, 5, &[path, 0, 0]);
+        assert_eq!(p.ctx.nzcv & (1 << 29), 0);
+        assert!(p.vm.guest_write_bytes(path, b"/tmp/live\0"));
+        let fd = trap(&mut p, 5, &[path, 0x202, 0o644]);
+        assert_eq!(p.ctx.nzcv & (1 << 29), 0);
+        let live = p.vfs.stat("/", "/tmp/live", true).unwrap();
+        // Change the live file and directory. An older descriptor pointing
+        // at a removed directory with the same name must still return ENOENT.
+        install(
+            &f,
+            &[
+                mov(0, fd as u32),
+                mov(1, 0o600),
+                mov(16, 124),
+                SVC,
+                mov(0, dir_fd as u32),
+                mov(1, 0o750),
+                mov(16, 124),
+                SVC,
+                mov(0, stale_fd as u32),
+                mov(1, 0o700),
+                mov(16, 124),
+                SVC,
+            ],
+        );
+        let args = request(&mut p, SETEXEC, 0);
+        let exec = [args[1], 0, 0];
+        assert_eq!(
+            trap(&mut p, number, if number == 59 { &exec } else { &args }),
+            2
+        ); // ENOENT
+        let current = p.vfs.stat("/", "/tmp/live", true).unwrap();
+        assert_eq!((current.ino, current.mode), (live.ino, 0o100600));
+        let replacement = p.vfs.stat("/", "/tmp/reused", true).unwrap();
+        assert_ne!(replacement.ino, removed.ino);
+        assert_eq!(replacement.mode, 0o40750);
+        assert_eq!(p.vfs.path_for_dev_ino(removed.dev, removed.ino), None);
     }
 }
 
@@ -426,20 +499,14 @@ fn mig_register_and_set_special_validate_copy_send_descriptors() {
     }
 }
 
-#[test]
-fn terminate_with_payload_enforces_permissions_and_kills_target_only() {
-    use wsm::{ipc::Client, session::Session};
-
-    let f = Fixture::new();
+fn install_waiting_child(f: &Fixture) {
     // Child blocks forever in a Mach receive on a freshly allocated port.
     // mach_reply_port (-26), then mach_msg_trap(sp, MACH_RCV_MSG=2, 0, 64, port, 0, 0) (-31).
-    let sub_x16 = |imm: u32| 0xd100_0010 | (imm << 10);
     install(
-        &f,
+        f,
         &[
             0xd102_03ff, // sub sp, sp, #128
-            mov(16, 0),
-            sub_x16(26),
+            0x9280_0330, // mov x16, #-26
             SVC,
             0xaa00_03e4, // mov x4, x0 (rcv_name)
             0x9100_03e0, // mov x0, sp
@@ -448,11 +515,134 @@ fn terminate_with_payload_enforces_permissions_and_kills_target_only() {
             mov(3, 64),
             mov(5, 0),
             mov(6, 0),
-            mov(16, 0),
-            sub_x16(31),
+            0x9280_03d0, // mov x16, #-31
             SVC,
         ],
     );
+}
+
+#[test]
+fn kern_proc_all_reports_only_guest_images_with_real_and_effective_ids() {
+    use wsm::{ipc::Client, session::Session};
+
+    const RECORD: u64 = 648;
+    let f = Fixture::new();
+    install(&f, &[mov(16, 20), SVC]); // getpid()
+    let session = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
+    let connect = || {
+        let mut p = f.spawn("/").unwrap();
+        p.ipc = Client::connect(session.connect().unwrap()).unwrap();
+        p
+    };
+    let mut init = connect();
+    init.ipc.claim_init().unwrap();
+    let mut observer = connect(); // no SetImage on this session connection
+    let mut user = connect();
+    let pid = user.ipc.pid();
+    assert_eq!(trap(&mut user, 181, &[20]), 0); // setgid
+    assert_eq!(trap(&mut user, 183, &[501]), 0); // seteuid, real UID stays 0
+    for p in [&mut init, &mut user] {
+        let args = request(p, SETEXEC, 0);
+        assert_eq!(trap(p, 244, &args), p.ipc.pid() as i32);
+    }
+
+    let mib = observer.ctx.sp - 8192;
+    let size = mib + 16;
+    let out = mib + 32;
+    assert!(observer.vm.write_u32(mib, 1));
+    assert!(observer.vm.write_u32(mib + 4, 14));
+    assert!(observer.vm.write_u32(mib + 8, 0));
+    let query = |out| [mib, 3, out, size, 0, 0];
+    assert_eq!(trap(&mut observer, 202, &query(0)), 0);
+    assert_eq!(observer.vm.read_u64(size), Some((2 + 5) * RECORD));
+    assert_eq!(trap(&mut observer, 202, &query(out)), 0);
+    assert_eq!(observer.vm.read_u64(size), Some(2 * RECORD));
+    assert_eq!(observer.vm.read_u32(out + 40), Some(1));
+    assert_eq!(observer.vm.read_u32(out + 560), Some(0));
+    let child = out + RECORD;
+    assert_eq!(observer.vm.read_u32(child + 40), Some(pid));
+    assert_eq!(
+        observer.vm.read_cstring(child + 243, 17).as_deref(),
+        Some("child")
+    );
+    assert_eq!(observer.vm.read_u32(child + 392), Some(0));
+    assert_eq!(observer.vm.read_u32(child + 400), Some(20));
+    assert_eq!(observer.vm.read_u32(child + 420), Some(501));
+    assert_eq!(observer.vm.read_u32(child + 428), Some(20));
+    assert_eq!(observer.vm.read_u32(child + 560), Some(1));
+
+    // A short buffer may contain only complete records.
+    assert!(observer.vm.write_u64(size, RECORD * 2 - 1));
+    assert!(observer.vm.write_u32(child + 40, u32::MAX));
+    assert_eq!(trap(&mut observer, 202, &query(out)), 12); // ENOMEM
+    assert_eq!(observer.vm.read_u64(size), Some(RECORD));
+    assert_eq!(observer.vm.read_u32(child + 40), Some(u32::MAX));
+    assert_eq!(trap(&mut observer, 202, &query(1)), 14); // EFAULT
+}
+
+#[test]
+fn kill_and_proc_terminate_check_permissions_and_report_the_delivered_signal() {
+    use wsm::{ipc::Client, session::Session};
+
+    let f = Fixture::new();
+    install_waiting_child(&f);
+    let session = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
+    let mut init = f.spawn("/").unwrap();
+    init.ipc = Client::connect(session.connect().unwrap()).unwrap();
+    init.ipc.claim_init().unwrap();
+    let mut user = f.spawn("/").unwrap();
+    user.ipc = Client::connect(session.connect().unwrap()).unwrap();
+    assert_eq!(trap(&mut user, 23, &[501]), 0);
+    let me = u64::from(user.ipc.pid());
+
+    assert_eq!(trap(&mut user, 37, &[me, 0]), 0);
+    assert_eq!(trap(&mut user, 37, &[me, 32]), 22); // EINVAL
+    assert_eq!(trap(&mut user, 37, &[me, u64::MAX]), 22);
+    assert_eq!(trap(&mut user, 37, &[me, 17]), 45); // SIGSTOP is not termination.
+    assert_eq!(trap(&mut user, 37, &[0, 9]), 45); // No group delivery.
+    assert_eq!(trap(&mut user, 37, &[1, 9]), 1); // EPERM
+    assert_eq!(trap(&mut user, 37, &[999_999, 0]), 3); // ESRCH
+    assert_eq!(trap(&mut user, 336, &[7, 0]), 22);
+    assert_eq!(trap(&mut user, 336, &[7, u64::MAX]), 22);
+    assert_eq!(trap(&mut user, 336, &[7, 999_999]), 3);
+    assert_eq!(trap(&mut user, 336, &[7, me]), 1); // No self-termination via proc_terminate.
+
+    for (call, signal) in [(336, 15), (37, 9), (37, 15)] {
+        let args = request(&mut init, 0, 0);
+        assert_eq!(trap(&mut init, 244, &args), 0);
+        let pid = u64::from(init.vm.read_u32(args[0]).unwrap());
+        let status = args[0] + 8;
+        assert_eq!(trap(&mut user, 37, &[pid, 0]), 1);
+        assert_eq!(trap(&mut user, 37, &[pid, signal]), 1);
+        assert_eq!(trap(&mut user, 336, &[7, pid]), 1);
+        assert_eq!(trap(&mut init, 37, &[pid, 0]), 0);
+        assert_eq!(trap(&mut init, 7, &[pid, status, 1, 0]), 0); // WNOHANG
+        if call == 336 {
+            assert_eq!(trap(&mut init, 336, &[7, pid, 0, 0, 0, 0]), signal as i32);
+        } else {
+            assert_eq!(trap(&mut init, 37, &[pid, signal]), 0);
+        }
+        assert_eq!(init.ctx.nzcv & (1 << 29), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let reaped = trap(&mut init, 7, &[pid, status, 1, 0]);
+            if reaped != 0 {
+                assert_eq!(reaped, pid as i32);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(init.vm.read_u32(status), Some(signal as u32));
+    }
+}
+
+#[test]
+fn terminate_with_payload_enforces_permissions_and_kills_target_only() {
+    use wsm::{ipc::Client, session::Session};
+
+    let f = Fixture::new();
+    install_waiting_child(&f);
     let session = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
     let mut init = f.spawn("/").unwrap();
     init.ipc = Client::connect(session.connect().unwrap()).unwrap();

@@ -77,6 +77,46 @@ pub const GUEST_DEV_DATA: u32 = 0x0100_0002;
 pub const GUEST_DEV_DEVFS: u32 = 0x0100_0003;
 pub const GUEST_DEV_PREBOOT: u32 = 0x0100_0004;
 
+pub(crate) const DATA_MOUNT: &str = "/System/Volumes/Data";
+const DATA_FIRMLINKS: [&str; 4] = [
+    "/Users",
+    "/Library/Preferences",
+    "/private/tmp",
+    "/private/var",
+];
+
+fn data_firmlink(path: &str) -> bool {
+    DATA_FIRMLINKS.iter().any(|root| {
+        path.strip_prefix(root)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    })
+}
+
+fn canonical_data_alias(path: &str) -> &str {
+    path.strip_prefix(DATA_MOUNT)
+        .filter(|path| data_firmlink(path))
+        .unwrap_or(path)
+}
+
+pub(crate) fn path_without_firmlink(dev: u32, path: &str) -> String {
+    if dev == GUEST_DEV_DATA && data_firmlink(path) {
+        format!("{DATA_MOUNT}{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
+// The physical mount shows the supported Data subtrees and their parents.
+// Its ancestors inside Data have no writable counterpart in the merged tree.
+fn data_mount_children(path: &str) -> &'static [&'static str] {
+    match path.strip_prefix(DATA_MOUNT) {
+        Some("") => &["Library", "Users", "private"],
+        Some("/Library") => &["Preferences"],
+        Some("/private") => &["tmp", "var"],
+        _ => &[],
+    }
+}
+
 // CarbonCore registers Preboot separately from the System volume, even
 // when both directories come from the same extracted firmware index.
 fn firmware_device(path: &str) -> u32 {
@@ -112,6 +152,18 @@ pub struct GuestStat {
     pub size: u64,
     pub bsd_flags: u32,
     pub symlink_target: Option<String>,
+}
+
+impl GuestStat {
+    /// Use the System device ID for both halves of the merged root. The
+    /// physical mount records retain separate device IDs for statfs.
+    pub(crate) fn logical_device(&self) -> u32 {
+        if self.dev == GUEST_DEV_DATA && data_firmlink(&self.canonical_path) {
+            GUEST_DEV_ROOTFS
+        } else {
+            self.dev
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +402,39 @@ impl GuestVfs {
             .filter(|path| self.check_storage(path).is_ok())
     }
 
+    pub(crate) fn path_for_fsid(&self, dev: u32, ino: u64, real: bool) -> Option<(u32, &str)> {
+        if let Some(path) = self.path_for_dev_ino(dev, ino) {
+            return Some((dev, path));
+        }
+        if dev == GUEST_DEV_ROOTFS && !real {
+            return self
+                .path_for_dev_ino(GUEST_DEV_DATA, ino)
+                .filter(|path| data_firmlink(path))
+                .map(|path| (GUEST_DEV_DATA, path));
+        }
+        None
+    }
+
+    /// Preserve a surviving descriptor's Data identity across exec. Reserve
+    /// even unlinked IDs so a later creation cannot revive a stale descriptor.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn inherit_data_inode(&mut self, previous: &Self, stat: &GuestStat) {
+        if stat.dev != GUEST_DEV_DATA {
+            return;
+        }
+        self.next_dynamic_ino = self.next_dynamic_ino.max(previous.next_dynamic_ino);
+        let path = &stat.canonical_path;
+        if previous.data_dir != self.data_dir
+            || vault_root(path).is_some()
+            || previous.path_for_dev_ino(stat.dev, stat.ino) != Some(path.as_str())
+        {
+            return;
+        }
+        let id = (stat.dev, stat.ino);
+        self.path_to_ino.insert(path.clone(), id);
+        self.ino_to_path.insert(id, path.clone());
+    }
+
     /// Update cached Data object identities only after a successful host
     /// rename or unlink, including any previously resolved descendants.
     pub(crate) fn move_data_node(&mut self, from: &str, to: Option<&str>) {
@@ -414,11 +499,12 @@ impl GuestVfs {
                 parts.push((*seg).to_string());
                 let is_last = idx + 1 == raw_segs.len();
                 let probe = format!("/{}", parts.join("/"));
-                self.check_storage(&probe)?;
+                let lookup = canonical_data_alias(&probe);
+                self.check_storage(lookup)?;
                 if is_last && !follow_final_symlink {
                     continue;
                 }
-                if let Some(target) = self.read_symlink_direct(&probe) {
+                if let Some(target) = self.read_symlink_direct(lookup) {
                     hops += 1;
                     if hops > 32 {
                         return Err(62); // ELOOP
@@ -448,7 +534,7 @@ impl GuestVfs {
                 return Ok(if parts.is_empty() {
                     "/".to_string()
                 } else {
-                    format!("/{}", parts.join("/"))
+                    canonical_data_alias(&format!("/{}", parts.join("/"))).to_owned()
                 });
             }
         }
@@ -460,6 +546,29 @@ impl GuestVfs {
         let mut name = path.as_os_str().to_owned();
         name.push(":wsm.symlink");
         PathBuf::from(name)
+    }
+
+    // Keep guest rwx bits on the Data object. A rename moves the stream
+    // along with its contents, without changing any Windows permissions.
+    #[cfg(windows)]
+    pub(crate) fn mode_stream(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(":wsm.mode");
+        PathBuf::from(name)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn data_mode(path: &Path, default: u16) -> Result<u16, i32> {
+        use std::io::Read;
+        let mut file = match fs::File::open(Self::mode_stream(path)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(default),
+            Err(_) => return Err(13),
+        };
+        let mut bytes = [0; 2];
+        file.read_exact(&mut bytes).map_err(|_| 5)?;
+        // File type and special bits never come from the guest stream.
+        Ok((default & S_IFMT) | (u16::from_le_bytes(bytes) & 0o777))
     }
 
     fn data_link(&self, canonical: &str) -> Option<String> {
@@ -525,24 +634,14 @@ impl GuestVfs {
 
     /// Map writable guest paths (`/private/var/...`, `/private/tmp/...`, `/Users/...`, `/Library/Preferences/...`) to `Data/...`.
     pub fn data_overlay_host_path(&self, canonical_path: &str) -> Option<PathBuf> {
+        let canonical_path = canonical_data_alias(canonical_path);
         if let Some(root) = vault_root(canonical_path) {
             self.check_storage(canonical_path).ok()?;
             return self.vault_host(root, canonical_path).ok();
         }
-        let stripped = canonical_path.strip_prefix('/')?;
-        if canonical_path == "/private/var"
-            || canonical_path.starts_with("/private/var/")
-            || canonical_path == "/private/tmp"
-            || canonical_path.starts_with("/private/tmp/")
-            || canonical_path == "/Library/Preferences"
-            || canonical_path.starts_with("/Library/Preferences/")
-            || canonical_path == "/Users"
-            || canonical_path.starts_with("/Users/")
-        {
-            checked_child(&self.data_dir, stripped).ok()
-        } else {
-            None
-        }
+        data_firmlink(canonical_path)
+            .then(|| checked_child(&self.data_dir, &canonical_path[1..]).ok())
+            .flatten()
     }
 
     pub fn stat(
@@ -556,7 +655,8 @@ impl GuestVfs {
     }
 
     pub fn stat_canonical(&mut self, canonical: &str) -> Result<GuestStat, i32> {
-        let canonical = normalize_guest_path(canonical);
+        let normalized = normalize_guest_path(canonical);
+        let canonical = canonical_data_alias(&normalized).to_owned();
         self.check_storage(&canonical)?;
 
         // 1. Virtual `/dev/*` nodes
@@ -606,6 +706,21 @@ impl GuestVfs {
         }
 
         // 2. Check writable Data/ overlay first
+        if !data_mount_children(&canonical).is_empty() {
+            let (dev, ino) = self.intern_ino(GUEST_DEV_DATA, &canonical);
+            return Ok(GuestStat {
+                dev,
+                ino,
+                canonical_path: canonical,
+                host_path: None,
+                mode: S_IFDIR | 0o555,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                bsd_flags: 0,
+                symlink_target: None,
+            });
+        }
         if let Some(host_p) = self.data_overlay_host_path(&canonical)
             && let Ok(md) = fs::metadata(&host_p)
         {
@@ -622,13 +737,29 @@ impl GuestVfs {
                 // and the shared parent of per-user trust databases.
                 S_IFDIR
                     | match canonical.as_str() {
-                        "/private/var/root/Library/Containers" => 0o700,
+                        "/private/var/root/Library/Containers"
+                        | "/private/var/root/Library/Group Containers" => 0o700,
+                        path if uid >= 501
+                            && path
+                                .strip_prefix("/Users/")
+                                .and_then(|rest| rest.split_once('/'))
+                                .is_some_and(|(_, path)| {
+                                    matches!(
+                                        path,
+                                        "Library/Containers" | "Library/Group Containers"
+                                    )
+                                }) =>
+                        {
+                            0o700
+                        }
                         "/private/var/protected/trustd/private" => 0o777,
                         _ => 0o755,
                     }
             } else {
                 S_IFREG | 0o644
             };
+            #[cfg(windows)]
+            let mode = Self::data_mode(&host_p, mode)?;
             let bsd_flags = self.vault_flags(&canonical)?;
             return Ok(GuestStat {
                 canonical_path: canonical,
@@ -727,8 +858,8 @@ impl GuestVfs {
     }
 
     pub fn read_dir(&mut self, canonical_dir: &str) -> Result<Vec<GuestDirEntry>, i32> {
-        let dir = normalize_guest_path(canonical_dir);
-        let st = self.stat_canonical(&dir)?;
+        let st = self.stat_canonical(canonical_dir)?;
+        let dir = st.canonical_path;
         if (st.mode & S_IFMT) != S_IFDIR {
             return Err(20); // ENOTDIR
         }
@@ -781,6 +912,14 @@ impl GuestVfs {
             idx += 1;
         }
 
+        let mount_entries: &[&str] = match dir.as_str() {
+            "/" => &["Users"],
+            "/Library" => &["Preferences"],
+            "/private" => &["tmp", "var"],
+            "/System/Volumes" => &["Data"],
+            _ => data_mount_children(&dir),
+        };
+
         // 2. Fallback / overlay entries from host Data/ or rootfs/ directory
         let mut scan_dirs = Vec::new();
         if let Some(overlay_dir) = self.data_overlay_host_path(&dir)
@@ -801,7 +940,9 @@ impl GuestVfs {
             if let Ok(rd) = fs::read_dir(host_dir) {
                 for item in rd.flatten() {
                     let name = item.file_name().to_string_lossy().into_owned();
-                    if dev != GUEST_DEV_DATA && entries.contains_key(&name) {
+                    if dev != GUEST_DEV_DATA
+                        && (entries.contains_key(&name) || mount_entries.contains(&name.as_str()))
+                    {
                         continue;
                     }
                     let child_guest = if dir == "/" {
@@ -847,6 +988,21 @@ impl GuestVfs {
                         d_type: mode_to_dtype(entry.mode),
                     });
                 }
+            }
+        }
+        for &name in mount_entries {
+            let path = format!("{}/{name}", dir.trim_end_matches('/'));
+            if let Ok(child) = self.stat_canonical(&path)
+                && (child.dev == GUEST_DEV_DATA || data_mount_children(&dir).is_empty())
+            {
+                entries.insert(
+                    name.to_owned(),
+                    GuestDirEntry {
+                        name: name.to_owned(),
+                        ino: child.ino,
+                        d_type: mode_to_dtype(child.mode),
+                    },
+                );
             }
         }
         self.enumerate_vaults(&dir, &mut entries);

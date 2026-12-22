@@ -18,6 +18,44 @@ const PARENT: &str = "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0";
 const CLASS: &str = "com.apple.LaunchServices.dv";
 
 #[test]
+fn container_metadata_uses_default_protection_and_preserves_link_target() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 4096;
+    let link = path + 128;
+    let list = link + 128;
+    let mode = list + 32;
+    assert!(p.vm.guest_write_bytes(path, b"/tmp/metadata.plist\0"));
+    assert!(p.vm.guest_write_bytes(link, b"/tmp/metadata.link\0"));
+    let default_class = u64::from(u32::MAX);
+    assert_eq!(call(&mut p, 216, &[path, 0x701, 1, 0, 0o600]), Err(45));
+    assert_eq!(
+        call(&mut p, 216, &[path, 0x701, default_class, 1, 0o600]),
+        Err(45)
+    );
+    let fd = call(&mut p, 216, &[path, 0x701, default_class, 0, 0o600]).unwrap();
+    assert_eq!(call(&mut p, 123, &[fd, 0, 0]), Ok(0));
+    assert_eq!(call(&mut p, 123, &[fd, 501, 20]), Err(1));
+    assert_eq!(call(&mut p, 6, &[fd]), Ok(0));
+    assert_eq!(call(&mut p, 123, &[fd, 0, 0]), Err(9));
+    let name = mode + 16;
+    assert!(p.vm.guest_write_bytes(name, b"com.apple.metadata:com_apple_backup_excludeItem\0"));
+    assert_eq!(call(&mut p, 238, &[link, name, 1]), Err(2));
+    assert_eq!(call(&mut p, 57, &[path, link]), Ok(0));
+    assert_eq!(call(&mut p, 238, &[link, name, 1]), Err(93));
+    assert!(p.vm.guest_write_bytes(list, &[0; 24]));
+    assert!(p.vm.write_u32(list, 5));
+    assert!(p.vm.write_u32(list + 4, 0x2_0000));
+    assert!(p.vm.write_u32(mode, 0o700));
+    assert_eq!(call(&mut p, 221, &[link, list, mode, 3, 1]), Err(22));
+    assert_eq!(call(&mut p, 221, &[link, list, mode, 4, 1]), Ok(0));
+    for (follow, expected) in [(1, 0o700), (0, 0o600)] {
+        assert_eq!(call(&mut p, 220, &[link, list, mode, 8, follow]), Ok(0));
+        assert_eq!(p.vm.read_u32(mode + 4).unwrap() & 0o777, expected);
+    }
+}
+
+#[test]
 fn unsigned_root_cannot_grant_a_storage_class() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();

@@ -59,6 +59,7 @@ const MIG_BAD_ID: i32 = -303;
 const DARWIN_AT_FDCWD: i32 = -2;
 const MAP_FIXED: u32 = 0x0010;
 const MAP_ANON: u32 = 0x1000;
+const MADV_ZERO: u32 = 11;
 
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
@@ -71,10 +72,13 @@ const ENOTDIR: i32 = 20;
 const EISDIR: i32 = 21;
 const EINVAL: i32 = 22;
 const ENOTTY: i32 = 25;
+const EROFS: i32 = 30;
 const ERANGE: i32 = 34;
 const ENOTSUP: i32 = 45;
 const ENOSYS: i32 = 78;
 const ENOATTR: i32 = 93;
+const SIGKILL: u32 = 9;
+const SIGTERM: u32 = 15;
 
 #[derive(Debug)]
 enum FdKind {
@@ -287,18 +291,11 @@ impl DarwinProcess {
     /// Execute the loaded macOS binary on `x86sim/dynarmic` until it exits or faults.
     pub fn run(&mut self) -> Result<i32, String> {
         let mut cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
-        let mut sample_at = std::time::Instant::now();
-        let sample_images = std::env::var("WSM_SAMPLE_IMAGES").ok();
         loop {
             if let Some(sig) = self.ipc.pending_termination() {
                 let code = 128 + sig as i32;
                 self.exit_code = Some(code);
                 return Ok(code);
-            }
-            if let Some(images) = &sample_images && std::time::Instant::now() >= sample_at {
-                sample_at = std::time::Instant::now() + std::time::Duration::from_secs(36);
-                let image = self.loaded.canonical_exe_path.rsplit('/').next().unwrap();
-                if images.split(',').any(|s| s == image) { self.sample_stacks(); }
             }
             match cpu.run_slice(&mut self.vm, &self.clock, &mut self.ctx) {
                 StepExit::Svc(imm) => {
@@ -326,6 +323,13 @@ impl DarwinProcess {
                         self.ctx.sp, self.ctx.tpidrro_el0
                     ));
                     let mut dump = String::new();
+                    if fault.addr >= crate::vm::GUEST_VA_MIN {
+                        dump.push_str(&format!(
+                            "\n  region_at={:?} query={:?}",
+                            self.vm.region_at_or_after(fault.addr),
+                            self.vm.query_region(fault.addr),
+                        ));
+                    }
                     for &(label, base) in &[
                         ("x0", self.ctx.x[0] & !7),
                         ("x21", self.ctx.x[21] & !7),
@@ -347,6 +351,10 @@ impl DarwinProcess {
                 }
                 StepExit::UndefinedInsn { pc, code } => {
                     let word = self.vm.read_u32(pc).unwrap_or(0);
+                    // Dynarmic reports the faulting PC but may already have
+                    // advanced the live PC. Emulation retires exactly one
+                    // instruction, starting at the reported address.
+                    self.ctx.pc = pc;
                     if code == 0 && fp16::try_emulate(&mut self.ctx, word) {
                         continue;
                     }
@@ -741,16 +749,37 @@ impl DarwinProcess {
             59 | 244 => self.sys_spawn(num, [a0, a1, a2, a3, a4]),
             7 | 400 => self.sys_wait4(a0 as i32, a1, a2 as u32, a3),
             // exit(status)
-            1 => {
-                if self.trace_exec && self.loaded.canonical_exe_path.ends_with("/loginwindow") { self.sample_stacks(); }
-                return Ok(Some(a0 as i32))
-            },
+            1 => return Ok(Some(a0 as i32)),
             // read(fd, buf, count) / read_nocancel
             3 | 396 => self.sys_read(a0 as i32, a1, a2 as usize),
             // write(fd, buf, count) / write_nocancel
             4 | 397 => self.sys_write(a0 as i32, a1, a2 as usize),
             // open(path, flags, mode) / open_nocancel
             5 | 398 => self.sys_openat(DARWIN_AT_FDCWD, a0, a1 as u32, a2 as u32),
+            // open_dprotected_np(path, flags, class, dpflags, mode).
+            // The Data volume can inherit the default class, but cannot
+            // promise an explicit encryption class or raw/ciphertext access.
+            216 if a2 as i32 == -1 && a3 as u32 == 0 => {
+                self.sys_openat(DARWIN_AT_FDCWD, a0, a1 as u32, a4 as u32)
+            }
+            // Data ownership is derived from the installed home. A writer
+            // can reaffirm that owner and group, but cannot reassign them.
+            123 => match self.fds.get(&(a0 as i32)).map(FdEntry::stat) {
+                None => self.set_bsd_err(EBADF),
+                Some(Err(e)) => self.set_bsd_err(e),
+                Some(Ok(st)) if st.dev != crate::vfs::GUEST_DEV_DATA => self.set_bsd_err(EROFS),
+                Some(Ok(st)) => {
+                    let uid = self.credentials.user[1];
+                    if (uid == 0 || uid == st.uid)
+                        && (a1 as u32 == u32::MAX || a1 as u32 == st.uid)
+                        && (a2 as u32 == u32::MAX || a2 as u32 == st.gid)
+                    {
+                        self.set_bsd_ok(0)
+                    } else {
+                        self.set_bsd_err(EPERM)
+                    }
+                }
+            },
             // close(fd) / close_nocancel
             6 | 399 | 442 => {
                 if let Some(old) = self.fds.remove(&(a0 as i32)) {
@@ -853,6 +882,26 @@ impl DarwinProcess {
             }
             // access(path, amode)
             33 => self.sys_accessat(DARWIN_AT_FDCWD, a0, a1 as u32, 0),
+            // kill(pid, signum, posix). Only individual guest PIDs and
+            // termination with the default disposition are supported.
+            37 => {
+                let (pid, signal) = (a0 as i32, a1 as u32);
+                if signal >= 32 {
+                    self.set_bsd_err(EINVAL);
+                } else if pid <= 0 || !matches!(signal, 0 | SIGKILL | SIGTERM) {
+                    self.set_bsd_err(ENOTSUP);
+                } else if signal == 0 && pid as u32 == self.ipc.pid() {
+                    self.set_bsd_ok(0);
+                } else {
+                    match self.ipc.terminate_process(pid as u32, signal) {
+                        Ok(()) if signal != 0 && pid as u32 == self.ipc.pid() => {
+                            return Ok(Some(128 + signal as i32));
+                        }
+                        Ok(()) => self.set_bsd_ok(0),
+                        Err(errno) => self.set_bsd_err(errno),
+                    }
+                }
+            }
             147 if self.pgid == self.ipc.pid() => self.set_bsd_err(EPERM),
             147 => {
                 self.sid = self.ipc.pid();
@@ -932,8 +981,18 @@ impl DarwinProcess {
                 Err(KERN_PROTECTION_FAILURE) => self.set_bsd_err(EACCES),
                 Err(_) => self.set_bsd_err(EINVAL),
             },
-            // madvise
-            75 => self.set_bsd_ok(0),
+            // A successful MADV_ZERO is a guarantee relied on by calloc.
+            75 => match a2 as u32 {
+                MADV_ZERO => match self.vm.zero_pages(a0, a1) {
+                    Ok(()) => self.set_bsd_ok(0),
+                    Err(KERN_INVALID_ADDRESS) => self.set_bsd_err(EINVAL),
+                    Err(KERN_PROTECTION_FAILURE) => self.set_bsd_err(EPERM),
+                    Err(_) => self.set_bsd_err(ENOTSUP),
+                },
+                0..=9 => self.set_bsd_ok(0),     // advisory hints
+                10 => self.set_bsd_err(ENOTSUP), // MADV_PAGEOUT is debug-only
+                _ => self.set_bsd_err(EINVAL),
+            },
             // fcntl / fcntl_nocancel
             92 | 406 => self.sys_fcntl(a0 as i32, a1 as u32, a2),
             // gettimeofday(tp, tzp, mach_absolute_time)
@@ -1005,10 +1064,14 @@ impl DarwinProcess {
             // sysctl / sysctlbyname
             202 => self.sys_sysctl(a0, a1 as usize, a2, a3, a4, a5 as usize),
             274 => self.sys_sysctlbyname(a0, a1 as usize, a2, a3, a4, a5 as usize),
-            // fsgetpath / fsgetpath_ext
-            217 | 427 => self.sys_fsgetpath(a0, a1 as usize, a2, a3),
-            // getattrlist / fgetattrlist / getattrlistbulk / getattrlistat
-            220 => self.sys_attributes(num, [DARWIN_AT_FDCWD as u64, a0, a1, a2, a3, a4]),
+            // fsgetpath_ext (217) / fsgetpath (427)
+            217 | 427 => {
+                let options = if num == 217 { a4 as u32 } else { 0 };
+                self.sys_fsgetpath(a0, a1 as usize, a2, a3, options);
+            }
+            124 => self.sys_fchmod(a0 as i32, a1 as u32),
+            // getattrlist / setattrlist / fgetattrlist / getattrlistbulk / getattrlistat
+            220 | 221 => self.sys_attributes(num, [DARWIN_AT_FDCWD as u64, a0, a1, a2, a3, a4]),
             228 | 461 => self.sys_attributes(num, [a0, 0, a1, a2, a3, a4]),
             476 => self.sys_attributes(num, [a0, a1, a2, a3, a4, a5]),
             // unlink, fsync, rename, mkdir, rmdir, pwrite, truncate and their variants
@@ -1080,6 +1143,19 @@ impl DarwinProcess {
                 }
             }
             234 | 235 | 240 => self.set_bsd_err(ENOATTR),
+            // removexattr: no guest extended attributes exist on the overlay.
+            // Never interpret a guest attribute name as an NTFS stream name.
+            238 => {
+                let result = self
+                    .at_path(DARWIN_AT_FDCWD, a0)
+                    .and_then(|(cwd, path)| self.vfs.stat(&cwd, &path, a2 & 1 == 0));
+                match result {
+                    Err(errno) => self.set_bsd_err(errno),
+                    Ok(st) if st.dev != crate::vfs::GUEST_DEV_DATA => self.set_bsd_err(EROFS),
+                    Ok(_) if self.vm.read_cstring(a1, 128).is_none() => self.set_bsd_err(EFAULT),
+                    Ok(_) => self.set_bsd_err(ENOATTR),
+                }
+            }
             266 | 267 => self.sys_shm(num, a0, a1 as u32, a2 as u16),
             // shared_region_check_np(start_address_ptr)
             294 => {
@@ -1097,10 +1173,10 @@ impl DarwinProcess {
             // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
             336 => self.sys_proc_info(a0 as u32, a1 as i32, a2 as u32, a3, a4, a5 as usize),
             // stat64 / lstat64 / stat64_extended
-            338 | 341 => self.sys_stat_path(DARWIN_AT_FDCWD, a0, a1, true),
-            340 => self.sys_stat_path(DARWIN_AT_FDCWD, a0, a1, false),
+            338 | 341 => self.sys_stat_path(DARWIN_AT_FDCWD, a0, a1, true, false),
+            340 => self.sys_stat_path(DARWIN_AT_FDCWD, a0, a1, false, false),
             // fstat64
-            339 => self.sys_fstat(a0 as i32, a1),
+            339 => self.sys_fstat(a0 as i32, a1, false),
             // getdirentries64(fd, buf, bufsize, basep)
             344 => self.sys_getdirentries64(a0 as i32, a1, a2 as usize, a3),
             // statfs64 / fstatfs64
@@ -1116,7 +1192,7 @@ impl DarwinProcess {
                 self.set_bsd_ok(fd as u64);
             }
             363 | 369 | 374 | 375 => self.sys_kevent(num, raw_num == 0),
-            301..=305 | 312 => self.sys_psynch(num, raw_num == 0),
+            301..=308 | 312 => self.sys_psynch(num, raw_num == 0),
             // Thread lifecycle, workqueue, thread_selfid, bsdthread_ctl and ulocks
             111
             | 328
@@ -1144,10 +1220,9 @@ impl DarwinProcess {
                     self.sandbox_check(a2);
                 } else if policy == "Sandbox" && call == 5 {
                     // SYSCALL_EXTENSION_ISSUE: write a non-empty token to args.out_token (+0x20).
-                    let ok = self
-                        .vm
-                        .read_u64(a2.wrapping_add(0x20))
-                        .is_some_and(|out| out != 0 && self.vm.guest_write_bytes(out, b"wsm-ext\0"));
+                    let ok = self.vm.read_u64(a2.wrapping_add(0x20)).is_some_and(|out| {
+                        out != 0 && self.vm.guest_write_bytes(out, b"wsm-ext\0")
+                    });
                     if ok {
                         self.set_bsd_ok(0);
                     } else {
@@ -1216,7 +1291,12 @@ impl DarwinProcess {
             // fstatat (469) / fstatat64 (470)
             469 | 470 => {
                 let follow = (a3 & 0x20) == 0; // AT_SYMLINK_NOFOLLOW = 0x20
-                self.sys_stat_path(a0 as i32, a1, a2, follow);
+                let real_dev = a3 & 0x200 != 0; // AT_REALDEV
+                if a3 & 0x400 != 0 {
+                    self.sys_fstat(a0 as i32, a2, real_dev); // AT_FDONLY
+                } else {
+                    self.sys_stat_path(a0 as i32, a1, a2, follow, real_dev);
+                }
             }
             // readlinkat(fd, path, buf, bufsize)
             473 => self.sys_readlinkat(a0 as i32, a1, a2, a3 as usize),
@@ -1257,8 +1337,10 @@ impl DarwinProcess {
                             "[wsm] guest terminate_with_payload(pid={target_pid}, ns={ns:#x}, code={code:#x}): {reason}"
                         );
                     }
-                    match self.ipc.terminate_process(target_pid as u32, 9) {
-                        Ok(()) if target_pid as u32 == self.ipc.pid() => return Ok(Some(137)),
+                    match self.ipc.terminate_process(target_pid as u32, SIGKILL) {
+                        Ok(()) if target_pid as u32 == self.ipc.pid() => {
+                            return Ok(Some(128 + SIGKILL as i32));
+                        }
                         Ok(()) => self.set_bsd_ok(0),
                         Err(errno) => self.set_bsd_err(errno),
                     }
@@ -1364,11 +1446,7 @@ impl DarwinProcess {
             }),
             _ => Op::Current,
         };
-        let info = self.ipc.audit(request);
-        if self.trace_exec && (self.loaded.canonical_exe_path.ends_with("/loginwindow") || num==358) {
-            eprintln!("audit-check pid={} sys={num} cmd={cmd} asid={} auid={} current={} terminal={} flags={:x} result={:?}",self.ipc.pid(),word(36),word(0),self.credentials.audit.asid,word(16),word(40),info.as_ref().map(|a|(a.auid,a.asid,a.flags)));
-        }
-        let info=info?;
+        let info = self.ipc.audit(request)?;
         if !matches!(cmd, GETPINFO_ADDR | GETSINFO_ADDR) {
             self.credentials.audit = info;
         }
@@ -1757,7 +1835,14 @@ impl DarwinProcess {
             }
             // F_GETPATH (50) / F_GETPATH_NOFIRMLINK (102)
             50 | 71 | 102 => {
-                let path = self.fds.get(&fd).and_then(|e| e.current_path(&self.vfs));
+                let path = self.fds.get(&fd).and_then(|e| {
+                    let path = e.current_path(&self.vfs)?;
+                    if cmd == 102 {
+                        Some(crate::vfs::path_without_firmlink(e.stat().ok()?.dev, &path))
+                    } else {
+                        Some(path)
+                    }
+                });
                 if let Some(p) = path {
                     let mut bytes = p.into_bytes();
                     bytes.push(0);
@@ -1814,14 +1899,21 @@ impl DarwinProcess {
         }
     }
 
-    fn sys_stat_path(&mut self, dirfd: i32, path_va: u64, stat_va: u64, follow: bool) {
+    fn sys_stat_path(
+        &mut self,
+        dirfd: i32,
+        path_va: u64,
+        stat_va: u64,
+        follow: bool,
+        real_dev: bool,
+    ) {
         let (base_dir, raw_path) = match self.at_path(dirfd, path_va) {
             Ok(args) => args,
             Err(e) => return self.set_bsd_err(e),
         };
         match self.vfs.stat(&base_dir, &raw_path, follow) {
             Ok(st) => {
-                let buf = encode_darwin_stat64(&st);
+                let buf = encode_stat64(&st, real_dev);
                 if self.vm.guest_write_bytes(stat_va, &buf) {
                     self.set_bsd_ok(0);
                 } else {
@@ -1832,7 +1924,7 @@ impl DarwinProcess {
         }
     }
 
-    fn sys_fstat(&mut self, fd: i32, stat_va: u64) {
+    fn sys_fstat(&mut self, fd: i32, stat_va: u64, real_dev: bool) {
         let st = match self.fds.get(&fd) {
             None => {
                 self.set_bsd_err(EBADF);
@@ -1861,7 +1953,7 @@ impl DarwinProcess {
                 },
             },
         };
-        let buf = encode_darwin_stat64(&st);
+        let buf = encode_stat64(&st, real_dev);
         if self.vm.guest_write_bytes(stat_va, &buf) {
             self.set_bsd_ok(0);
         } else {
@@ -1922,7 +2014,19 @@ impl DarwinProcess {
         self.set_bsd_ok(out.len() as u64);
     }
 
-    fn sys_fsgetpath(&mut self, buf_va: u64, bufsize: usize, fsid_va: u64, objid: u64) {
+    fn sys_fsgetpath(
+        &mut self,
+        buf_va: u64,
+        bufsize: usize,
+        fsid_va: u64,
+        objid: u64,
+        options: u32,
+    ) {
+        const NO_FIRMLINK: u32 = 0x80;
+        const REAL_FSID: u32 = 0x200;
+        if options & !(NO_FIRMLINK | REAL_FSID) != 0 {
+            return self.set_bsd_err(EINVAL);
+        }
         let mut fsid = [0; 8];
         if !self.vm.guest_read_bytes(fsid_va, &mut fsid) {
             return self.set_bsd_err(EFAULT);
@@ -1930,8 +2034,14 @@ impl DarwinProcess {
         let dev = u32::from_le_bytes(fsid[..4].try_into().unwrap());
         let path = self
             .vfs
-            .path_for_dev_ino(dev, objid)
-            .map(ToString::to_string);
+            .path_for_fsid(dev, objid, options & REAL_FSID != 0)
+            .map(|(dev, path)| {
+                if options & NO_FIRMLINK != 0 {
+                    crate::vfs::path_without_firmlink(dev, path)
+                } else {
+                    path.to_owned()
+                }
+            });
         match path {
             Some(p) => {
                 let mut bytes = p.into_bytes();
@@ -2113,6 +2223,7 @@ impl DarwinProcess {
             // kern.hostid is a 32-bit value, initially zero until set.
             // libbsm uses it for the local console's terminal address.
             [1, 11] => Some(0u32.to_le_bytes().to_vec()),
+            [1, 14, 0] | [1, 14, 0, _] => return self.sysctl_processes(oldp, oldlenp),
             [1, 21] => {
                 // kern.boottime (struct timeval: 16 bytes)
                 let bt_sec = (self.clock.boot_time_usec() / 1_000_000) as i64;
@@ -2179,6 +2290,63 @@ impl DarwinProcess {
         }
     }
 
+    fn sysctl_processes(&mut self, oldp: u64, oldlenp: u64) {
+        // Darwin LP64 user64_kinfo_proc. A sizing call allows five extra
+        // processes (KERN_PROCSLOP) to start before the caller copies out.
+        const RECORD: usize = 648;
+        let Some(capacity) = self.vm.read_u64(oldlenp) else {
+            return self.set_bsd_err(EFAULT);
+        };
+        let processes = match self.ipc.processes() {
+            Ok(snapshot) => snapshot,
+            Err(e) => return self.set_bsd_err(e),
+        };
+        if oldp == 0 {
+            let needed = (processes.len() + 5) * RECORD;
+            if !self.vm.write_u64(oldlenp, needed as u64) {
+                return self.set_bsd_err(EFAULT);
+            }
+            return self.set_bsd_ok(0);
+        }
+
+        // Copy whole records only. All kernel pointers stay zero.
+        let count = processes.len().min(capacity as usize / RECORD);
+        for (i, process) in processes[..count].iter().enumerate() {
+            let mut record = [0u8; RECORD];
+            record[36] = 2; // SRUN
+            record[243..259].copy_from_slice(&process.comm);
+            for (offset, value) in [
+                (32, 4), // P_LP64
+                (40, process.pid),
+                (392, process.user[0]),  // e_pcred.p_ruid
+                (396, process.user[2]),  // p_svuid
+                (400, process.group[0]), // p_rgid
+                (404, process.group[2]), // p_svgid
+                (420, process.user[1]),  // e_ucred.cr_uid
+                (424, 1),                // cr_ngroups and padding
+                (428, process.group[1]), // cr_groups[0]
+                (560, process.parent),
+                (564, process.pgid),
+                (572, u32::MAX), // e_tdev = NODEV
+            ] {
+                record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let Some(out) = oldp.checked_add((i * RECORD) as u64) else {
+                return self.set_bsd_err(EFAULT);
+            };
+            if !self.vm.guest_write_bytes(out, &record) {
+                return self.set_bsd_err(EFAULT);
+            }
+        }
+        if !self.vm.write_u64(oldlenp, (count * RECORD) as u64) {
+            self.set_bsd_err(EFAULT);
+        } else if count < processes.len() {
+            self.set_bsd_err(ENOMEM);
+        } else {
+            self.set_bsd_ok(0);
+        }
+    }
+
     fn write_sysctl_out(&mut self, oldp: u64, oldlenp: u64, data: &[u8]) {
         if oldp == 0 {
             if oldlenp != 0 {
@@ -2215,6 +2383,20 @@ impl DarwinProcess {
         buf_va: u64,
         bufsize: usize,
     ) {
+        if callnum == 7 {
+            // PROC_INFO_CALL_TERMINATE returns the signal sent. Without
+            // dirty tracking, XNU requests normal termination via SIGTERM.
+            if pid <= 0 {
+                return self.set_bsd_err(EINVAL);
+            }
+            if pid as u32 == self.ipc.pid() {
+                return self.set_bsd_err(EPERM);
+            }
+            return match self.ipc.terminate_process(pid as u32, SIGTERM) {
+                Ok(()) => self.set_bsd_ok(SIGTERM.into()),
+                Err(errno) => self.set_bsd_err(errno),
+            };
+        }
         if callnum == 2 && flavor == 20 {
             if bufsize < 40 {
                 return self.set_bsd_err(ENOMEM);
@@ -2301,8 +2483,17 @@ impl DarwinProcess {
 
 /// Encode Darwin ARM64 `struct stat64` (144 bytes).
 pub fn encode_darwin_stat64(st: &GuestStat) -> [u8; 144] {
+    encode_stat64(st, false)
+}
+
+fn encode_stat64(st: &GuestStat, real_dev: bool) -> [u8; 144] {
     let mut b = [0u8; 144];
-    b[0..4].copy_from_slice(&st.dev.to_le_bytes()); // st_dev
+    let dev = if real_dev {
+        st.dev
+    } else {
+        st.logical_device()
+    };
+    b[0..4].copy_from_slice(&dev.to_le_bytes()); // st_dev
     b[4..6].copy_from_slice(&st.mode.to_le_bytes()); // st_mode
     b[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_nlink
     b[8..16].copy_from_slice(&st.ino.to_le_bytes()); // st_ino
@@ -2341,6 +2532,7 @@ fn sysctl_name_to_oid(name: &str) -> Option<Vec<i32>> {
         "kern.argmax" => Some(vec![1, 8]),
         "kern.hostname" => Some(vec![1, 10]),
         "kern.hostid" => Some(vec![1, 11]),
+        "kern.proc.all" => Some(vec![1, 14, 0]),
         "kern.boottime" => Some(vec![1, 21]),
         "kern.osversion" => Some(vec![1, 65]),
         "hw.machine" => Some(vec![6, 1]),

@@ -7,6 +7,8 @@ const RETURNED: u32 = 0x8000_0000;
 const ERROR: u32 = 0x2000_0000;
 const PACK_INVALID: u64 = 8;
 const REPORT_FULLSIZE: u64 = 4;
+const COMMON_EXTENDED: u64 = 0x20;
+const RETURN_REALDEV: u64 = 0x200;
 const VALID: [u32; 5] = [0xfe27_ffff, 0xc01a_f081, 0x3f, 0x36af, 0];
 
 #[derive(Clone, Copy)]
@@ -37,7 +39,13 @@ impl Attributes {
     ) -> Result<Vec<u8>, i32> {
         let directory = st.mode & S_IFMT == S_IFDIR;
         let mut supported = VALID;
+        // ATTR_CMN_ERROR is only set in returned_attrs when a per-entry error occurs.
+        // Successful getattrlist/getattrlistbulk records omit the bit and error word.
+        supported[0] &= !ERROR;
         supported[if directory { 3 } else { 2 }] = 0;
+        if opts & COMMON_EXTENDED != 0 {
+            supported[4] = 0xf0;
+        }
         let mut returned = self.0;
         for (mask, valid) in returned.iter_mut().zip(supported) {
             *mask &= valid;
@@ -48,10 +56,24 @@ impl Attributes {
         let mut bytes = vec![0u8; 4];
         let mut strings = Vec::new();
         let path = st.canonical_path.as_str();
-        let (parent, name) = path.rsplit_once('/').unwrap_or(("/", path));
-        let parent = if parent.is_empty() { "/" } else { parent };
+        let real = opts & RETURN_REALDEV != 0;
+        let dev = if real || returned[1] != 0 {
+            st.dev
+        } else {
+            st.logical_device()
+        };
+        let physical = (real && returned[0] & 0x0400_0080 != 0 || returned[4] & 0x20 != 0)
+            .then(|| crate::vfs::path_without_firmlink(st.dev, path));
+        let name = path.rsplit('/').next().unwrap_or("/");
         let name = if name.is_empty() { "/" } else { name };
         let parent_id = if returned[0] & 0x0400_0080 != 0 {
+            let node = if real {
+                physical.as_deref().unwrap_or(path)
+            } else {
+                path
+            };
+            let (parent, _) = node.rsplit_once('/').unwrap_or(("/", node));
+            let parent = if parent.is_empty() { "/" } else { parent };
             vfs.stat_canonical(parent).map(|p| p.ino).unwrap_or(st.ino)
         } else {
             0
@@ -89,10 +111,13 @@ impl Attributes {
                 let start = bytes.len();
                 // Common, volume, directory, file and fork groups, respectively.
                 match (group, bit) {
-                    (0, 1 | 0x0800_0000) | (1, 0x1000 | 0x2000 | 0x8000 | 0x0010_0000) => {
+                    (0, 1 | 0x0800_0000)
+                    | (1, 0x1000 | 0x2000 | 0x8000 | 0x0010_0000)
+                    | (4, 0x20) => {
                         let text = match (group, bit) {
                             (0, 1) => name,
                             (0, _) => path,
+                            (4, _) => physical.as_deref().unwrap_or(path),
                             (_, 0x1000) => mount,
                             (_, 0x2000) => match st.dev {
                                 GUEST_DEV_DATA => "Data",
@@ -103,11 +128,13 @@ impl Attributes {
                             (_, 0x8000) => source,
                             _ => filesystem,
                         };
-                        strings.push((start, text));
+                        if valid {
+                            strings.push((start, text));
+                        }
                         bytes.extend(0u64.to_le_bytes());
                     }
-                    (0, 2) => bytes.extend(st.dev.to_le_bytes()),
-                    (0, 4) => bytes.extend((st.dev as u64).to_le_bytes()),
+                    (0, 2) => bytes.extend(dev.to_le_bytes()),
+                    (0, 4) => bytes.extend((dev as u64).to_le_bytes()),
                     (0, 8) => bytes.extend(object_type.to_le_bytes()),
                     (0, 16) => bytes.extend(26u32.to_le_bytes()), // VT_APFS
                     (0, 0x20 | 0x40 | 0x0200_0000) => bytes.extend(st.ino.to_le_bytes()),
@@ -167,6 +194,9 @@ impl Attributes {
                     (2, 0x20) | (3, 2 | 0x200) => bytes.extend(st.size.to_le_bytes()),
                     (3, 1 | 0x80) => bytes.extend(1u32.to_le_bytes()),
                     (3, 0x1000 | 0x2000) => bytes.extend(0u64.to_le_bytes()),
+                    (4, 0x10) => bytes.extend(st.ino.to_le_bytes()), // ATTR_CMNEXT_LINKID
+                    (4, 0x40) => bytes.extend(st.dev.to_le_bytes()), // ATTR_CMNEXT_REALDEVID
+                    (4, 0x80) => bytes.extend((st.dev as u64).to_le_bytes()), // ATTR_CMNEXT_REALFSID
                     _ => return Err(EINVAL),
                 }
                 if !valid {
@@ -250,6 +280,19 @@ impl DarwinProcess {
             let (cwd, path) = self.at_path(id as i32, path)?;
             self.vfs.stat(&cwd, &path, opts & 1 == 0)?
         };
+        if num == 221 {
+            // setattrlist(ATTR_CMN_ACCESSMASK), including FSOPT_NOFOLLOW
+            // on the links the container manager creates in a new home.
+            if opts & !1 != 0 || attrs.0 != [0x2_0000, 0, 0, 0, 0] {
+                return Err(ENOTSUP);
+            }
+            if size != 4 {
+                return Err(EINVAL);
+            }
+            let mode = self.vm.read_u32(buf).ok_or(EFAULT)?;
+            self.set_data_mode(&st, mode)?;
+            return Ok(0);
+        }
         let mut record = attrs.encode(&mut self.vfs, &st, opts, false)?;
         let n = record.len().min(size);
         if opts & REPORT_FULLSIZE == 0 {

@@ -53,6 +53,8 @@ Phase 2 的 [DarwinProcess](../src/runtime.rs) 使用统一的 16 KiB `VmSpace` 
 
 [端口内核](../src/ipc/kernel.rs)持有任务和端口对象。发送时根据当前任务的权利解析目的地、回复端口和端口描述符。权利变更与消息入队一起生效。端口集可以重叠，接收时选择各成员队首中最早入队的消息，并返回实际成员名。接收方写入客体内存失败时，服务端回收此次交付的权利。断连检测和阻塞等待分别运行，工作进程遭到强杀时，服务端仍可清理队列、递归销毁队列里的接收权、唤醒等待者，并向登记方发送 `MACH_NOTIFY_DEAD_NAME`。
 
+复杂消息的内联端口描述符和 OOL 端口数组都支持死名 copyin。死名按 `COPY_SEND` 传递时保持死名引用数，按 `MOVE_SEND` 或 `MOVE_SEND_ONCE` 传递时消费一个引用。接收消息中的端口槽位为 `MACH_PORT_DEAD`，其接收处置分别为 `PORT_SEND` 或 `PORT_SEND_ONCE`。对死名执行 `MOVE_RECEIVE`、`MAKE_SEND`、`MAKE_SEND_ONCE` 仍返回 `MACH_SEND_INVALID_RIGHT`。内核侧 `mach_port_extract_right` 等操作也继续拒绝死名。
+
 [共享映射](../src/shared.rs)使用具备随机名称的 Windows 文件映射。控制消息携带映射引用，客体只看到自己地址空间里的指针。Mach OOL 数据在发送时创建字节快照，包括使用 `MACH_MSG_VIRTUAL_COPY` 的整页数据。接收方打开映射并确认后，服务端释放中转引用。双方后续写入互不影响。
 
 需要双向共享时，发送方通过 `mach_make_memory_entry_64` 导出共享内存端口，接收方通过 `mach_vm_map` 映射它。使用 `MAP_MEM_USE_DATA_ADDR` 时，端口记录首个数据字节相对于页首的偏移。接收方指定 `VM_FLAGS_RETURN_DATA_ADDR` 时，映射覆盖偏移和请求长度所需的完整页面，返回值指向数据首字节。参见[内存条目测试](../tests/phase5_memory_entry.rs)。
@@ -62,6 +64,8 @@ Phase 2 的 [DarwinProcess](../src/runtime.rs) 使用统一的 16 KiB `VmSpace` 
 ## 5. 客体线程与工作队列
 
 [线程调度器](../src/runtime/threads.rs)为同一任务中的客体线程保存独立的 ARM64 寄存器、TLS 和 Mach 线程端口。每个任务使用一个虚拟 CPU，在系统调用返回或 Dynarmic 时间片耗尽时轮转。等待 Mach 消息、信号量或 `kevent` 时，其他就绪线程仍能运行。组合收发进入接收阶段后，重试时只等待回复。进程内的 `ulock` 使用独立的等待队列。
+
+[进程内 `psynch` 等待队列](../src/runtime/psynch.rs)处理互斥锁、条件变量和读写锁的慢路径。读写锁按 libpthread 保留的序号分配锁，一次唤醒排在下一写者之前的读者。如果线程尚未入队，解锁请求保留到对应的等待者抵达。
 
 `bsdthread_register` 记录 libpthread 的普通线程入口、工作线程入口及线程专用数据偏移。`bsdthread_create` 支持自定义栈和带保护页的运行时分配栈。`workq_kernreturn` 可申请工作线程、交还线程并复用原栈。工作队列和工作循环可直接投递 `kevent_qos_s`，工作线程也可在返回时提交变更列表。同一工作循环按次串行投递。`NOTE_WL_SYNC_WAIT` 和 `NOTE_WL_SYNC_WAKE` 按工作循环编号和事件标识匹配等待者，允许唤醒请求先到。
 
@@ -75,7 +79,9 @@ Phase 2 的 [DarwinProcess](../src/runtime.rs) 使用统一的 16 KiB `VmSpace` 
 
 ## 7. 文件与进程派生
 
-[GuestVfs](../src/vfs.rs) 从只读 `rootfs/` 和 `fsmeta.bin` 读取系统文件。客体 `/private/var`、`/private/tmp`（含 `/tmp` 别名）、`/Users` 和 `/Library/Preferences` 的写入落在同一运行目录的 `Data/` 下，跨会话保留。新建的客体符号链接使用 Windows 文件的 `:wsm.symlink` 数据流，运行目录所在卷需支持备用数据流。运行时支持部分 `getattrlist` 属性、`fsgetpath` 和 `fcntl` 命令，包括 `F_GETPATH` 与关闭时机标志 `FD_CLOEXEC`。支持 `guarded_open_np` 和对应的写入、关闭操作，尚未强制校验 guard ID。
+[GuestVfs](../src/vfs.rs) 从只读 `rootfs/` 和 `fsmeta.bin` 读取系统文件。客体 `/private/var`、`/private/tmp`（含 `/tmp` 别名）、`/Users` 和 `/Library/Preferences` 的写入落在同一运行目录的 `Data/` 下，跨会话保留。通过 `/System/Volumes/Data` 访问这些目录时，仍使用相同的文件 ID 和可写卷内容。合并视图中的 `stat` 和普通文件属性查询返回 System 的逻辑设备 ID。`statfs` 和显式查询物理设备的调用可区分 System 和 Data。`F_GETPATH` 和 `fsgetpath` 默认返回合并后的路径。`F_GETPATH_NOFIRMLINK` 和启用 `FSOPT_NOFIRMLINKPATH` 的 `fsgetpath_ext` 可返回 Data 卷下的路径。
+
+新建的客体符号链接使用 Windows 文件的 `:wsm.symlink` 数据流，运行目录所在卷需支持备用数据流。运行时支持文件描述符关闭时机标志 `FD_CLOEXEC`，也支持 `guarded_open_np` 和对应的写入、关闭操作。guard ID 暂未强制校验。
 
 [fileport](../src/ipc/kernel/fileport.rs) 通过 Mach 发送权交付文件描述符。对于普通文件，会话服务保留 Windows 句柄的副本，接收方取得同一个已打开文件的句柄，共享文件位置。即使原路径被替换或发送进程退出，接收方仍能访问原文件。`shm_open` 的名称仅在会话内可见，`shm_unlink` 后已有描述符和共享映射仍有效。参见[文件测试](../tests/phase4_files.rs)。
 

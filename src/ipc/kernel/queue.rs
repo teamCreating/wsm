@@ -285,7 +285,9 @@ impl Kernel {
             }
             let mut new_bits = (bits & 0x80000000) | ((dest.kind as u32) << 8);
             if reply != 0 {
-                let right = space.take(reply, local).map_err(|_| 0x10000009u32)?;
+                let right = space
+                    .take_message(reply, local)
+                    .map_err(|_| 0x10000009u32)?;
                 if local == 20 {
                     made_sends.push(right.id);
                 }
@@ -298,18 +300,20 @@ impl Kernel {
                 if !matches!(ty, 0 | 2) {
                     continue;
                 }
-                let disposition = b[off + 10] as u32;
+                let user_disposition = b[off + 10] as u32;
                 // Even null and dead names must carry a receive disposition.
-                b[off + 10] = match disposition {
-                    16..=18 => disposition as u8,
+                b[off + 10] = match user_disposition {
+                    16..=18 => user_disposition as u8,
                     19 | 20 => 17,
                     21 => 18,
                     _ => return Err(SEND_INVALID_RIGHT),
                 };
                 let mut stage = |slot, source| -> Kr<()> {
                     if source != 0 && source != u32::MAX {
-                        let right = space.take(source, disposition).map_err(|_| SEND_INVALID_RIGHT)?;
-                        if disposition == 20 {
+                        let right = space
+                            .take_message(source, user_disposition)
+                            .map_err(|_| SEND_INVALID_RIGHT)?;
+                        if user_disposition == 20 {
                             made_sends.push(right.id);
                         }
                         transfers.push((slot, right));
@@ -319,7 +323,7 @@ impl Kernel {
                 if ty == 0 {
                     stage(TransferSlot::Inline(off), word(b, off))?;
                 } else {
-                    for (index, name) in ports.by_ref().take(word(b, off+12) as usize) {
+                    for (index, name) in ports.by_ref().take(word(b, off + 12) as usize) {
                         stage(TransferSlot::Array(index), name)?;
                     }
                 }
