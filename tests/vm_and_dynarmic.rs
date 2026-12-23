@@ -232,7 +232,7 @@ fn darwin_tagged_data_pointers_ignore_only_the_top_byte() {
     let mut vm = VmSpace::new();
     let clock = HostClock::new();
     let code = 0x1_0000_0000;
-    let data = 0x5_004a_4000;
+    let data = 0x1_004a_4000;
     let ptr = data + 0x2d70;
     vm.map_anon_fixed(
         data,
@@ -272,6 +272,48 @@ fn darwin_tagged_data_pointers_ignore_only_the_top_byte() {
     assert_eq!(ctx.x[0], 0x8000_0000_0000_0000 | ptr);
     assert_eq!(ctx.x[2], 0x5566_7788_1122_3344);
     assert_eq!(vm.read_u64(ptr), Some(ctx.x[2]));
+}
+
+#[test]
+fn inline_read_only_pages_reject_stores_and_observe_protection_changes() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0000_0000;
+    let data = 0x1_0000_4000;
+    vm.map_anon_fixed(
+        data,
+        GUEST_PAGE_SIZE,
+        PROT_READ | PROT_WRITE,
+        PROT_READ | PROT_WRITE,
+    )
+    .unwrap();
+    assert!(vm.write_u64(data, 42));
+    vm.protect(data, GUEST_PAGE_SIZE, PROT_READ).unwrap();
+    map_code(
+        &mut vm,
+        code,
+        &[
+            0xf940_0001, // ldr x1, [x0]
+            0xf940_0002, // ldr x2, [x0]
+            0xf900_0003, // str x3, [x0]
+        ],
+    );
+    let mut ctx = ThreadContext { pc: code, ..Default::default() };
+    ctx.x[0] = data;
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let step = cpu.run_until_event(&mut vm, &clock, &mut ctx);
+    assert!(
+        matches!(step, StepExit::MemFault { pc, fault } if pc == code + 8 && fault.is_write && fault.addr == data),
+        "{step:?}"
+    );
+    assert_eq!((ctx.x[1], ctx.x[2], vm.read_u64(data)), (42, 42, Some(42)));
+
+    vm.protect(data, GUEST_PAGE_SIZE, 0).unwrap();
+    ctx.pc = code;
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::MemFault { pc, fault } if pc == code && !fault.is_write && fault.addr == data
+    ));
 }
 
 #[test]

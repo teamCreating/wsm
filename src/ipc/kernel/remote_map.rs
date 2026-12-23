@@ -10,6 +10,10 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    pub(super) fn is_ready(&self) -> bool {
+        self.request.is_some()
+    }
+
     pub(super) fn claim(&mut self) -> Option<Reply> {
         self.request.take()
     }

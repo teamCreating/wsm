@@ -165,10 +165,16 @@ impl State {
             for id in task.space.names.values().filter_map(Right::object) {
                 dead.remove(&id);
             }
+            if dead.is_empty() {
+                return;
+            }
         }
         for msg in self.ports.values().flat_map(|p| &p.queue) {
             for (_, right) in &msg.transfers {
                 dead.remove(&right.id);
+            }
+            if dead.is_empty() {
+                return;
             }
         }
         self.kill(dead);

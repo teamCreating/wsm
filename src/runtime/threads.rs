@@ -1,6 +1,7 @@
 //! One virtual CPU per task. Run queues hold ARM register files, including TLS.
 //! The current register file stays in DarwinProcess::ctx for syscall handlers.
 use super::*;
+use crate::ipc::WaitSource;
 use crate::vm::align_up_16k;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -46,6 +47,8 @@ struct Thread {
     pending_signals: u32,
     signal_mask: u32,
     polling: bool,
+    poll_after: Option<Instant>,
+    wait_source: Option<(WaitSource, Option<Instant>)>,
     suspend_count: u32,
     event_queue: Option<(u64, events::Queue)>,
     started: bool,
@@ -94,6 +97,8 @@ pub(super) struct Threads {
     ready: VecDeque<(Thread, ThreadContext)>,
     parked: Vec<Thread>,
     waiting: VecDeque<Waiter>,
+    poll_delay: Duration,
+    io_slice: Option<(Instant, u8)>,
     preposts: Vec<psynch::Prepost>,
     rwlocks: BTreeMap<u64, psynch::RwWaitQueue>,
     // Park or retire the current context before choosing the next one.
@@ -139,6 +144,10 @@ impl DarwinProcess {
         // Finish the trap and copy out its MIG reply before saving the
         // suspended context. A normal wait can complete under a suspend hold.
         let t = &mut self.threads;
+        t.io_slice = None;
+        if !t.current.polling {
+            t.poll_delay = Duration::ZERO;
+        }
         if !t.discard && t.current.suspend_count != 0 {
             t.ready.push_back((
                 std::mem::take(&mut t.current),
@@ -218,7 +227,63 @@ impl DarwinProcess {
             );
         }
         let t = &mut self.threads;
-        if let Some((thread, context)) = t.ready.pop_front() {
+        // Give a recently polled wait time to become ready while runnable
+        // siblings work. If everything is polling, keep the round robin to
+        // recheck each external source.
+        let next = if t.discard {
+            t.ready.pop_front()
+        } else if t.current.polling && t.ready.iter().all(|(th, _)| th.polling) {
+            let now = Instant::now();
+            let mut deadline = t
+                .waiting
+                .iter()
+                .filter_map(|waiter| waiter.deadline)
+                .min()
+                .unwrap_or(now + Duration::from_millis(4));
+            let mut fallback = None;
+            let sources: Vec<_> = t
+                .ready
+                .iter()
+                .map(|(thread, _)| thread)
+                .chain(std::iter::once(&t.current))
+                .enumerate()
+                .filter_map(|(index, thread)| {
+                    let Some((source, until)) = thread.wait_source else {
+                        fallback.get_or_insert(index);
+                        deadline = deadline.min(now + Duration::from_millis(1));
+                        return None;
+                    };
+                    if let Some(until) = until {
+                        deadline = deadline.min(until);
+                        if until <= now {
+                            fallback = Some(index);
+                        }
+                    }
+                    Some((index, source))
+                })
+                .collect();
+            let micros = deadline.saturating_duration_since(now).as_micros().min(4000) as u32;
+            let ready = if micros != 0 && !sources.is_empty() {
+                self.ipc
+                    .wait_for_sources(sources.iter().map(|&(_, source)| source).collect(), micros)
+                    .and_then(|index| sources.get(index))
+                    .map(|&(index, _)| index)
+            } else {
+                None
+            };
+            match ready.or(fallback) {
+                Some(index) if index == t.ready.len() => return,
+                Some(index) => t.ready.remove(index),
+                None => t.ready.pop_front(),
+            }
+        } else {
+            let now = Instant::now();
+            t.ready
+                .iter()
+                .position(|(thread, _)| thread.poll_after.is_none_or(|after| after <= now))
+                .and_then(|i| t.ready.remove(i))
+        };
+        if let Some((thread, context)) = next {
             let old = std::mem::replace(&mut t.current, thread);
             let regs = std::mem::replace(&mut self.ctx, context);
             if !t.discard {
@@ -239,16 +304,52 @@ impl DarwinProcess {
 
     pub(super) fn yield_wait(&mut self) {
         // Multiple waiting threads should not spin a host CPU by repeatedly
-        // yielding to one another. Delay only when all siblings also poll.
-        if self.threads.ready.iter().all(|(t, _)| t.polling) {
-            std::thread::sleep(Duration::from_millis(1));
+        // yielding to one another. Back off only while all siblings poll.
+        if self.all_siblings_polling() {
+            self.threads.poll_delay = (self.threads.poll_delay * 2)
+                .clamp(Duration::from_micros(125), Duration::from_millis(1));
+            std::thread::sleep(self.threads.poll_delay);
         }
+        self.retry_wait();
+    }
+
+    pub(super) fn all_siblings_polling(&self) -> bool {
+        self.threads.ready.iter().all(|(thread, _)| thread.polling)
+    }
+
+    pub(super) fn retry_wait(&mut self) {
         self.threads.current.polling = true;
+        self.threads.current.poll_after = Some(Instant::now() + Duration::from_micros(1500));
         self.ctx.pc -= 4;
     }
 
     pub(super) fn begin_syscall(&mut self) {
         self.threads.current.polling = false;
+        self.threads.current.poll_after = None;
+        self.threads.current.wait_source = None;
+    }
+
+    pub(super) fn can_continue_io(&mut self, trap: i32) -> bool {
+        // Filesystem walks often issue a series of short calls, each followed
+        // by another walk step in the same thread. Wait and control traps
+        // still reschedule immediately.
+        if !matches!(
+            trap,
+            3 | 5 | 6 | 153 | 217 | 220 | 228 | 338..=341 | 344..=347 | 396 | 398 | 399 | 414
+                | 427 | 442 | 461 | 466 | 476
+        ) {
+            return false;
+        }
+        let t = &mut self.threads;
+        if t.discard || t.current.polling || t.current.suspend_count != 0 {
+            return false;
+        }
+        let (start, remaining) = t.io_slice.get_or_insert_with(|| (Instant::now(), 16));
+        if *remaining == 0 || start.elapsed() >= Duration::from_micros(400) {
+            return false;
+        }
+        *remaining -= 1;
+        true
     }
 
     pub(super) fn has_pending_threads(&self) -> bool {
@@ -277,6 +378,14 @@ impl DarwinProcess {
 
     pub(super) fn mach_wait_pending(&self) -> bool {
         self.threads.current.mach_wait.is_some()
+    }
+
+    pub(super) fn retry_on_source(&mut self, source: WaitSource, timeout: Option<Duration>) {
+        let until = timeout.and_then(|duration| {
+            self.threads.current.mach_wait.unwrap().checked_add(duration)
+        });
+        self.retry_wait();
+        self.threads.current.wait_source = Some((source, until));
     }
 
     pub(super) fn thread_semaphore(&mut self, trap: i32) {
@@ -310,7 +419,7 @@ impl DarwinProcess {
                 self.ctx.x[1] = x[2];
                 self.ctx.x[2] = x[3];
             }
-            self.yield_wait();
+            self.retry_on_source(WaitSource::Semaphore(x[0] as u32), timeout);
         } else {
             self.finish_mach_wait();
             self.ctx.x[0] = result as u64;
@@ -776,15 +885,11 @@ impl DarwinProcess {
     }
 
     fn dispatch_workq_event(&mut self) {
-        // Each Mach-port readiness check can require a round trip to sessiond.
-        // Bound scans during bursts of nonblocking syscalls. Always service a
-        // yielding or retiring thread immediately so a waiter can make progress.
+        // Readiness queries require transport round trips. An empty scan also
+        // applies to sibling threads that are about to retry the same waits.
+        // The idle workqueue loop checks again before it can retire the CPU.
         let t = &self.threads;
-        if !t.discard
-            && !t.current.polling
-            && t.next_workq_scan
-                .is_some_and(|deadline| Instant::now() < deadline)
-        {
+        if t.next_workq_scan.is_some_and(|deadline| Instant::now() < deadline) {
             return;
         }
         if !self.watch_workq() {

@@ -323,7 +323,7 @@ impl DarwinProcess {
         }
         if num == 59 || flags & SETEXEC != 0 {
             let mut vm = VmSpace::new();
-            let mut vfs = GuestVfs::open(&self.vfs.runtime_dir).map_err(|_| ENOEXEC)?;
+            let mut vfs = self.vfs.for_exec();
             // Reserve inherited identities before the loader allocates new ones.
             for entry in fds.values() {
                 if let FdKind::File { stat, .. } | FdKind::Dir { stat, .. } = &entry.kind {
@@ -418,6 +418,12 @@ impl DarwinProcess {
         }
         let mut cmd = Command::new(exe);
         self.ipc.configure_child(&mut cmd).map_err(|_| 35)?;
+        // Keep the opt-in image-scoped VM tracer available in worker
+        // processes. The guest environment is deliberately serialized in
+        // `Start`, so host-only diagnostics need explicit propagation here.
+        if let Ok(image) = std::env::var("WSM_TRACE_IMAGE") {
+            cmd.env("WSM_TRACE_IMAGE", image);
+        }
         let mut child = cmd
             .arg("--spawn-worker")
             .arg(&self.vfs.runtime_dir)

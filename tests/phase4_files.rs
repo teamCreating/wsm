@@ -446,6 +446,45 @@ fn volume_enumeration_matches_statfs_and_directory_attributes() {
 }
 
 #[test]
+fn only_indexed_firmware_volumes_advertise_persistent_paths_from_file_ids() {
+    use wsm_fwprep::fsmeta::{FsMetaEntry, FsMetaIndex};
+
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    let list = path + 128;
+    let out = path - 4096;
+    let capabilities = |p: &mut DarwinProcess, name: &str| {
+        assert!(p.vm.guest_write_bytes(path, format!("{name}\0").as_bytes()));
+        assert!(p.vm.guest_write_bytes(list, &[0; 24]));
+        assert!(p.vm.write_u32(list, 5));
+        assert!(p.vm.write_u32(list + 8, 0x8002_0000)); // ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES
+        assert_eq!(call(p, 220, &[path, list, out, 36, 0]), Ok(0));
+        p.vm.read_u32(out + 4).unwrap() & 0x4001
+    };
+    assert_eq!(capabilities(&mut p, "/"), 0);
+    FsMetaIndex {
+        entries: vec![FsMetaEntry {
+            guest_path: "/".into(),
+            host_rel_path: String::new(),
+            symlink_target: String::new(),
+            mode: 0o40755,
+            uid: 0,
+            gid: 0,
+            bsd_flags: 0,
+            size: 0,
+            xattrs: Default::default(),
+        }],
+    }
+    .write_to_file(fixture.0.join("fsmeta.bin"))
+    .unwrap();
+    let mut p = fixture.spawn("/").unwrap();
+    assert_eq!(capabilities(&mut p, "/"), 0x4001);
+    assert_eq!(capabilities(&mut p, "/System/Volumes/Data"), 0);
+    assert_eq!(capabilities(&mut p, "/dev"), 0);
+}
+
+#[test]
 fn mounted_data_and_the_home_firmlink_share_one_directory() {
     let fixture = Fixture::new();
     let mount = "/System/Volumes/Data";

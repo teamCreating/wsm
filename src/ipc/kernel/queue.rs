@@ -95,10 +95,8 @@ impl State {
 
     pub(super) fn notify_no_senders(&mut self) {
         let mut due = BTreeSet::new();
-        for (&id, port) in &self.ports {
-            if let Some((_, sync)) = port.no_senders
-                && port.make_send_count >= sync
-            {
+        for (&id, &(_, sync)) in &self.no_senders {
+            if self.ports[&id].make_send_count >= sync {
                 due.insert(id);
             }
         }
@@ -132,9 +130,8 @@ impl State {
             }
         }
         for id in due {
-            let source = self.ports.get_mut(&id).unwrap();
-            let (target, _) = source.no_senders.take().unwrap();
-            let count = source.make_send_count;
+            let (target, _) = self.no_senders.remove(&id).unwrap();
+            let count = self.ports[&id].make_send_count;
             let seq = self.serial();
             if let Some(port) = self.ports.get_mut(&target) {
                 port.queue
@@ -205,6 +202,51 @@ impl State {
     }
 }
 
+/// Stage transfers using only the names mentioned by the message. Reads after
+/// a move use the staged namespace, including the absence of a consumed name.
+#[derive(Default)]
+struct SendRights {
+    touched: BTreeSet<u32>,
+    pending: Space,
+}
+
+impl SendRights {
+    fn take(&mut self, original: &Space, name: u32, disposition: u32, body: bool) -> Kr<Transfer> {
+        if matches!(disposition, 19..=21) {
+            let source = if self.touched.contains(&name) {
+                &self.pending
+            } else {
+                original
+            };
+            let right = source.get(name)?;
+            return match (disposition, right) {
+                (19, Right::Port { object, sends: 1.., .. }) => Ok(Transfer { id: *object, kind: 17 }),
+                (19, Right::Dead(_)) if body => Ok(Transfer { id: Id::MAX, kind: 17 }),
+                (20 | 21, _) => Ok(Transfer { id: right.receiver()?, kind: disposition as u8 - 3 }),
+                _ => Err(INVALID_RIGHT),
+            };
+        }
+        if self.touched.insert(name) {
+            self.pending.names.insert(name, original.get(name)?.clone());
+        }
+        if body {
+            self.pending.take_message(name, disposition)
+        } else {
+            self.pending.take(name, disposition)
+        }
+    }
+
+    fn commit(mut self, original: &mut Space) {
+        for name in self.touched {
+            if let Some(right) = self.pending.names.remove(&name) {
+                original.names.insert(name, right);
+            } else {
+                original.remove(name);
+            }
+        }
+    }
+}
+
 impl Kernel {
     pub(super) fn send(
         &self,
@@ -232,8 +274,8 @@ impl Kernel {
         {
             return Err(BAD_HEADER);
         }
-        // Stage every move in a private namespace until the destination has space.
-        // On wake, repeat lookup because the port may have died while sleeping.
+        // Stage transfers until the complete message can be enqueued. On
+        // wake, repeat lookup because the destination may have died.
         loop {
             if state
                 .tasks
@@ -242,8 +284,11 @@ impl Kernel {
             {
                 return Err(0x10000007); // MACH_SEND_INTERRUPTED
             }
-            let mut space = state.tasks.get(&t).ok_or(INVALID_DEST)?.space.clone();
-            let dest = space.take(dst, remote).map_err(|_| INVALID_DEST)?;
+            let original = &state.tasks.get(&t).ok_or(INVALID_DEST)?.space;
+            let mut rights = SendRights::default();
+            let dest = rights
+                .take(original, dst, remote, false)
+                .map_err(|_| INVALID_DEST)?;
             let port = state.ports.get(&dest.id).ok_or(INVALID_DEST)?;
             if port.kernel_owner.is_some()
                 || state.fileports.contains_key(&dest.id)
@@ -273,8 +318,8 @@ impl Kernel {
             // Consume the voucher's send disposition transactionally. WSM
             // currently carries no voucher attributes into the receiver.
             if voucher != 0 {
-                space
-                    .take(voucher, voucher_disp)
+                rights
+                    .take(original, voucher, voucher_disp, false)
                     .map_err(|_| 0x10000005u32)?;
                 put(b, 16, 0);
             }
@@ -285,8 +330,8 @@ impl Kernel {
             }
             let mut new_bits = (bits & 0x80000000) | ((dest.kind as u32) << 8);
             if reply != 0 {
-                let right = space
-                    .take_message(reply, local)
+                let right = rights
+                    .take(original, reply, local, true)
                     .map_err(|_| 0x10000009u32)?;
                 if local == 20 {
                     made_sends.push(right.id);
@@ -310,8 +355,8 @@ impl Kernel {
                 };
                 let mut stage = |slot, source| -> Kr<()> {
                     if source != 0 && source != u32::MAX {
-                        let right = space
-                            .take_message(source, user_disposition)
+                    let right = rights
+                        .take(original, source, user_disposition, true)
                             .map_err(|_| SEND_INVALID_RIGHT)?;
                         if user_disposition == 20 {
                             made_sends.push(right.id);
@@ -365,9 +410,12 @@ impl Kernel {
                 let port = state.ports.get_mut(&id).unwrap();
                 port.make_send_count = port.make_send_count.wrapping_add(1);
             }
-            state.tasks.get_mut(&t).unwrap().space = space;
+            rights.commit(state.space(t));
             state.ports.get_mut(&dest.id).unwrap().queue.push_back(msg);
             state.notify_no_senders();
+            if voucher_disp == 17 {
+                state.collect_fileports();
+            }
             return Ok(0);
         }
     }
@@ -415,11 +463,13 @@ impl Kernel {
         let context = port.context;
         let was_full = q.len() >= port.limit.unwrap_or(5) as usize;
         let msg = q.pop_front().unwrap();
-        // Notify only on dequeue, including a destructive short receive.
-        // Empty polls and MACH_RCV_LARGE probes leave all waiters unchanged.
-        self.changed.notify_all();
+        // Only a formerly full queue can have blocked senders. A destructive
+        // short receive can also produce port-death or send-once notifications.
         if was_full {
             state.wake_senders(id);
+        }
+        if was_full || too_large {
+            self.changed.notify_all();
         }
         if too_large {
             state.discard_replies(&msg);
@@ -472,5 +522,23 @@ impl Kernel {
         }
         state.tasks.get_mut(&t).unwrap().pending = mappings;
         Ok(Reply::Message(packet, trailer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_for_multiple_sources_leaves_the_signaled_source_available() {
+        let mut client = Client::default();
+        let receiver = client.allocate(1).unwrap();
+        let semaphore = client.semaphore_create(0, 0).unwrap();
+        let sources = || vec![WaitSource::Receive(receiver), WaitSource::Semaphore(semaphore)];
+        assert_eq!(client.wait_for_sources(sources(), 0), None);
+        assert_eq!(client.semaphore(-33, &[u64::from(semaphore)]), 0);
+        assert_eq!(client.wait_for_sources(sources(), 0), Some(1));
+        assert_eq!(client.semaphore(-38, &[u64::from(semaphore), 0, 0]), 0);
+        assert_eq!(client.wait_for_sources(sources(), 0), None);
     }
 }

@@ -93,4 +93,6 @@ unsafe extern "C" {
         out_hi: *mut u64,
     );
     pub fn wsm_dynarmic_set_vec(jit: *mut WsmDynarmicJit, index: usize, lo: u64, hi: u64);
+    pub fn wsm_dynarmic_get_vectors(jit: *mut WsmDynarmicJit, out_vectors: *mut u64);
+    pub fn wsm_dynarmic_set_vectors(jit: *mut WsmDynarmicJit, vectors: *const u64);
 }

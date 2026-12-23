@@ -53,6 +53,22 @@ try {
 
 如需核对像素，可将 `WSM_CAPTURE_FRAMES_DIR` 设为独立目录，图形测试会自动创建。会话服务保存成功呈现的首帧，以及非纯色帧和超出光标范围的帧各自的第 1、8、64 张为 BMP，排除独立光标。截图可能包含客体屏幕上的个人信息，诊断结束后清除此变量。
 
+### 三分钟启动验收
+
+以下测试使用空的临时 Data 卷和图形探测作业集，从准备临时卷前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并在密码框中输入三个测试字符，再按退格清除。确认字符显示和清除后，使用首次捕获输入变化的时间判定是否少于 180 秒。
+
+```powershell
+$env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
+$env:WSM_TEST_STARTUP = '1'
+try {
+    cargo test --locked --release --test phase5_graphics window_server_desktop -- --ignored --nocapture --test-threads=1
+} finally {
+    Remove-Item Env:WSM_TEST_STARTUP, Env:WSM_REIMS_DLL
+}
+```
+
+设置 `WSM_STARTUP_DATA_DIR` 可复测已初始化测试卷的重启时间。设置 `WSM_STARTUP_OBSERVE_SECONDS` 可延长诊断观测时间，验收时限仍为 180 秒。
+
 ### 键鼠登录与注销
 
 以下命令从空的临时 Data 卷启动，不复用 LaunchServices 数据库。每次创建一次性本地测试账户，用真实的 Windows 窗口消息操作本会话的键鼠。不要同时运行其他固件测试，也不要在口令输入期间录屏或启用输入追踪。

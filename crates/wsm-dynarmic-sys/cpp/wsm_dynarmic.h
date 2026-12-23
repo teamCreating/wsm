@@ -72,6 +72,8 @@ void wsm_dynarmic_set_fpsr(WsmDynarmicJit* jit, uint32_t value);
 
 void wsm_dynarmic_get_vec(const WsmDynarmicJit* jit, size_t index, uint64_t* out_lo, uint64_t* out_hi);
 void wsm_dynarmic_set_vec(WsmDynarmicJit* jit, size_t index, uint64_t lo, uint64_t hi);
+void wsm_dynarmic_get_vectors(WsmDynarmicJit* jit, uint64_t out[64]);
+void wsm_dynarmic_set_vectors(WsmDynarmicJit* jit, const uint64_t vectors[64]);
 
 #ifdef __cplusplus
 }

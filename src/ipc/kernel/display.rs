@@ -344,6 +344,8 @@ impl Kernel {
 pub(super) struct Presenter {
     window: Option<(u32, u32, wsm_display::Window)>,
     gpu: Option<wsm_vgpu::Reims>,
+    desktop: Option<DesktopFrame>,
+    snapshot: Vec<u8>,
     completed: u64,
     nonuniform: bool,
     nonuniform_count: u64,
@@ -351,6 +353,13 @@ pub(super) struct Presenter {
     widespread_count: u64,
     cursor: Option<(u32, u32, Vec<u8>)>,
     capture_dir: Option<PathBuf>,
+}
+
+struct DesktopFrame {
+    width: u32,
+    height: u32,
+    source: Vec<u8>,
+    rendered: Vec<u8>,
 }
 
 // Opt-in snapshots of the exact, tightly packed BGRA8 image handed to DXGI.
@@ -421,6 +430,10 @@ fn color_variation(width: u32, bgra: &[u8]) -> (bool, bool) {
 impl Presenter {
     fn record_desktop(&mut self, width: u32, bgra: &[u8]) {
         (self.nonuniform, self.widespread) = color_variation(width, bgra);
+        self.record_repeat();
+    }
+
+    fn record_repeat(&mut self) {
         self.nonuniform_count += u64::from(self.nonuniform);
         self.widespread_count += u64::from(self.widespread);
         self.completed += 1;
@@ -445,12 +458,27 @@ impl Presenter {
             return Err(format!("unsupported scanout format {:#010x}", desc.format));
         }
         let pitch = w as usize * 4;
-        let mut packed = vec![0; pitch * h as usize];
-        for (dst, src) in packed
-            .chunks_exact_mut(pitch)
-            .zip(pixels[plane.offset as usize..].chunks_exact(plane.stride as usize))
+        let rows = pixels[plane.offset as usize..]
+            .chunks_exact(plane.stride as usize)
+            .take(h as usize)
+            .map(|row| &row[..pitch]);
+        if !cursor
+            && let Some(previous) = &self.desktop
+            && (w, h) == (previous.width, previous.height)
+            && rows.clone().eq(previous.source.chunks_exact(pitch))
         {
-            dst.copy_from_slice(&src[..pitch]);
+            // Byte-identical desktop frames need no GPU upload or conversion.
+            // The cached output still belongs to this successful guest submission.
+            if self.window.as_ref().is_none_or(|(_, _, window)| window.is_closed()) {
+                return Err("WSM window closed".into());
+            }
+            self.record_repeat();
+            self.capture_desktop(kernel);
+            return Ok(());
+        }
+        let mut packed = vec![0; pitch * h as usize];
+        for (dst, src) in packed.chunks_exact_mut(pitch).zip(rows) {
+            dst.copy_from_slice(src);
         }
         if cursor {
             if w > MAX_CURSOR_EDGE || h > MAX_CURSOR_EDGE {
@@ -485,14 +513,31 @@ impl Presenter {
         }
         self.window.as_mut().unwrap().2.present(&rendered)?;
         self.record_desktop(w, &rendered);
+        self.desktop = Some(DesktopFrame {
+            width: w,
+            height: h,
+            source: packed,
+            rendered,
+        });
+        self.capture_desktop(kernel);
+        Ok(())
+    }
+
+    fn capture_desktop(&mut self, kernel: &Kernel) {
         if self.completed == 1 {
             self.capture_dir = std::env::var_os("WSM_CAPTURE_FRAMES_DIR")
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from);
         }
-        if let Some(dir) = &self.capture_dir
+        if let (Some(dir), Some(frame)) = (&self.capture_dir, &self.desktop)
             && (kernel.capture_next.swap(false, Ordering::Relaxed) || self.capture_due())
-            && let Err(error) = capture_frame(dir, self.completed, w, h, &rendered)
+            && let Err(error) = capture_frame(
+                dir,
+                self.completed,
+                frame.width,
+                frame.height,
+                &frame.rendered,
+            )
         {
             eprintln!(
                 "[wsm] disabling frame capture at {}: {error}",
@@ -500,7 +545,6 @@ impl Presenter {
             );
             self.capture_dir = None;
         }
-        Ok(())
     }
 }
 
@@ -540,7 +584,12 @@ impl Kernel {
                 return Err(TIMED_OUT);
             }
             entry.pending = true;
-            let mut pixels = vec![0u8; entry.mapping.len()];
+            let mut pixels = if cursor {
+                Vec::new()
+            } else {
+                std::mem::take(&mut presenter.snapshot)
+            };
+            pixels.resize(entry.mapping.len(), 0);
             // The guest retains writable aliases. Only present the snapshot.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -552,6 +601,9 @@ impl Kernel {
             (entry.desc.clone(), pixels, image)
         };
         let result = presenter.submit(self, &desc, &pixels, cursor);
+        if !cursor {
+            presenter.snapshot = pixels;
+        }
         let mut state = self.state.lock().unwrap();
         // Pending keeps the backing alive even on simultaneous disconnect.
         let entry = state.display.surfaces.get_mut(&id).unwrap();

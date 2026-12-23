@@ -407,6 +407,11 @@ impl Window {
         rx.recv().map_err(|_| CLOSED)?
     }
 
+    /// Whether the window thread has exited.
+    pub fn is_closed(&self) -> bool {
+        self.worker.as_ref().is_none_or(thread::JoinHandle::is_finished)
+    }
+
     /// BGRA8, row-major, no row padding.
     pub fn present(&mut self, bgra: &[u8]) -> Result<(), String> {
         if bgra.len() != self.size {

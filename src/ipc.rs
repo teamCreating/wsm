@@ -162,7 +162,7 @@ pub(crate) enum Readiness {
 
 /// One guest process as observed under the session kernel's state lock.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ProcessInfo {
+pub struct ProcessInfo {
     pub pid: u32,
     pub parent: u32,
     pub pgid: u32,
@@ -258,6 +258,8 @@ pub(crate) enum Request {
     Semaphore(i32, [u32; 4]),
     Send(Packet, Option<u32>, bool),
     Receive(u32, u32, Option<u32>, u32),
+    Exchange(Packet, bool, ReceivePoll),
+    WaitForSources(Vec<WaitSource>, u32),
     FinishReceive(bool),
     HidOpen(u32, bool, bool),
     FsInterest,
@@ -273,6 +275,19 @@ pub(crate) enum Request {
     TerminateProcess(u32, u32),
     ExitStatus(u32),
 }
+#[derive(Serialize, Deserialize, Copy, Clone)]
+pub(crate) struct ReceivePoll {
+    name: u32,
+    capacity: u32,
+    options: u32,
+}
+
+#[derive(Serialize, Deserialize, Copy, Clone)]
+pub(crate) enum WaitSource {
+    Receive(u32),
+    Semaphore(u32),
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Packet {
     bytes: Vec<u8>,
@@ -320,6 +335,7 @@ pub(crate) enum Reply {
     Peek(Option<(u32, u32)>),
     Readiness(Vec<Readiness>),
     Message(Packet, Vec<u8>),
+    Exchanged(Box<Reply>),
     File(FdSnapshot, Option<usize>),
     MemoryEntry(String, usize, u32, u64),
     Install(u64, String, usize, MapRange),
@@ -359,6 +375,12 @@ impl Default for Client {
     }
 }
 impl Client {
+    pub(crate) fn wait_for_sources(&mut self, sources: Vec<WaitSource>, micros: u32) -> Option<usize> {
+        self.value(Request::WaitForSources(sources, micros))
+            .ok()?
+            .checked_sub(1)
+            .map(|index| index as usize)
+    }
     pub(crate) fn map_into(&mut self, task: u32, entry: u32, range: MapRange) -> Kr<u64> {
         match self.call(Request::MapInto(task, entry, range)) {
             Reply::Mapped(result) => result,
@@ -481,7 +503,7 @@ impl Client {
                 }
                 self.endpoint.as_ref().unwrap()
             }
-            Service::Remote(c) => &c.1,
+            Service::Remote(c) => &c.endpoint,
         };
         cmd.env("WSM_SESSION", endpoint);
         Ok(())
@@ -530,7 +552,8 @@ impl Client {
             _ => None,
         }
     }
-    pub(crate) fn processes(&mut self) -> Result<Vec<ProcessInfo>, i32> {
+    /// List live guest processes in this session.
+    pub fn processes(&mut self) -> Result<Vec<ProcessInfo>, i32> {
         match self.call(Request::Processes) {
             Reply::Processes(processes) => Ok(processes),
             _ => Err(5), // EIO
@@ -904,22 +927,29 @@ impl Client {
         if options & 3 == 0 {
             return 0x10000013;
         }
+        let mut first_receive = None;
         if options & 1 != 0 {
             let timeout = (options & 0x10 != 0).then_some(timeout_ms);
-            if let Err(e) = self.send(vm, send, send_size as usize, timeout, options & 0x80 != 0) {
-                return e;
+            let receive_poll = (options & 0x112 == 0x112 && timeout_ms == 0).then_some(ReceivePoll {
+                name: recv_name,
+                capacity: recv_size,
+                options: options as u32,
+            });
+            match self.send(vm, send, send_size as usize, timeout, options & 0x80 != 0, receive_poll) {
+                Ok(reply) => first_receive = reply,
+                Err(e) => return e,
             }
         }
         if options & 2 != 0 {
             let start = std::time::Instant::now();
             loop {
                 let timeout = (options & 0x100 != 0).then(|| timeout_ms.saturating_sub(start.elapsed().as_millis().min(u32::MAX as u128) as u32));
-                match self.call(Request::Receive(
+                match first_receive.take().unwrap_or_else(|| self.call(Request::Receive(
                     recv_name,
                     recv_size,
                     timeout,
                     options as u32,
-                )) {
+                ))) {
                     Reply::Install(ticket, name, len, range) => {
                         // The target worker owns its page tables. Service a pending
                         // VM request without consuming a guest message or repeating
@@ -983,7 +1013,8 @@ impl Client {
         size: usize,
         timeout: Option<u32>,
         notify: bool,
-    ) -> Kr<()> {
+        receive_poll: Option<ReceivePoll>,
+    ) -> Kr<Option<Reply>> {
         if size < 24 {
             return Err(0x10000008);
         }
@@ -1033,11 +1064,23 @@ impl Client {
             }
             d[..8].fill(0);
         }
+        // Combine the two nonblocking calls when there is no local work
+        // between them. A guest deallocate or OOL lease retains the old path.
+        if let Some(poll) = receive_poll
+            && unmap.is_empty()
+            && keep_alive.is_empty()
+        {
+            return match self.call(Request::Exchange(packet, notify, poll)) {
+                Reply::Exchanged(reply) => Ok(Some(*reply)),
+                Reply::Value(Err(e)) => Err(e),
+                _ => Err(SEND_INVALID_MEMORY),
+            };
+        }
         self.value(Request::Send(packet, timeout, notify))?;
         for (base, len) in unmap {
             vm.unmap(base, len)
         }
-        Ok(())
+        Ok(None)
     }
 }
 

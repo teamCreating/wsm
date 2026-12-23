@@ -22,30 +22,35 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 // descriptors refer to file mappings, independent of this frame limit.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
-fn write_frame(stream: &mut TcpStream, value: &impl Serialize) -> io::Result<()> {
-    let mut frame = vec![0u8; 4];
-    serde_json::to_writer(&mut frame, value)?;
+fn write_frame(stream: &mut TcpStream, frame: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
+    frame.clear();
+    frame.resize(4, 0);
+    serde_json::to_writer(&mut *frame, value)?;
     let size = frame.len() - 4;
     if size > MAX_FRAME {
         return Err(io::Error::other("oversized session frame"));
     }
     frame[..4].copy_from_slice(&(size as u32).to_le_bytes());
-    stream.write_all(&frame)
+    stream.write_all(frame)
 }
 
-fn read_frame<T: DeserializeOwned>(stream: &mut TcpStream) -> io::Result<T> {
+fn read_frame<T: DeserializeOwned>(stream: &mut impl Read, frame: &mut Vec<u8>) -> io::Result<T> {
     let mut size = [0u8; 4];
     stream.read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
     if size > MAX_FRAME {
         return Err(io::Error::other("oversized session frame"));
     }
-    let mut bytes = vec![0u8; size];
-    stream.read_exact(&mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    frame.resize(size, 0);
+    stream.read_exact(frame)?;
+    Ok(serde_json::from_slice(frame)?)
 }
 
-pub struct Connection(TcpStream, pub(crate) String);
+pub struct Connection {
+    stream: BufReader<TcpStream>,
+    pub(crate) endpoint: String,
+    frame: Vec<u8>,
+}
 
 impl Connection {
     pub fn from_env() -> Result<Option<Self>, String> {
@@ -71,17 +76,21 @@ impl Connection {
                 return Err(io::Error::other("session rejected worker"));
             }
             stream.set_read_timeout(None)?;
-            Ok(Self(stream, endpoint.into()))
+            Ok(Self {
+                stream: BufReader::new(stream),
+                endpoint: endpoint.into(),
+                frame: Vec::new(),
+            })
         };
         handshake().map_err(|err| format!("connect to wsm-sessiond: {err}"))
     }
 
     pub(crate) fn call(&mut self, request: Request) -> Result<Reply, String> {
-        write_frame(&mut self.0, &request)
-            .and_then(|_| read_frame(&mut self.0))
+        write_frame(self.stream.get_mut(), &mut self.frame, &request)
+            .and_then(|_| read_frame(&mut self.stream, &mut self.frame))
             .map_err(|err| {
                 // The request may have moved rights. Never retry on another connection.
-                let _ = self.0.shutdown(Shutdown::Both);
+                let _ = self.stream.get_ref().shutdown(Shutdown::Both);
                 format!("wsm-sessiond: {err}")
             })
     }
@@ -104,16 +113,19 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
     // task and wakes the blocked dispatch. Each worker issues one RPC at a time.
     thread::scope(|scope| {
         let dispatcher = thread::Builder::new().spawn_scoped(scope, || {
+            let mut frame = Vec::new();
             for request in rx {
                 let reply = kernel.dispatch(task, request);
-                if write_frame(&mut writer, &reply).is_err() {
+                if write_frame(&mut writer, &mut frame, &reply).is_err() {
                     break;
                 }
             }
             let _ = writer.shutdown(Shutdown::Both);
         });
         if dispatcher.is_ok() && reader.write_all(&[1]).is_ok() {
-            while let Ok(request) = read_frame(&mut reader) {
+            let mut reader = BufReader::new(&mut reader);
+            let mut frame = Vec::new();
+            while let Ok(request) = read_frame(&mut reader, &mut frame) {
                 if tx.try_send(request).is_err() {
                     break;
                 }
@@ -288,9 +300,9 @@ mod tests {
             });
             if authenticated {
                 let mut client = Connection::connect(&endpoint).unwrap();
-                client.0.write_all(&u32::MAX.to_le_bytes()).unwrap();
-                client.0.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
-                match client.0.read(&mut [0]) {
+                client.stream.get_mut().write_all(&u32::MAX.to_le_bytes()).unwrap();
+                client.stream.get_ref().set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+                match client.stream.read(&mut [0]) {
                     Ok(0) => {}
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                     other => panic!("expected session disconnect, got {other:?}"),

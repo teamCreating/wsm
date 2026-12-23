@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use wsm_dynarmic_sys as ffi;
 
 use crate::commpage::{APPLE_TIMEBASE_HZ, COMM_PAGE_APPROX_TIME_OFF, COMMPAGE_RW_BASE, HostClock};
-use crate::vm::{PAGE_TABLE_ADDR_BITS, VmFault, VmSpace};
+use crate::vm::{VmFault, VmSpace};
 
 /// Complete EL0 AArch64/arm64e thread register state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,12 +104,18 @@ impl DynarmicCpu {
                 get_cntpct: Some(cb_get_cntpct),
             },
             page_table: vm.page_table_ptr(),
-            page_table_address_space_bits: PAGE_TABLE_ADDR_BITS,
+            page_table_address_space_bits: vm.page_table_address_bits(),
             tpidr_el0_ptr: &mut *tpidr_el0 as *mut u64,
             tpidrro_el0_ptr: &*tpidrro_el0 as *const u64,
             cntfrq_el0: APPLE_TIMEBASE_HZ,
             interpret_threshold,
-            code_cache_size: 64 * 1024 * 1024,
+            // Leave room for the shared-cache frameworks reached during a
+            // graphical boot. Dynarmic commits Windows code pages on demand.
+            code_cache_size: if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref()) {
+                128 * 1024 * 1024
+            } else {
+                64 * 1024 * 1024
+            },
             check_halt_on_memory_access: 1,
         };
 
@@ -135,9 +141,7 @@ impl DynarmicCpu {
             ffi::wsm_dynarmic_set_pstate(self.jit, ctx.nzcv);
             ffi::wsm_dynarmic_set_fpcr(self.jit, ctx.fpcr);
             ffi::wsm_dynarmic_set_fpsr(self.jit, ctx.fpsr);
-            for (i, v) in ctx.v.iter().enumerate() {
-                ffi::wsm_dynarmic_set_vec(self.jit, i, v[0], v[1]);
-            }
+            ffi::wsm_dynarmic_set_vectors(self.jit, ctx.v.as_ptr().cast());
         }
         *self.tpidr_el0 = ctx.tpidr_el0;
         *self.tpidrro_el0 = ctx.tpidrro_el0;
@@ -151,12 +155,7 @@ impl DynarmicCpu {
             ctx.nzcv = ffi::wsm_dynarmic_get_pstate(self.jit);
             ctx.fpcr = ffi::wsm_dynarmic_get_fpcr(self.jit);
             ctx.fpsr = ffi::wsm_dynarmic_get_fpsr(self.jit);
-            for i in 0..32 {
-                let mut lo = 0u64;
-                let mut hi = 0u64;
-                ffi::wsm_dynarmic_get_vec(self.jit, i, &mut lo, &mut hi);
-                ctx.v[i] = [lo, hi];
-            }
+            ffi::wsm_dynarmic_get_vectors(self.jit, ctx.v.as_mut_ptr().cast());
         }
         ctx.tpidr_el0 = *self.tpidr_el0;
         ctx.tpidrro_el0 = *self.tpidrro_el0;
@@ -356,7 +355,7 @@ unsafe extern "C" fn cb_memory_read_8(user_data: *mut c_void, vaddr: u64) -> u8 
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &mut *b.vm };
     let mut buf = [0u8; 1];
-    if vm.guest_read_bytes(vaddr, &mut buf) {
+    if vm.jit_read_bytes(vaddr, &mut buf) {
         buf[0]
     } else {
         unsafe { trigger_mem_abort(b) };
@@ -369,7 +368,7 @@ unsafe extern "C" fn cb_memory_read_16(user_data: *mut c_void, vaddr: u64) -> u1
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &mut *b.vm };
     let mut buf = [0u8; 2];
-    if vm.guest_read_bytes(vaddr, &mut buf) {
+    if vm.jit_read_bytes(vaddr, &mut buf) {
         u16::from_le_bytes(buf)
     } else {
         unsafe { trigger_mem_abort(b) };
@@ -382,7 +381,7 @@ unsafe extern "C" fn cb_memory_read_32(user_data: *mut c_void, vaddr: u64) -> u3
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &mut *b.vm };
     let mut buf = [0u8; 4];
-    if vm.guest_read_bytes(vaddr, &mut buf) {
+    if vm.jit_read_bytes(vaddr, &mut buf) {
         u32::from_le_bytes(buf)
     } else {
         unsafe { trigger_mem_abort(b) };
@@ -395,7 +394,7 @@ unsafe extern "C" fn cb_memory_read_64(user_data: *mut c_void, vaddr: u64) -> u6
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &mut *b.vm };
     let mut buf = [0u8; 8];
-    if vm.guest_read_bytes(vaddr, &mut buf) {
+    if vm.jit_read_bytes(vaddr, &mut buf) {
         // The commpage is guest read-only, so its loads go through this
         // callback. Keep time moving even in loops with no intervening SVC.
         if vaddr == COMMPAGE_RW_BASE + COMM_PAGE_APPROX_TIME_OFF as u64 {
@@ -419,7 +418,7 @@ unsafe extern "C" fn cb_memory_read_128(
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &mut *b.vm };
     let mut buf = [0u8; 16];
-    if vm.guest_read_bytes(vaddr, &mut buf) {
+    if vm.jit_read_bytes(vaddr, &mut buf) {
         unsafe {
             *out_lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
             *out_hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());

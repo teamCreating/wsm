@@ -132,6 +132,7 @@ impl FdEntry {
                 guest_path,
                 file,
                 stat,
+                ..
             } if stat.dev == GUEST_DEV_DATA => {
                 current_data_path(vfs, file).or_else(|| Some(guest_path.clone()))
             }
@@ -162,10 +163,12 @@ impl FdEntry {
                 file,
                 guest_path,
                 stat,
+                read_view,
             } => FdKind::File {
                 file: file.try_clone().map_err(errno)?,
                 guest_path: guest_path.clone(),
                 stat: stat.clone(),
+                read_view: read_view.clone(),
             },
             FdKind::Dir {
                 guest_path,
@@ -343,7 +346,7 @@ impl DarwinProcess {
         }
         let stat = self
             .at_path(fd, ptr)
-            .and_then(|(base, path)| self.vfs.stat(&base, &path, flags & 0x20 == 0));
+            .and_then(|(base, path)| self.vfs.stat_metadata(&base, &path, flags & 0x20 == 0));
         match stat {
             Err(e) => self.set_bsd_err(e),
             Ok(st) if mode & 2 != 0 && volume_flags(st.dev) & 1 != 0 => self.set_bsd_err(EROFS),
@@ -695,6 +698,7 @@ impl DarwinProcess {
                 file,
                 guest_path,
                 stat,
+                read_view: Default::default(),
             },
             flags: snap.flags,
             cloexec: false,
@@ -781,7 +785,7 @@ impl DarwinProcess {
         let guest_path = self
             .vfs
             .resolve_path(cwd, path, !exclusive && flags & O_NOFOLLOW == 0)?;
-        let stat = match self.vfs.stat_canonical(&guest_path) {
+        let stat = match self.vfs.stat_for_open(&guest_path) {
             Ok(_) if exclusive => return Err(EEXIST),
             Ok(st) if st.mode & S_IFMT == S_IFLNK => return Err(ELOOP),
             Ok(st) if st.mode & S_IFMT != S_IFDIR && directory => return Err(ENOTDIR),
@@ -804,11 +808,14 @@ impl DarwinProcess {
                 if writable || truncate {
                     return Err(EISDIR);
                 }
-                let mut entries = self.vfs.read_dir(&guest_path)?;
-                profile.filter_directory(&guest_path, &mut entries);
+                let stat = stat.unwrap();
+                let mut entries = self.vfs.read_dir_from_stat(&stat)?;
+                if !matches!(profile, boot::Profile::Unfiltered | boot::Profile::FullGraphics) {
+                    profile.filter_directory(&guest_path, std::sync::Arc::make_mut(&mut entries));
+                }
                 FdKind::Dir {
                     guest_path,
-                    stat: stat.unwrap(),
+                    stat,
                     entries,
                     offset: 0,
                 }
@@ -847,12 +854,16 @@ impl DarwinProcess {
                     let _ = fs::remove_file(&host);
                     return Err(err);
                 }
-                let mut stat = self.vfs.stat_canonical(&guest_path)?;
+                let mut stat = match stat {
+                    Some(stat) if stat.dev != GUEST_DEV_DATA => stat,
+                    _ => self.vfs.stat_canonical(&guest_path)?,
+                };
                 let file = profile.open(&guest_path, file, &mut stat.size)?;
                 FdKind::File {
                     file,
                     guest_path,
                     stat,
+                    read_view: Default::default(),
                 }
             }
         };

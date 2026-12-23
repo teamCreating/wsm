@@ -38,7 +38,7 @@ pub fn repair_inline(dir: &Path, apply: bool) -> Result<RepairReport> {
     let mut pos = 16;
     let mut files = BTreeMap::new();
     for _ in 0..count {
-        let mut entry = read_entry(&data, &mut pos, true)?.unwrap();
+        let mut entry = read_entry(&data, &mut pos, true)?.1.unwrap();
         if !entry.is_file() || entry.bsd_flags & crate::apfs::UF_COMPRESSED == 0 {
             continue;
         }
@@ -192,7 +192,7 @@ impl FsMetaIndex {
         let mut pos = 16;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            entries.push(read_entry(data, &mut pos, true)?.unwrap());
+            entries.push(read_entry(data, &mut pos, true)?.1.unwrap());
         }
         Ok(Self { entries })
     }
@@ -236,7 +236,7 @@ fn entry_count(data: &[u8]) -> Result<usize> {
 
 // Both the eager and mapped readers validate the full file. When building
 // the offset table, skip allocations for strings and xattrs.
-fn read_entry(data: &[u8], pos: &mut usize, decode: bool) -> Result<Option<FsMetaEntry>> {
+fn read_entry(data: &[u8], pos: &mut usize, decode: bool) -> Result<(bool, Option<FsMetaEntry>)> {
     let guest_path = read_str(data, pos)?;
     let host_rel_path = read_str(data, pos)?;
     let symlink_target = read_str(data, pos)?;
@@ -269,7 +269,8 @@ fn read_entry(data: &[u8], pos: &mut usize, decode: bool) -> Result<Option<FsMet
         *pos += vlen;
     }
 
-    Ok(decode.then(|| FsMetaEntry {
+    let is_symlink = mode & S_IFMT == S_IFLNK;
+    let entry = decode.then(|| FsMetaEntry {
         guest_path: guest_path.to_owned(),
         host_rel_path: host_rel_path.to_owned(),
         symlink_target: symlink_target.to_owned(),
@@ -279,7 +280,8 @@ fn read_entry(data: &[u8], pos: &mut usize, decode: bool) -> Result<Option<FsMet
         bsd_flags,
         size,
         xattrs,
-    }))
+    });
+    Ok((is_symlink, entry))
 }
 
 /// Retain only offsets and lazily materialized entries in each guest worker.
@@ -287,6 +289,7 @@ fn read_entry(data: &[u8], pos: &mut usize, decode: bool) -> Result<Option<FsMet
 pub struct FsMetaView<T> {
     data: T,
     offsets: Vec<usize>,
+    symlinks: Vec<usize>,
     entries: Vec<std::sync::OnceLock<Box<FsMetaEntry>>>,
 }
 
@@ -296,14 +299,18 @@ impl<T: AsRef<[u8]>> FsMetaView<T> {
         let count = entry_count(bytes)?;
         let mut pos = 16;
         let mut offsets = Vec::with_capacity(count);
-        for _ in 0..count {
+        let mut symlinks = Vec::new();
+        for index in 0..count {
             offsets.push(pos);
-            read_entry(bytes, &mut pos, false)?;
+            if read_entry(bytes, &mut pos, false)?.0 {
+                symlinks.push(index);
+            }
         }
         let entries = (0..count).map(|_| std::sync::OnceLock::new()).collect();
         Ok(Self {
             data,
             offsets,
+            symlinks,
             entries,
         })
     }
@@ -315,8 +322,14 @@ impl<T: AsRef<[u8]>> FsMetaView<T> {
         self.offsets.is_empty()
     }
 
-    fn path_at(&self, mut offset: usize) -> &str {
-        read_str(self.data.as_ref(), &mut offset).expect("validated path")
+    fn path_bytes_at(&self, offset: usize) -> &[u8] {
+        let entry = &self.data.as_ref()[offset..];
+        let len = u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize;
+        &entry[4..4 + len]
+    }
+
+    fn path_at(&self, offset: usize) -> &str {
+        std::str::from_utf8(self.path_bytes_at(offset)).expect("validated path")
     }
 
     pub fn path(&self, index: usize) -> Option<&str> {
@@ -325,8 +338,17 @@ impl<T: AsRef<[u8]>> FsMetaView<T> {
 
     pub fn find(&self, path: &str) -> Option<usize> {
         self.offsets
-            .binary_search_by(|&off| self.path_at(off).cmp(path))
+            .binary_search_by(|&off| self.path_bytes_at(off).cmp(path.as_bytes()))
             .ok()
+    }
+
+    pub fn symlink_target(&self, path: &str) -> Option<&str> {
+        self.symlinks
+            .binary_search_by(|&i| self.path_bytes_at(self.offsets[i]).cmp(path.as_bytes()))
+            .ok()?;
+        // Resolve positive matches with the same ordering as a normal lookup.
+        let entry = self.get(self.find(path)?)?;
+        (entry.is_symlink() && !entry.symlink_target.is_empty()).then_some(&entry.symlink_target)
     }
 
     pub fn partition_point(&self, from: usize, pred: impl Fn(&str) -> bool) -> usize {
@@ -339,6 +361,7 @@ impl<T: AsRef<[u8]>> FsMetaView<T> {
             Box::new(
                 read_entry(self.data.as_ref(), &mut pos, true)
                     .expect("validated entry")
+                    .1
                     .unwrap(),
             )
         }))
@@ -372,21 +395,18 @@ fn read_str<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a str> {
 
 pub fn normalize_guest_path(path: &str) -> String {
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return "/".to_string();
-    }
-    let mut parts = Vec::new();
+    let mut normalized = String::with_capacity(trimmed.len().saturating_add(1));
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        parts.push(seg);
+        normalized.push('/');
+        normalized.push_str(seg);
     }
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
+    if normalized.is_empty() {
+        normalized.push('/');
     }
+    normalized
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {

@@ -12,7 +12,12 @@ namespace {
 
 class BridgeCallbacks final : public Dynarmic::A64::UserCallbacks {
 public:
-    explicit BridgeCallbacks(WsmDynarmicCallbacks cb) : cb_(cb) {}
+    explicit BridgeCallbacks(const WsmDynarmicConfig& config)
+        : cb_(config.callbacks),
+          pages_(config.page_table),
+          address_bits_(config.page_table_address_space_bits
+                            ? config.page_table_address_space_bits
+                            : 38) {}
 
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A64::VAddr vaddr) override {
         uint32_t insn = 0;
@@ -23,16 +28,16 @@ public:
     }
 
     std::uint8_t MemoryRead8(Dynarmic::A64::VAddr vaddr) override {
-        return cb_.memory_read_8(cb_.user_data, vaddr);
+        return Load(vaddr, cb_.memory_read_8);
     }
     std::uint16_t MemoryRead16(Dynarmic::A64::VAddr vaddr) override {
-        return cb_.memory_read_16(cb_.user_data, vaddr);
+        return Load(vaddr, cb_.memory_read_16);
     }
     std::uint32_t MemoryRead32(Dynarmic::A64::VAddr vaddr) override {
-        return cb_.memory_read_32(cb_.user_data, vaddr);
+        return Load(vaddr, cb_.memory_read_32);
     }
     std::uint64_t MemoryRead64(Dynarmic::A64::VAddr vaddr) override {
-        return cb_.memory_read_64(cb_.user_data, vaddr);
+        return Load(vaddr, cb_.memory_read_64);
     }
     Dynarmic::A64::Vector MemoryRead128(Dynarmic::A64::VAddr vaddr) override {
         uint64_t lo = 0, hi = 0;
@@ -41,16 +46,16 @@ public:
     }
 
     void MemoryWrite8(Dynarmic::A64::VAddr vaddr, std::uint8_t value) override {
-        cb_.memory_write_8(cb_.user_data, vaddr, value);
+        Store(vaddr, value, cb_.memory_write_8);
     }
     void MemoryWrite16(Dynarmic::A64::VAddr vaddr, std::uint16_t value) override {
-        cb_.memory_write_16(cb_.user_data, vaddr, value);
+        Store(vaddr, value, cb_.memory_write_16);
     }
     void MemoryWrite32(Dynarmic::A64::VAddr vaddr, std::uint32_t value) override {
-        cb_.memory_write_32(cb_.user_data, vaddr, value);
+        Store(vaddr, value, cb_.memory_write_32);
     }
     void MemoryWrite64(Dynarmic::A64::VAddr vaddr, std::uint64_t value) override {
-        cb_.memory_write_64(cb_.user_data, vaddr, value);
+        Store(vaddr, value, cb_.memory_write_64);
     }
     void MemoryWrite128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value) override {
         cb_.memory_write_128(cb_.user_data, vaddr, value[0], value[1]);
@@ -135,7 +140,47 @@ public:
     }
 
 private:
+    template <typename T, bool Write>
+    void* PageAddress(std::uint64_t vaddr) const {
+        constexpr unsigned page_bits = 14;
+        constexpr std::uint64_t page_size = 1 << page_bits;
+        vaddr &= 0x00ff'ffff'ffff'ffffULL;
+        const auto offset = vaddr & (page_size - 1);
+        if (!pages_ || address_bits_ >= 64 || (vaddr >> address_bits_) != 0 ||
+            offset + sizeof(T) > page_size) {
+            return nullptr;
+        }
+        const auto entry = reinterpret_cast<std::uintptr_t>(pages_[vaddr >> page_bits]);
+        if (entry == 0 || (Write && (entry & 1) != 0)) {
+            return nullptr;
+        }
+        return reinterpret_cast<void*>((entry & ~std::uintptr_t{1}) + offset);
+    }
+
+    // LSE and exclusive operations can enter the bridge even for resident
+    // pages. Use their live table entries before crossing into the VM.
+    template <typename T>
+    T Load(std::uint64_t vaddr, T (*fallback)(void*, std::uint64_t)) const {
+        T value;
+        if (const auto address = PageAddress<T, false>(vaddr)) {
+            std::memcpy(&value, address, sizeof(value));
+            return value;
+        }
+        return fallback(cb_.user_data, vaddr);
+    }
+
+    template <typename T>
+    void Store(std::uint64_t vaddr, T value, void (*fallback)(void*, std::uint64_t, T)) const {
+        if (const auto address = PageAddress<T, true>(vaddr)) {
+            std::memcpy(address, &value, sizeof(value));
+        } else {
+            fallback(cb_.user_data, vaddr, value);
+        }
+    }
+
     WsmDynarmicCallbacks cb_;
+    void** pages_;
+    size_t address_bits_;
 };
 
 }  // namespace
@@ -152,7 +197,7 @@ WsmDynarmicJit* wsm_dynarmic_create(const WsmDynarmicConfig* config) {
     if (!config) return nullptr;
     auto wrapper = std::make_unique<WsmDynarmicJit>();
     wrapper->monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
-    wrapper->callbacks = std::make_unique<BridgeCallbacks>(config->callbacks);
+    wrapper->callbacks = std::make_unique<BridgeCallbacks>(*config);
 
     Dynarmic::A64::UserConfig uc;
     uc.callbacks = wrapper->callbacks.get();
@@ -178,6 +223,7 @@ WsmDynarmicJit* wsm_dynarmic_create(const WsmDynarmicConfig* config) {
         uc.page_table_address_space_bits = config->page_table_address_space_bits ? config->page_table_address_space_bits : 38;
         uc.silently_mirror_page_table = false;
         uc.absolute_offset_page_table = false;
+        uc.page_table_pointer_mask_bits = 1;
         uc.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
         uc.only_detect_misalignment_via_page_table_on_page_boundary = true;
     }
@@ -256,6 +302,14 @@ void wsm_dynarmic_get_vec(const WsmDynarmicJit* jit, size_t index, uint64_t* out
 
 void wsm_dynarmic_set_vec(WsmDynarmicJit* jit, size_t index, uint64_t lo, uint64_t hi) {
     jit->jit->SetVector(index, Dynarmic::A64::Vector{lo, hi});
+}
+
+void wsm_dynarmic_get_vectors(WsmDynarmicJit* jit, uint64_t out[64]) {
+    std::memcpy(out, jit->jit->GetStatePointers().vec, 64 * sizeof(uint64_t));
+}
+
+void wsm_dynarmic_set_vectors(WsmDynarmicJit* jit, const uint64_t vectors[64]) {
+    std::memcpy(jit->jit->GetStatePointers().vec, vectors, 64 * sizeof(uint64_t));
 }
 
 }  // extern "C"

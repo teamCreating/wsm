@@ -10,6 +10,8 @@ const REPORT_FULLSIZE: u64 = 4;
 const COMMON_EXTENDED: u64 = 0x20;
 const RETURN_REALDEV: u64 = 0x200;
 const VALID: [u32; 5] = [0xfe27_ffff, 0xc01a_f081, 0x3f, 0x36af, 0];
+const VOL_CAP_FMT_PERSISTENTOBJECTIDS: u32 = 0x0000_0001;
+const VOL_CAP_FMT_PATH_FROM_ID: u32 = 0x0000_4000;
 
 #[derive(Clone, Copy)]
 struct Attributes([u32; 5]);
@@ -74,7 +76,7 @@ impl Attributes {
             };
             let (parent, _) = node.rsplit_once('/').unwrap_or(("/", node));
             let parent = if parent.is_empty() { "/" } else { parent };
-            vfs.stat_canonical(parent).map(|p| p.ino).unwrap_or(st.ino)
+            vfs.stat_canonical_metadata(parent).map(|p| p.ino).unwrap_or(st.ino)
         } else {
             0
         };
@@ -155,12 +157,17 @@ impl Attributes {
                     (1, 0x20000) => {
                         // vol_capabilities_attr_t has two four-word arrays.
                         // Report only capabilities backed by the guest VFS.
-                        let format = if st.dev == GUEST_DEV_DEVFS {
+                        // Firmware object IDs resolve through the same sorted
+                        // index in every worker. Data IDs are process-local.
+                        let mut format = if st.dev == GUEST_DEV_DEVFS {
                             0
                         } else {
                             // Symlinks, case preservation, fast statfs, 64-bit IDs.
-                            0x0002_0602u32
+                            0x0002_0602
                         };
+                        if vfs.has_persistent_file_ids(st.dev) {
+                            format |= VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID;
+                        }
                         for word in [format, 2, 0, 0, format, 2, 0, 0] {
                             bytes.extend(word.to_le_bytes());
                         }
@@ -249,7 +256,7 @@ impl DarwinProcess {
                     next += 1;
                     continue;
                 }
-                let st = match self.vfs.stat(guest_path, name, false) {
+                let st = match self.vfs.stat_metadata(guest_path, name, false) {
                     Ok(st) => st,
                     Err(ENOENT) => {
                         next += 1;
@@ -278,7 +285,11 @@ impl DarwinProcess {
             self.fds.get(&(id as i32)).ok_or(EBADF)?.stat()?
         } else {
             let (cwd, path) = self.at_path(id as i32, path)?;
-            self.vfs.stat(&cwd, &path, opts & 1 == 0)?
+            if num == 221 {
+                self.vfs.stat(&cwd, &path, opts & 1 == 0)?
+            } else {
+                self.vfs.stat_metadata(&cwd, &path, opts & 1 == 0)?
+            }
         };
         if num == 221 {
             // setattrlist(ATTR_CMN_ACCESSMASK), including FSOPT_NOFOLLOW

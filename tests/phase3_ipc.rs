@@ -313,6 +313,10 @@ fn cross_process_ool_and_forced_exit() {
     let reply = a.ipc.allocate(1).unwrap();
     let callback = a.ipc.allocate(1).unwrap();
     assert_eq!(a.ipc.insert(callback, callback, 20), 0);
+    // Running a guest trap initializes the session-wide termination mapping.
+    // Sample after this setup so the baseline includes its persistent handle.
+    let pid = a.ipc.pid() as i32;
+    assert_eq!(trap(&mut a, 20, &[]), pid);
     let baseline = a.ipc.stats().unwrap();
     let before = handles(session.id());
     for _ in 0..3 {

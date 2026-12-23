@@ -40,6 +40,7 @@ struct State {
     next_id: Id,
     tasks: BTreeMap<Id, Task>,
     ports: BTreeMap<Id, Port>,
+    no_senders: BTreeMap<Id, (Id, u32)>,
     services: BTreeMap<String, Id>,
 }
 #[derive(Default)]
@@ -140,7 +141,6 @@ struct Port {
     // originating service object across task-local port name translations.
     service: Option<Id>,
     make_send_count: u32,
-    no_senders: Option<(Id, u32)>,
     limit: Option<u32>,
     importance_donation: bool,
     kernel_owner: Option<Id>,
@@ -498,6 +498,7 @@ impl State {
             self.display.drop_port(id);
             self.memory_entries.remove(&id);
             self.timers.remove(&id);
+            self.no_senders.remove(&id);
             let Some(p) = self.ports.remove(&id) else {
                 continue;
             };
@@ -1212,7 +1213,10 @@ impl State {
                     }
                     Some((s.take(target, d)?.id, sync))
                 };
-                let old = std::mem::replace(&mut self.ports.get_mut(&id).unwrap().no_senders, next);
+                let old = match next {
+                    Some(request) => self.no_senders.insert(id, request),
+                    None => self.no_senders.remove(&id),
+                };
                 Ok(old.map_or(0, |(old, _)| {
                     self.space(t).grant(Transfer { id: old, kind: 18 })
                 }))
@@ -1445,6 +1449,18 @@ impl Kernel {
         }
     }
     pub(crate) fn dispatch(self: &Arc<Self>, t: Id, req: Request) -> Reply {
+        let req = match req {
+            Request::Exchange(packet, notify, poll) => {
+                return match self.dispatch(t, Request::Send(packet, Some(0), notify)) {
+                    Reply::Value(Ok(_)) => Reply::Exchanged(Box::new(self.dispatch(
+                        t,
+                        Request::Receive(poll.name, poll.capacity, Some(0), poll.options),
+                    ))),
+                    error => error,
+                };
+            }
+            req => req,
+        };
         let mut state = self.state.lock().unwrap();
         if !state.tasks.contains_key(&t) {
             return Reply::Value(Err(INVALID_NAME));
@@ -1521,6 +1537,10 @@ impl Kernel {
             | Request::Ready(_)
             | Request::ProcessGeneration(_)
             | Request::Pid
+            | Request::IsSemaphore(_)
+            | Request::CheckService(_, _)
+            | Request::TaskPid(_)
+            | Request::IdentityPid(_)
             | Request::Type(_)
             | Request::Refs(_, _) => return Reply::Value(state.simple(t, req)),
             Request::GetContext(name) => {
@@ -1751,6 +1771,31 @@ impl Kernel {
                     .receive(state, t, n, size, timeout, options)
                     .unwrap_or_else(|e| Reply::Value(Err(e)));
             }
+            Request::WaitForSources(sources, micros) => {
+                return Reply::Value(self.wait_for_sources(state, t, &sources, micros));
+            }
+            // These operations can add rights or change queue readiness,
+            // but cannot orphan an object or drop the last send right.
+            Request::AuditPort(_)
+            | Request::ThreadPort(_)
+            | Request::SelfPort(_)
+            | Request::Allocate(_)
+            | Request::Member(..)
+            | Request::SetContext(..)
+            | Request::Guard(..)
+            | Request::Unguard(..)
+            | Request::AssertGuard(..)
+            | Request::EnableDonation(_)
+            | Request::Limit(..)
+            | Request::TimerCreate
+            | Request::TimerArm(..)
+            | Request::TaskName(_)
+            | Request::CreateIdentity
+            | Request::ResolveIdentity(_)
+            | Request::BindService(..)
+            | Request::CreateSemaphore(..)
+            | Request::Lookup(_)
+            | Request::Special(_) => Reply::Value(state.simple(t, req)),
             _ => {
                 let reply = state.simple(t, req);
                 state.notify_no_senders();
@@ -1784,6 +1829,45 @@ impl Kernel {
         };
         state.expire_timers();
         state
+    }
+
+    fn wait_for_sources(
+        &self,
+        mut state: MutexGuard<State>,
+        task: Id,
+        sources: &[WaitSource],
+        micros: u32,
+    ) -> Kr<u32> {
+        if sources.is_empty() || sources.len() > 129 || micros > 4000 {
+            return Err(INVALID_VALUE);
+        }
+        let deadline = Instant::now() + Duration::from_micros(u64::from(micros));
+        loop {
+            let entry = state.tasks.get(&task).ok_or(INVALID_NAME)?;
+            if entry.terminated.is_some() {
+                return Ok(0);
+            }
+            let map_ready = entry.remote_map.as_ref().is_some_and(remote_map::Pending::is_ready);
+            for (index, source) in sources.iter().enumerate() {
+                // An invalid name is ready to return its error from the trap.
+                let ready = match *source {
+                    WaitSource::Receive(name) => {
+                        map_ready || !matches!(state.ready(task, name), Ok(None))
+                    }
+                    WaitSource::Semaphore(name) => state.sem_id(task, name).map_or(true, |id| {
+                        let sem = state.ports[&id].semaphore.as_ref().unwrap();
+                        sem.count != 0 || sem.ready.contains(&task)
+                    }),
+                };
+                if ready {
+                    return Ok(index as u32 + 1);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(0);
+            }
+            state = self.wait(state, Some(deadline));
+        }
     }
     fn semaphore(&self, mut state: MutexGuard<State>, t: Id, trap: i32, a: [u32; 4]) -> Kr<u32> {
         let deadline = match trap {

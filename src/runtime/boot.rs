@@ -11,11 +11,14 @@ use std::io::{self, Seek};
 const REGISTRY: &str = "/System/Library/xpc/launchd.plist";
 const NOTIFYD: &str = "com.apple.notifyd";
 const NOTIFYD_PLIST: &str = "/System/Library/LaunchDaemons/com.apple.notifyd.plist";
+const LSD: &str = "com.apple.lsd";
+#[cfg(test)]
+const LSD_PLIST: &str = "/System/Library/LaunchDaemons/com.apple.lsd.plist";
 const CORE: &[&str] = &[NOTIFYD, "com.apple.configd", "com.apple.opendirectoryd"];
 const LAUNCH_SERVICES: &[&str] = &[
     "com.apple.coreservices.launchservicesd",
     "com.apple.coreservicesd",
-    "com.apple.lsd",
+    LSD,
     "com.apple.cfprefsd.xpc.daemon",
     "com.apple.distnoted.xpc.daemon",
 ];
@@ -194,6 +197,7 @@ pub(super) enum Profile {
     Core,
     LaunchServicesProbe,
     GraphicsProbe,
+    FullGraphics,
     Unfiltered,
 }
 
@@ -203,11 +207,16 @@ impl Profile {
             return Self::Unfiltered;
         }
         let enabled = |name| std::env::var_os(name).as_deref() == Some("1".as_ref());
-        Self::select(
+        let profile = Self::select(
             enabled("WSM_PHASE5"),
             enabled("WSM_GRAPHICS_PROBE"),
             enabled("WSM_LAUNCHSERVICES_PROBE"),
-        )
+        );
+        if profile == Self::Unfiltered && std::env::var_os("WSM_REIMS_DLL").is_some() {
+            Self::FullGraphics
+        } else {
+            profile
+        }
     }
 
     fn select(full: bool, graphics: bool, launch_services: bool) -> Self {
@@ -225,7 +234,9 @@ impl Profile {
     pub(super) fn filter_directory(self, path: &str, entries: &mut Vec<GuestDirEntry>) {
         if self == Self::GraphicsProbe && path.ends_with("/LaunchAgents") {
             entries.retain(|e| matches!(e.name.as_str(), "." | "..") || graphics_agent(&e.name));
-        } else if self != Self::Unfiltered && path.ends_with("/LaunchDaemons") {
+        } else if !matches!(self, Self::Unfiltered | Self::FullGraphics)
+            && path.ends_with("/LaunchDaemons")
+        {
             entries.retain(|e| {
                 matches!(e.name.as_str(), "." | "..")
                     || e.name
@@ -243,8 +254,11 @@ impl Profile {
     }
 
     pub(super) fn open(self, path: &str, file: File, size: &mut u64) -> Result<File, i32> {
+        let graphical = matches!(self, Self::GraphicsProbe | Self::FullGraphics);
         if self == Self::Unfiltered
-            || (path != REGISTRY && !(self == Self::Core && path == NOTIFYD_PLIST))
+            || (path != REGISTRY
+                && !(self == Self::Core && path == NOTIFYD_PLIST)
+                && !(graphical && eager_graphics_job(path)))
         {
             return Ok(file);
         }
@@ -263,8 +277,17 @@ impl Profile {
                     .and_then(|dict| dict.get("Label"))
                     .and_then(Value::as_string)
                     .is_some_and(|label| self.include(label)),
-                Self::Unfiltered => true,
+                Self::Unfiltered | Self::FullGraphics => true,
             });
+            if graphical {
+                for (path, job) in jobs.iter_mut() {
+                    if eager_graphics_job(path) && let Some(job) = job.as_dictionary_mut() {
+                        job.insert("RunAtLoad".into(), true.into());
+                    }
+                }
+            }
+        } else if graphical && eager_graphics_job(path) {
+            root.insert("RunAtLoad".into(), true.into());
         } else if !core_job(root) {
             return Err(EINVAL);
         }
@@ -274,6 +297,21 @@ impl Profile {
         view.rewind().map_err(errno)?;
         Ok(view)
     }
+}
+
+fn eager_graphics_job(path: &str) -> bool {
+    // Start the services that lsd calls synchronously while building the
+    // system store. Both the build and their initialization can overlap
+    // WindowServer startup. Other launch conditions stay with the jobs.
+    matches!(
+        path.strip_prefix("/System/Library/LaunchDaemons/"),
+        Some(
+            "com.apple.lsd.plist"
+                | "com.apple.coreservicesd.plist"
+                | "com.apple.cfprefsd.xpc.daemon.plist"
+                | "com.apple.trustd.plist"
+        )
+    )
 }
 
 fn graphics_agent(path: &str) -> bool {
@@ -593,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn full_boot_preserves_registry_bytes_and_probes_preserve_policy() {
+    fn only_graphical_boots_start_the_system_launchservices_job_early() {
         use std::io::Read;
         let mut jobs = Dictionary::new();
         for label in CORE
@@ -605,19 +643,24 @@ mod tests {
         {
             let mut job = Dictionary::new();
             job.insert("Label".into(), label.into());
-            jobs.insert(format!("{label}.plist"), job.into());
+            jobs.insert(
+                format!("/System/Library/LaunchDaemons/{label}.plist"),
+                job.into(),
+            );
         }
         let mut registry = Dictionary::new();
         registry.insert("LaunchDaemons".into(), jobs.clone().into());
         for (path, source) in [
             (REGISTRY, Value::Dictionary(registry)),
-            (NOTIFYD_PLIST, jobs["com.apple.notifyd.plist"].clone()),
+            (NOTIFYD_PLIST, jobs[NOTIFYD_PLIST].clone()),
+            (LSD_PLIST, jobs[LSD_PLIST].clone()),
         ] {
             let original = tempfile::NamedTempFile::new().unwrap();
             source.to_file_binary(original.path()).unwrap();
             let bytes = std::fs::read(original.path()).unwrap();
             for profile in [
                 Profile::Unfiltered,
+                Profile::FullGraphics,
                 Profile::GraphicsProbe,
                 Profile::LaunchServicesProbe,
             ] {
@@ -628,7 +671,18 @@ mod tests {
                 let mut view = Vec::new();
                 file.read_to_end(&mut view).unwrap();
                 assert_eq!(size, view.len() as u64);
-                if path == REGISTRY && profile != Profile::Unfiltered {
+                let eager_lsd = matches!(profile, Profile::FullGraphics | Profile::GraphicsProbe);
+                if path == LSD_PLIST && eager_lsd {
+                    let mut expected = jobs[LSD_PLIST].clone();
+                    expected
+                        .as_dictionary_mut()
+                        .unwrap()
+                        .insert("RunAtLoad".into(), true.into());
+                    assert_eq!(
+                        Value::from_reader(std::io::Cursor::new(view)).unwrap(),
+                        expected
+                    );
+                } else if path == REGISTRY && profile != Profile::Unfiltered {
                     let plist = Value::from_reader(std::io::Cursor::new(view)).unwrap();
                     let kept = plist.as_dictionary().unwrap()["LaunchDaemons"]
                         .as_dictionary()
@@ -636,7 +690,7 @@ mod tests {
                     let mut entries: Vec<_> = jobs
                         .keys()
                         .map(|name| GuestDirEntry {
-                            name: name.clone(),
+                            name: name.rsplit('/').next().unwrap().to_owned(),
                             ino: 1,
                             d_type: crate::vfs::DT_REG,
                         })
@@ -647,18 +701,29 @@ mod tests {
                     } else {
                         &[]
                     };
-                    assert_eq!(
-                        kept.len(),
+                    let count = if profile == Profile::FullGraphics {
+                        jobs.len()
+                    } else {
                         CORE.len() + LAUNCH_SERVICES.len() + graphics.len()
-                    );
+                    };
+                    assert_eq!(kept.len(), count);
                     assert_eq!(entries.len(), kept.len());
                     for label in CORE.iter().chain(LAUNCH_SERVICES).chain(graphics) {
                         let filename = format!("{label}.plist");
-                        assert!(kept.contains_key(&filename));
+                        assert!(
+                            kept.contains_key(&format!("/System/Library/LaunchDaemons/{filename}"))
+                        );
                         assert!(entries.iter().any(|e| e.name == filename));
                     }
                     for (key, job) in kept {
-                        assert_eq!(job, &jobs[key]);
+                        let mut expected = jobs[key].clone();
+                        if eager_lsd && eager_graphics_job(key) {
+                            expected
+                                .as_dictionary_mut()
+                                .unwrap()
+                                .insert("RunAtLoad".into(), true.into());
+                        }
+                        assert_eq!(job, &expected);
                     }
                 } else {
                     assert_eq!(view, bytes);

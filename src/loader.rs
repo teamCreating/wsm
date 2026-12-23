@@ -14,7 +14,7 @@ use crate::commpage::{
 use crate::vfs::{GUEST_DEV_ROOTFS, GuestVfs};
 use crate::vm::{
     GUEST_PAGE_SIZE, MAIN_STACK_BASE, MAIN_STACK_GUARD, MAIN_STACK_SIZE, MAIN_STACK_TOP,
-    MappedFile, PROT_NONE, PROT_READ, PROT_WRITE, VmSpace, align_down_16k, align_up_16k,
+    PROT_NONE, PROT_READ, PROT_WRITE, VmSpace, align_down_16k, align_up_16k,
 };
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -406,7 +406,7 @@ fn map_cache_with_metadata(
         .and_then(|n| n.to_str())
         .unwrap_or("dyld_shared_cache_arm64e");
 
-    let main_file = MappedFile::open_readonly(&main_cache_path)?;
+    let main_file = vfs.map_dyld_file(&main_cache_path)?;
     let main_hdr_len = main_file.len().min(4 * 1024 * 1024);
     let main_hdr = parse_cache_header(&main_file.as_slice()[..main_hdr_len])
         .map_err(|e| format!("parse main DSC header: {e}"))?;
@@ -424,7 +424,7 @@ fn map_cache_with_metadata(
     let mut files = vec![(main_name.to_owned(), main_file, main_mappings)];
     for sc in &subcaches {
         let sub_path = main_dir.join(format!("{main_name}{}", sc.file_suffix));
-        let sub_file = MappedFile::open_readonly(&sub_path)
+        let sub_file = vfs.map_dyld_file(&sub_path)
             .map_err(|e| format!("cannot open DSC subcache '{}': {e}", sc.file_suffix))?;
         let sub_hdr_len = sub_file.len().min(4 * 1024 * 1024);
         let sub_hdr = parse_cache_header(&sub_file.as_slice()[..sub_hdr_len])
@@ -474,7 +474,7 @@ fn map_cache_with_metadata(
     // Synthesize read-only Dynamic Region v4 (`dyld_data    v4\0`) page at `cache_base + dynamic_data_offset`.
     let guest_cache_path = "/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e";
     let (cache_dev, cache_ino) = vfs
-        .stat_canonical(guest_cache_path)
+        .stat_canonical_metadata(guest_cache_path)
         .map(|st| (st.dev, st.ino))
         .unwrap_or_else(|_| vfs.intern_ino(GUEST_DEV_ROOTFS, guest_cache_path));
 

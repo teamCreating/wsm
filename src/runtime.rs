@@ -97,11 +97,12 @@ enum FdKind {
         file: File,
         guest_path: String,
         stat: GuestStat,
+        read_view: std::cell::OnceCell<Option<std::sync::Arc<MappedFile>>>,
     },
     Dir {
         guest_path: String,
         stat: GuestStat,
-        entries: Vec<GuestDirEntry>,
+        entries: std::sync::Arc<Vec<GuestDirEntry>>,
         offset: usize,
     },
     Kqueue(events::Queue),
@@ -155,6 +156,34 @@ pub struct DarwinProcess {
 }
 
 impl DarwinProcess {
+    /// Emit narrowly scoped VM diagnostics when a target image is selected.
+    /// `WSM_TRACE_IMAGE=Finder` is intentionally independent from the broad
+    /// syscall tracer so mmap lifetime events can be inspected without
+    /// producing a multi-megabyte syscall log for every process.
+    fn trace_vm_event(&self, op: &str, addr: u64, len: u64, result: Option<Result<u64, i32>>) {
+        let Ok(target) = std::env::var("WSM_TRACE_IMAGE") else {
+            return;
+        };
+        let image = self.loaded.canonical_exe_path.rsplit('/').next().unwrap_or("");
+        if target != image && target != self.loaded.canonical_exe_path {
+            return;
+        }
+        match result {
+            Some(Ok(value)) => eprintln!(
+                "[wsm] vm pid={} image={} op={op} addr={addr:#x} len={len:#x} -> {value:#x}",
+                self.ipc.pid(), image
+            ),
+            Some(Err(error)) => eprintln!(
+                "[wsm] vm pid={} image={} op={op} addr={addr:#x} len={len:#x} -> error={error:#x}",
+                self.ipc.pid(), image
+            ),
+            None => eprintln!(
+                "[wsm] vm pid={} image={} op={op} addr={addr:#x} len={len:#x}",
+                self.ipc.pid(), image
+            ),
+        }
+    }
+
     pub fn spawn(
         runtime_dir: &std::path::Path,
         cwd: &str,
@@ -297,11 +326,14 @@ impl DarwinProcess {
                 self.exit_code = Some(code);
                 return Ok(code);
             }
-            match cpu.run_slice(&mut self.vm, &self.clock, &mut self.ctx) {
+            let step = cpu.run_slice(&mut self.vm, &self.clock, &mut self.ctx);
+            match step {
                 StepExit::Svc(imm) => {
                     self.begin_syscall();
                     self.update_commpage_on_svc();
-                    if let Some(code) = self.handle_svc(&mut cpu, imm)? {
+                    let num = self.ctx.x[16] as i32;
+                    let exit = self.handle_svc(&mut cpu, imm)?;
+                    if let Some(code) = exit {
                         self.exit_code = Some(code);
                         return Ok(code);
                     }
@@ -309,7 +341,9 @@ impl DarwinProcess {
                         cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
                         continue;
                     }
-                    self.schedule_threads(&mut cpu);
+                    if !self.can_continue_io(num) {
+                        self.schedule_threads(&mut cpu);
+                    }
                 }
                 StepExit::Halted { reason: 0 } => self.schedule_threads(&mut cpu),
                 StepExit::MemFault { pc, fault } => {
@@ -324,10 +358,11 @@ impl DarwinProcess {
                     ));
                     let mut dump = String::new();
                     if fault.addr >= crate::vm::GUEST_VA_MIN {
+                        let region_at = self.vm.region_at_or_after(fault.addr);
+                        let query = self.vm.query_region(fault.addr);
                         dump.push_str(&format!(
                             "\n  region_at={:?} query={:?}",
-                            self.vm.region_at_or_after(fault.addr),
-                            self.vm.query_region(fault.addr),
+                            region_at, query,
                         ));
                     }
                     for &(label, base) in &[
@@ -558,10 +593,12 @@ impl DarwinProcess {
         }
         if flags & VM_FLAGS_ANYWHERE != 0 {
             let is_heap = flags >> 24 != 0;
-            return self
+            let result = self
                 .vm
                 .map_anon_aligned(addr, size, mask, prot, max_prot, is_heap)
                 .map_err(|_| KERN_NO_SPACE);
+            self.trace_vm_event("mach_vm_map-anon", addr, size, Some(result));
+            return result;
         }
         let base = align_down_16k(addr);
         if base & mask != 0
@@ -569,9 +606,11 @@ impl DarwinProcess {
         {
             return Err(KERN_NO_SPACE);
         }
-        self.vm
+        let result = self.vm
             .map_anon_fixed(base, size, prot, max_prot)
-            .map_err(|_| KERN_NO_SPACE)
+            .map_err(|_| KERN_NO_SPACE);
+        self.trace_vm_event("mach_vm_map-fixed", base, size, Some(result));
+        result
     }
 
     fn handle_mach_trap(&mut self, trap: i32) -> Result<(), String> {
@@ -629,6 +668,7 @@ impl DarwinProcess {
             -12 => {
                 let addr = self.ctx.x[1];
                 let size = self.ctx.x[2];
+                self.trace_vm_event("mach_vm_deallocate", addr, size, None);
                 self.vm.unmap(addr, size);
                 self.ctx.x[0] = 0;
             }
@@ -970,6 +1010,7 @@ impl DarwinProcess {
                     self.set_bsd_err(EINVAL);
                 } else {
                     // VmSpace queues the exact page-aligned invalidation on unmap.
+                    self.trace_vm_event("munmap", a0, a1, None);
                     self.vm.unmap(a0, a1);
                     self.set_bsd_ok(0);
                 }
@@ -1604,7 +1645,32 @@ impl DarwinProcess {
             self.set_bsd_err(EINVAL);
             return;
         }
-        let mut tmp = vec![0u8; count.min(16 * 1024 * 1024)];
+        let count = count.min(16 * 1024 * 1024);
+        if let Some(FdEntry {
+            kind: FdKind::File { file, guest_path, stat, read_view },
+            flags,
+            ..
+        }) = self.fds.get(&fd)
+            && flags & 3 == 0
+            && stat.dev != crate::vfs::GUEST_DEV_DATA
+            && stat.size >= GUEST_PAGE_SIZE
+            && count != 0
+            && let Some(mapping) = read_view.get_or_init(|| {
+                MappedFile::from_file(file.try_clone().ok()?, guest_path).ok()
+            })
+        {
+            // A view serves the same bytes as positioned reads on this
+            // descriptor without seeking and restoring its shared cursor.
+            let offset = (offset as usize).min(mapping.len());
+            let n = count.min(mapping.len() - offset);
+            if n == 0 || self.vm.guest_write_bytes(buf_va, &mapping.as_slice()[offset..offset + n]) {
+                self.set_bsd_ok(n as u64);
+            } else {
+                self.set_bsd_err(EFAULT);
+            }
+            return;
+        }
+        let mut tmp = vec![0u8; count];
         let res = match self.fds.get_mut(&fd) {
             None => Err(EBADF),
             Some(entry) if entry.flags & 3 == 1 => Err(EBADF),
@@ -1911,7 +1977,7 @@ impl DarwinProcess {
             Ok(args) => args,
             Err(e) => return self.set_bsd_err(e),
         };
-        match self.vfs.stat(&base_dir, &raw_path, follow) {
+        match self.vfs.stat_metadata(&base_dir, &raw_path, follow) {
             Ok(st) => {
                 let buf = encode_stat64(&st, real_dev);
                 if self.vm.guest_write_bytes(stat_va, &buf) {
@@ -2076,8 +2142,14 @@ impl DarwinProcess {
                 self.vm.map_anon(addr, len, prot, false)
             };
             match res {
-                Ok(va) => self.set_bsd_ok(va),
-                Err(_) => self.set_bsd_err(ENOMEM),
+                Ok(va) => {
+                    self.trace_vm_event("mmap-anon", va, len, Some(Ok(va)));
+                    self.set_bsd_ok(va)
+                }
+                Err(_) => {
+                    self.trace_vm_event("mmap-anon", addr, len, Some(Err(ENOMEM)));
+                    self.set_bsd_err(ENOMEM)
+                }
             }
             return;
         }
@@ -2114,8 +2186,14 @@ impl DarwinProcess {
                 .vm
                 .map_shared_fixed(mapping.into(), base, len, offset, prot, max_prot)
             {
-                Ok(va) => self.set_bsd_ok(va),
-                Err(_) => self.set_bsd_err(EINVAL),
+                Ok(va) => {
+                    self.trace_vm_event("mmap-shared", va, len, Some(Ok(va)));
+                    self.set_bsd_ok(va)
+                }
+                Err(_) => {
+                    self.trace_vm_event("mmap-shared", base, len, Some(Err(EINVAL)));
+                    self.set_bsd_err(EINVAL)
+                }
             };
         }
         let Some(FdEntry {
@@ -2160,8 +2238,14 @@ impl DarwinProcess {
             PROT_READ | PROT_WRITE | PROT_EXEC,
             cow,
         ) {
-            Ok(va) => self.set_bsd_ok(va),
-            Err(_) => self.set_bsd_err(ENOMEM),
+            Ok(va) => {
+                self.trace_vm_event("mmap-file", va, len, Some(Ok(va)));
+                self.set_bsd_ok(va)
+            }
+            Err(_) => {
+                self.trace_vm_event("mmap-file", target_va, len, Some(Err(ENOMEM)));
+                self.set_bsd_err(ENOMEM)
+            }
         }
     }
 

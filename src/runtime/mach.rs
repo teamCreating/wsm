@@ -302,8 +302,10 @@ impl DarwinProcess {
             if timeout_flag != 0 && self.poll_mach_wait(deadline) {
                 if timeout_flag == 0x100 {
                     self.ctx.x[1] &= !1;
+                    self.retry_on_source(crate::ipc::WaitSource::Receive(recv_name), deadline);
+                } else {
+                    self.yield_wait();
                 }
-                self.yield_wait();
                 return 0;
             }
         }
@@ -801,6 +803,7 @@ impl DarwinProcess {
                 .map(Address)
                 .map_err(|kr| kr as u32),
             3802 | 4801 => {
+                self.trace_vm_event("mach_vm_deallocate-rpc", d(32), d(40), None);
                 self.vm.unmap(d(32), d(40));
                 Ok(Code(0))
             }
@@ -1075,11 +1078,20 @@ impl DarwinProcess {
                     } else {
                         (mapping, offset)
                     };
-                    return self
+                    let result = self
                         .vm
                         .map_shared_fixed(mapping.into(), base, size, offset, prot, max)
                         .map(|addr| Address(addr + displacement))
                         .map_err(|_| invalid);
+                    self.trace_vm_event(
+                        "mach_vm_map-memory-entry",
+                        base,
+                        size,
+                        Some(
+                            result.as_ref().map(|_| base).map_err(|e| *e as i32),
+                        ),
+                    );
+                    return result;
                 }
                 self.mach_vm_map(d(48), d(56), d(64), w(72), w(88), w(92))
                     .map(Address)
@@ -1111,6 +1123,7 @@ impl DarwinProcess {
                     .vm
                     .remap(src, addr, size, w(84) != 0)
                     .map_err(|kr| kr as u32)?;
+                self.trace_vm_event("mach_vm_remap", addr, size, Some(Ok(addr)));
                 Ok(Remap(addr, cur, max))
             }
             _ => Err(unknown),

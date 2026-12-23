@@ -5,6 +5,7 @@
 //! inside the guest window.
 //! WSM_TEST_LOGIN=1 exercises the full login/logout cycle. Set
 //! WSM_CAPTURE_FRAMES_DIR to retain evidence for visual inspection.
+//! WSM_TEST_STARTUP=1 requires an interactive login prompt within 180 seconds.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader};
@@ -31,6 +32,7 @@ const RESOLVED_SERVER: &str =
 const LOGIN: &str = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow";
 const LOGIND: &str = "/System/Library/CoreServices/logind";
 const SECURITY: &str = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent";
+const STARTUP_LIMIT: Duration = Duration::from_secs(180);
 
 fn canonical_job(path: String) -> String {
     if path == RESOLVED_SERVER {
@@ -286,21 +288,42 @@ fn foreign_cursor_layer_is_rejected() {
 #[test]
 #[ignore = "needs local firmware, WSM_REIMS_DLL and an interactive Windows desktop"]
 fn window_server_desktop() {
+    let boot_start = Instant::now();
     assert!(std::env::var_os("WSM_REIMS_DLL").is_some());
     let runtime = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
-    let data = tempfile::tempdir().unwrap();
-    let password = directory::local_user(&data, &runtime);
     let login = std::env::var("WSM_TEST_LOGIN").as_deref() == Ok("1");
+    let startup = std::env::var("WSM_TEST_STARTUP").as_deref() == Ok("1");
+    assert!(!(login && startup));
+    let restored_data = std::env::var_os("WSM_STARTUP_DATA_DIR").map(PathBuf::from);
+    assert!(restored_data.is_none() || startup);
+    let temp_data = restored_data
+        .is_none()
+        .then(|| tempfile::tempdir().unwrap());
+    let data = restored_data
+        .as_deref()
+        .or_else(|| temp_data.as_ref().map(|d| d.path()))
+        .unwrap();
+    let password = temp_data
+        .as_ref()
+        .map(|dir| directory::local_user(dir, &runtime));
     let capture = std::env::var_os("WSM_CAPTURE_FRAMES_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
-    let scratch = (login && capture.is_none()).then(|| tempfile::tempdir().unwrap());
+    let scratch = ((login || startup) && capture.is_none()).then(|| tempfile::tempdir().unwrap());
     let capture = capture
         .as_deref()
         .or_else(|| scratch.as_ref().map(|d| d.path()));
     // Model an installed system with an existing local account. Only the
     // isolated fixture has finished Setup Assistant.
-    std::fs::File::create_new(data.path().join("private/var/db/.AppleSetupDone")).unwrap();
+    let setup_done = data.join("private/var/db/.AppleSetupDone");
+    if temp_data.is_some() {
+        std::fs::File::create_new(setup_done).unwrap();
+    } else {
+        assert!(
+            setup_done.is_file(),
+            "expected the Data volume from a graphical boot"
+        );
+    }
     for dir in [
         "private/var/log",
         "private/var/run",
@@ -311,27 +334,32 @@ fn window_server_desktop() {
         "Users/wsmtest/Library/Preferences",
         "Users/wsmtest/Library/Caches",
     ] {
-        std::fs::create_dir_all(data.path().join(dir)).unwrap();
+        std::fs::create_dir_all(data.join(dir)).unwrap();
     }
     let daemon = env!("CARGO_BIN_EXE_wsm-sessiond");
-    let session = match capture {
-        Some(dir) => Session::start_phase5_with_capture(daemon, dir),
-        None => Session::start_phase5(daemon),
-    }
-    .unwrap();
-    let worker = || {
+    let start_session = || {
+        match capture {
+            Some(dir) => Session::start_phase5_with_capture(daemon, dir),
+            None => Session::start_phase5(daemon),
+        }
+        .unwrap()
+    };
+    let configure_worker = |session: &Session| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wsm"));
         session
             .configure(&mut cmd)
-            .env("WSM_DATA_DIR", data.path())
+            .env("WSM_DATA_DIR", data)
             .env("WSM_GRAPHICS_PROBE", "1")
             .args(["run", "--runtime"])
             .arg(&runtime)
             .stdin(Stdio::null());
         cmd
     };
+    let session = start_session();
+    let worker = || configure_worker(&session);
     let mut init = worker()
-        .args(["--trace-exec", "/sbin/launchd"])
+        .args((!startup).then_some("--trace-exec"))
+        .arg("/sbin/launchd")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -339,17 +367,51 @@ fn window_server_desktop() {
     let trace = init.stderr.take().unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        for bytes in BufReader::new(trace).split(b'\n').map_while(Result::ok) {
+        for (line, bytes) in BufReader::new(trace)
+            .split(b'\n')
+            .map_while(Result::ok)
+            .enumerate()
+        {
             let text = String::from_utf8_lossy(&bytes);
             eprintln!("{text}");
+            // launchd claims PID 1 before an observer attaches.
+            if startup && line == 0 {
+                let _ = tx.send(None);
+            }
             if let Some((_, msg)) = text.split_once("[wsm] exec pid=")
                 && let Some((pid, path)) = msg.split_once(" path=")
                 && let Ok(pid) = pid.parse::<u32>()
             {
-                let _ = tx.send((pid, path.trim().to_string()));
+                let _ = tx.send(Some((pid, path.trim().to_string())));
             }
         }
     });
+    if startup {
+        // A diagnostic may wait longer to report the actual time while still
+        // failing the three-minute acceptance criterion.
+        let observation_limit = std::env::var("WSM_STARTUP_OBSERVE_SECONDS")
+            .ok()
+            .map(|limit| {
+                Duration::from_secs(limit.parse().expect("invalid startup observation limit"))
+            })
+            .unwrap_or(STARTUP_LIMIT)
+            .max(STARTUP_LIMIT);
+        rx.recv_timeout(observation_limit.saturating_sub(boot_start.elapsed()))
+            .expect("launchd produced no startup output before the deadline");
+        let elapsed = interactive_login(
+            &session,
+            &worker,
+            &mut init,
+            capture.unwrap(),
+            boot_start,
+            observation_limit,
+        );
+        assert!(
+            elapsed < STARTUP_LIMIT,
+            "login prompt ready after {elapsed:?}"
+        );
+        return;
+    }
     // The first boot can spend several minutes enumerating the physical
     // display and building Vulkan pipelines before the first SwapBegin.
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -359,16 +421,7 @@ fn window_server_desktop() {
     // loginwindow job. Kickstarting its base label creates a second session.
     for image in [LOGIND, WINDOW_SERVER, LOGIN] {
         if image == WINDOW_SERVER {
-            let mut ctl = worker()
-                .args([
-                    "/usr/bin/env",
-                    "XBS_DISABLE_LIBINFO=YES",
-                    "/bin/launchctl",
-                    "kickstart",
-                    "system/com.apple.WindowServer",
-                ])
-                .spawn()
-                .unwrap();
+            let mut ctl = kickstart_window_server(&worker);
             loop {
                 if let Some(status) = ctl.try_wait().unwrap() {
                     assert!(status.success(), "kickstart WindowServer returned {status}");
@@ -384,7 +437,8 @@ fn window_server_desktop() {
         while !jobs.contains_key(image) {
             let (pid, path) = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|e| panic!("waiting for {image}: {e}"));
+                .unwrap_or_else(|e| panic!("waiting for {image}: {e}"))
+                .unwrap();
             jobs.insert(canonical_job(path), pid);
         }
         let ipc =
@@ -424,7 +478,7 @@ fn window_server_desktop() {
     loop {
         assert!(init.try_wait().unwrap().is_none(), "launchd exited");
         let mut replaced = false;
-        for (pid, path) in rx.try_iter() {
+        for (pid, path) in rx.try_iter().flatten() {
             let path = canonical_job(path);
             if matches!(path.as_str(), WINDOW_SERVER | LOGIN | SECURITY) {
                 eprintln!("login: {path} pid={pid} in {stage:?}");
@@ -552,9 +606,10 @@ fn window_server_desktop() {
                 let Some(window) = win_input::Window::find(session.id()) else {
                     continue;
                 };
-                snapshot(&mut ipc, dir, session.id(), "login").expect("no desktop capture for login");
+                snapshot(&mut ipc, dir, session.id(), "login")
+                    .expect("no desktop capture for login");
                 focus_field(&window);
-                window.type_ascii(&password);
+                window.type_ascii(password.as_deref().unwrap());
                 thread::sleep(Duration::from_secs(5));
                 window.tap(0x1c);
                 eprintln!("login: submitted test account at {:?}", start.elapsed());
@@ -652,6 +707,130 @@ fn window_server_desktop() {
     );
 }
 
+fn kickstart_window_server(worker: &impl Fn() -> Command) -> std::process::Child {
+    worker()
+        .args([
+            "/usr/bin/env",
+            "XBS_DISABLE_LIBINFO=YES",
+            "/bin/launchctl",
+            "kickstart",
+            "system/com.apple.WindowServer",
+        ])
+        .spawn()
+        .unwrap()
+}
+
+fn interactive_login(
+    session: &Session,
+    worker: &impl Fn() -> Command,
+    init: &mut std::process::Child,
+    capture: &Path,
+    start: Instant,
+    observation_limit: Duration,
+) -> Duration {
+    let deadline = start + observation_limit;
+    let mut ipc = Client::connect(session.connect().unwrap()).unwrap();
+    let mut kickstart = None;
+    let mut first_frame = false;
+    let mut security_agent = None;
+    let mut content = Content::default();
+    let mut frame = None;
+    while Instant::now() < deadline {
+        assert!(init.try_wait().unwrap().is_none(), "launchd exited");
+        let processes = ipc.processes().unwrap();
+        let has_process = |name: &[u8]| {
+            processes
+                .iter()
+                .any(|p| p.comm.starts_with(name) && p.comm.get(name.len()).is_none_or(|&b| b == 0))
+        };
+        if kickstart.is_none() && has_process(b"logind") {
+            kickstart = Some(kickstart_window_server(worker));
+        }
+        if let Some(child) = &mut kickstart
+            && let Some(status) = child.try_wait().unwrap()
+        {
+            assert!(status.success(), "kickstart WindowServer returned {status}");
+        }
+        if has_process(b"SecurityAgent") && security_agent.is_none() {
+            security_agent = Some(start.elapsed());
+            eprintln!("startup: SecurityAgent running at {:?}", start.elapsed());
+        }
+        frame = ipc.last_presentation().unwrap();
+        if let Some(current) = &frame {
+            assert!(matches!(
+                current.image.as_str(),
+                WINDOW_SERVER | RESOLVED_SERVER
+            ));
+            if !first_frame {
+                eprintln!(
+                    "startup: first WindowServer presentation at {:?}",
+                    start.elapsed()
+                );
+                first_frame = true;
+            }
+            content.observe(current, start.elapsed());
+            if content.stable(start.elapsed())
+                && has_process(b"SecurityAgent")
+                && has_process(b"loginwindow")
+                && processes.iter().any(|p| p.pid == current.producer_pid)
+                && let Some(window) = win_input::Window::find(session.id())
+            {
+                let probe_end = deadline.min(Instant::now() + Duration::from_secs(20));
+                window.click(0.49, 0.875);
+                thread::sleep(Duration::from_millis(400));
+                let Some(empty) =
+                    snapshot_until(&mut ipc, capture, session.id(), "startup login", probe_end)
+                else {
+                    continue;
+                };
+                window.type_ascii("xxx");
+                let typed_until = probe_end.min(Instant::now() + Duration::from_secs(5));
+                let mut typed = None;
+                while Instant::now() < typed_until {
+                    let Some(sample) = snapshot_until(
+                        &mut ipc,
+                        capture,
+                        session.id(),
+                        "startup typed",
+                        typed_until,
+                    ) else {
+                        break;
+                    };
+                    if changed_field_pixels(&empty.field, &sample.field) > empty.field.len() / 160
+                    {
+                        typed = Some((sample, start.elapsed()));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+                for _ in 0..3 {
+                    window.tap(0x0e);
+                }
+                thread::sleep(Duration::from_secs(1));
+                // The timed event is the captured input response. Clearing
+                // it may finish after the deadline and still verify that frame.
+                if let Some((typed, elapsed)) = typed
+                    && let Some(cleared) = snapshot_until(
+                        &mut ipc,
+                        capture,
+                        session.id(),
+                        "startup cleared",
+                        Instant::now() + Duration::from_secs(3),
+                    )
+                    && field_responded(&empty.field, &typed.field, &cleared.field)
+                {
+                    eprintln!("startup: interactive login prompt at {elapsed:?}");
+                    return elapsed;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "login prompt still unready after {observation_limit:?} (SecurityAgent {security_agent:?}; {frame:?}; {content:?})"
+    );
+}
+
 fn focus_field(window: &win_input::Window) {
     window.move_to(0.49, 0.89);
     thread::sleep(Duration::from_secs(5));
@@ -706,10 +885,25 @@ fn desktop_needs_application_menus_beyond_a_gradient_or_clock() {
 // Returns `None` if WindowServer emits no new frame within 30 seconds (e.g. a
 // static desktop); `capture_next_frame` remains armed for the next frame.
 fn snapshot(ipc: &mut Client, dir: &Path, session: u32, stage: &str) -> Option<Snapshot> {
+    snapshot_until(
+        ipc,
+        dir,
+        session,
+        stage,
+        Instant::now() + Duration::from_secs(30),
+    )
+}
+
+fn snapshot_until(
+    ipc: &mut Client,
+    dir: &Path,
+    session: u32,
+    stage: &str,
+    deadline: Instant,
+) -> Option<Snapshot> {
     let previous = ipc.last_presentation().unwrap().unwrap();
     let mut serial = previous.serial;
     ipc.capture_next_frame().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let current = ipc.last_presentation().unwrap().unwrap();
         assert_eq!(previous.producer_pid, current.producer_pid);
@@ -759,6 +953,14 @@ fn field_responded(empty: &[u8], typed: &[u8], cleared: &[u8]) -> bool {
         .count();
     eprintln!("login: restored password field pixels {restored}");
     restored > empty.len() / 4 / 40
+}
+
+fn changed_field_pixels(empty: &[u8], typed: &[u8]) -> usize {
+    empty
+        .chunks_exact(4)
+        .zip(typed.chunks_exact(4))
+        .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 32))
+        .count()
 }
 
 #[test]
