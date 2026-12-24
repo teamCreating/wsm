@@ -22,6 +22,8 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/wsm_dynarmic.cpp");
     println!("cargo:rerun-if-changed=boost_shim/boost/variant.hpp");
     println!("cargo:rerun-if-changed=boost_shim/boost/icl/interval_set.hpp");
+    println!("cargo:rerun-if-changed=../../vendor/dynarmic/CMakeLists.txt");
+    println!("cargo:rerun-if-changed=../../vendor/dynarmic/src");
 
     let mut cfg = cmake::Config::new(".");
     cfg.profile("Release");

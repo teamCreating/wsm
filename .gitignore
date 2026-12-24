@@ -1,7 +1,8 @@
 /target/
 /firmware/
 /runtime-out/
-/vendor/
+/vendor/*
+!/vendor/dynarmic
 *.ipsw
 *.dmg
 *.aea

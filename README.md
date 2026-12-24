@@ -11,12 +11,13 @@ WSM 研究如何在 Windows x64 上执行 Apple Silicon 版 macOS 用户程序�
 本机使用 Rust 1.90.0 和 MSVC x64 工具链验证。在仓库根目录执行以下命令。
 
 ```powershell
+git submodule update --init --recursive
 cargo run --release
 cargo test --workspace --release --all-targets
 cargo run --release --example loop
 ```
 
-第一条运行[三后端对照示例](src/main.rs)（`Interpreter` / `Baseline Jit` / `x86sim/dynarmic`），第二条运行工作区常规测试，覆盖固件预处理、转译、装载、Mach IPC 和 Darwin 运行时，第三条测量倒计时循环。依赖本地 Apple 固件的测试需单独启用。
+Git 从 WSM 维护的 fork 拉取固定提交及其构建依赖。随后三条 Cargo 命令依次运行[三后端对照示例](src/main.rs)、工作区常规测试和倒计时循环。依赖本地 Apple 固件的测试需单独启用。当前 fork 的指针认证支持仍有缺口，依赖相关指令的 arm64e 启动流程需要单独验证。
 
 ## Phase 5 系统服务与图形登录验收
 

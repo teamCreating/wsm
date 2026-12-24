@@ -23,6 +23,9 @@ set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_LLVM OFF CACHE BOOL "" FORCE)
 
 set(DYNARMIC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/dynarmic")
+if(NOT EXISTS "${DYNARMIC_ROOT}/CMakeLists.txt" OR NOT EXISTS "${DYNARMIC_ROOT}/externals/mcl/CMakeLists.txt")
+    message(FATAL_ERROR "Initialize the Dynarmic dependencies from the WSM repository root with git submodule update --init --recursive")
+endif()
 add_subdirectory("${DYNARMIC_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/dynarmic_build" EXCLUDE_FROM_ALL)
 
 # WSM enables Darwin's EL0 top-byte ignore for guest data accesses.

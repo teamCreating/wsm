@@ -1,0 +1,3 @@
+[submodule "dynarmic"]
+	path = vendor/dynarmic
+	url = https://github.com/yushu789/dynarmic.git
