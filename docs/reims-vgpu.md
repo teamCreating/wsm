@@ -69,6 +69,10 @@ try {
 
 设置 `WSM_STARTUP_DATA_DIR` 可复测已初始化测试卷的重启时间。设置 `WSM_STARTUP_OBSERVE_SECONDS` 可延长诊断观测时间，验收时限仍为 180 秒。
 
+将命令中的 `WSM_TEST_STARTUP` 换成 `WSM_TEST_AQUA` 可检查登录后的桌面。测试用一次性预配置本地账号（写入当前固件版本的 `loginwindow.plist` 版本戳与 `~/.skipbuddy` 以跳过首次登录设置向导）登录，要求同一 Finder 进程在 Aqua 审计会话内持续运行至少 5 秒。验收还要求顶部应用菜单栏可见，点击苹果菜单与 Finder 菜单均会展开下拉菜单、按 Esc 会关闭，并随后触发注销返回登录界面。探测从启动开始最多等待 780 秒。三分钟启动验收通过 `WSM_TEST_STARTUP` 单独运行。
+
+重复诊断可将 `WSM_AQUA_VAULT_CACHE` 指向同一固件此前测试生成的 `.wsm-vaults` 备份。测试会把已提交的 LaunchServices 数据库和保管库目录的数据流复制到临时卷，再由客体校验缓存。
+
 ### 键鼠登录与注销
 
 以下命令从空的临时 Data 卷启动，不复用 LaunchServices 数据库。每次创建一次性本地测试账户，用真实的 Windows 窗口消息操作本会话的键鼠。不要同时运行其他固件测试，也不要在口令输入期间录屏或启用输入追踪。

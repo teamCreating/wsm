@@ -37,6 +37,8 @@ const GRAPHICS: &[&str] = &[
     "com.apple.security.agent.login",
     "com.apple.security.authhost",
     "com.apple.loginwindow",
+    "com.apple.softwareupdated",
+    "com.apple.suhelperd",
     "com.apple.sessionlogoutd",
     "com.apple.coreservices.appleevents",
 ];
@@ -49,6 +51,7 @@ const GRAPHICS_AGENTS: &[&str] = &[
     "com.apple.UserEventAgent-LoginWindow",
     "com.apple.UserEventAgent-Aqua",
     "com.apple.MenuBarAgent",
+    "com.apple.fontd.useragent", // Provides com.apple.fonts in Aqua.
     "com.apple.controlcenter.PreloginSystemBannerRenderer",
     "com.apple.accessibility.AXVisualSupportAgent",
     "com.apple.universalaccessd",
@@ -67,7 +70,6 @@ const GRAPHICS_AGENTS: &[&str] = &[
     "com.apple.SystemUIServer",
     "com.apple.Dock",
     "com.apple.Finder",
-    "com.apple.wallpaper",
     "com.apple.controlcenter",
     "com.apple.TextInputMenuAgent",
     "com.apple.talagent",
@@ -77,6 +79,18 @@ const GRAPHICS_AGENTS: &[&str] = &[
     "com.apple.uikitsystemapp",
     "com.apple.iconservices.iconservicesagent",
 ];
+
+// Mac Buddy belongs to a first-login flow and can hold a configured account
+// away from Finder. Admit it only for an explicit OOBE diagnostic.
+const FIRST_LOGIN_SERVICES: &[&str] = &["com.apple.mbusertrampoline", "com.apple.mbuseragent"];
+
+fn first_login_diagnostic() -> bool {
+    std::env::var_os("WSM_AQUA_FIRST_LOGIN").as_deref() == Some("1".as_ref())
+}
+
+fn first_login_service(label: &str, enabled: bool) -> bool {
+    enabled && FIRST_LOGIN_SERVICES.contains(&label)
+}
 
 pub(super) fn prepare_data(vfs: &GuestVfs) -> io::Result<()> {
     seed_directory(vfs)?;
@@ -111,6 +125,7 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
         }
         88 => make_dir(vfs, "/private/var/empty")?,
         92 => make_dir(vfs, "/private/var/db/securityagent")?,
+        200 => make_dir(vfs, "/private/var/db/softwareupdate")?,
         282 => {
             make_dir(vfs, "/private/var/empty")?;
             // System trustd stores its databases here. Leave each per-user
@@ -118,7 +133,18 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
             make_dir(vfs, "/private/var/protected/trustd/private")?;
         }
         501.. => {
-            for kind in ["Containers", "Group Containers"] {
+            // loginwindow and Setup Assistant expect the standard per-user
+            // Library roots to exist before they hand off to Aqua. Windows
+            // Data volumes do not carry the macOS home skeleton by default.
+            for kind in [
+                "Application Support",
+                "Autosave Information",
+                "Caches",
+                "Containers",
+                "Group Containers",
+                "Preferences",
+                "Saved Application State",
+            ] {
                 make_dir(vfs, &format!("{}/Library/{kind}", user.home))?;
             }
         }
@@ -233,7 +259,10 @@ impl Profile {
 
     pub(super) fn filter_directory(self, path: &str, entries: &mut Vec<GuestDirEntry>) {
         if self == Self::GraphicsProbe && path.ends_with("/LaunchAgents") {
-            entries.retain(|e| matches!(e.name.as_str(), "." | "..") || graphics_agent(&e.name));
+            entries.retain(|e| {
+                matches!(e.name.as_str(), "." | "..")
+                    || graphics_agent(&e.name, first_login_diagnostic())
+            });
         } else if !matches!(self, Self::Unfiltered | Self::FullGraphics)
             && path.ends_with("/LaunchDaemons")
         {
@@ -250,7 +279,9 @@ impl Profile {
         CORE.contains(&label)
             || (matches!(self, Self::LaunchServicesProbe | Self::GraphicsProbe)
                 && LAUNCH_SERVICES.contains(&label))
-            || (self == Self::GraphicsProbe && GRAPHICS.contains(&label))
+            || (self == Self::GraphicsProbe
+                && (GRAPHICS.contains(&label)
+                    || first_login_service(label, first_login_diagnostic())))
     }
 
     pub(super) fn open(self, path: &str, file: File, size: &mut u64) -> Result<File, i32> {
@@ -270,7 +301,9 @@ impl Profile {
                 .and_then(Value::as_dictionary_mut)
                 .ok_or(EINVAL)?;
             jobs.retain(|file, job| match self {
-                Self::GraphicsProbe if file.contains("/LaunchAgents/") => graphics_agent(file),
+                Self::GraphicsProbe if file.contains("/LaunchAgents/") => {
+                    graphics_agent(file, first_login_diagnostic())
+                }
                 Self::Core => job.as_dictionary_mut().is_some_and(core_job),
                 Self::LaunchServicesProbe | Self::GraphicsProbe => job
                     .as_dictionary()
@@ -281,7 +314,9 @@ impl Profile {
             });
             if graphical {
                 for (path, job) in jobs.iter_mut() {
-                    if eager_graphics_job(path) && let Some(job) = job.as_dictionary_mut() {
+                    if eager_graphics_job(path)
+                        && let Some(job) = job.as_dictionary_mut()
+                    {
                         job.insert("RunAtLoad".into(), true.into());
                     }
                 }
@@ -314,11 +349,13 @@ fn eager_graphics_job(path: &str) -> bool {
     )
 }
 
-fn graphics_agent(path: &str) -> bool {
+fn graphics_agent(path: &str, include_first_login: bool) -> bool {
     path.rsplit('/')
         .next()
         .and_then(|s| s.strip_suffix(".plist"))
-        .is_some_and(|stem| GRAPHICS_AGENTS.contains(&stem))
+        .is_some_and(|stem| {
+            GRAPHICS_AGENTS.contains(&stem) || first_login_service(stem, include_first_login)
+        })
 }
 
 fn core_job(job: &mut plist::Dictionary) -> bool {
@@ -412,6 +449,12 @@ mod tests {
             "FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C",
         );
         write(
+            "_softwareupdate",
+            "/var/db/softwareupdate",
+            "200",
+            "FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C8",
+        );
+        write(
             "_trustd",
             "/var/empty",
             "282",
@@ -433,6 +476,7 @@ mod tests {
         assert!(folders.join("zz/zyxvpxvq6csfxvn_n0000000000000/T").is_dir());
         assert!(!folders.join("zz/zyxvpxvq6csfxvn_n00000bh00002w").exists());
         assert!(!vfs.data_dir.join("private/var/db/securityagent").exists());
+        assert!(!vfs.data_dir.join("private/var/db/softwareupdate").exists());
         let trust = vfs.data_dir.join("private/var/protected/trustd/private");
         assert!(!trust.exists());
         assert_eq!(
@@ -468,6 +512,17 @@ mod tests {
             let path = format!("/var/folders/zz/zyxvpxvq6csfxvn_n00000bh00002w/{kind}");
             let dir = vfs.stat("/", &path, true).unwrap();
             assert_eq!((dir.uid, dir.gid), (92, 92));
+        }
+        assert_eq!(
+            prepare_user(&vfs, 200).unwrap().as_deref(),
+            Some("/var/db/softwareupdate")
+        );
+        let home = vfs.stat("/", "/var/db/softwareupdate", true).unwrap();
+        assert_eq!((home.uid, home.gid), (200, 200));
+        for kind in ["0", "C", "T"] {
+            let path = format!("/var/folders/zz/zyxvpxvq6csfxvn_n00000s0000068/{kind}");
+            let dir = vfs.stat("/", &path, true).unwrap();
+            assert_eq!((dir.uid, dir.gid), (200, 200));
         }
         // A matching uid suffix on a different UUID is insufficient.
         let unrelated = "zz/ayxvpxvq6csfxvn_n00000bh00002w/T";
@@ -628,6 +683,59 @@ mod tests {
             Profile::Unfiltered
         );
         assert_eq!(Profile::for_process(1, "/bin/sh"), Profile::Unfiltered);
+    }
+
+    #[test]
+    fn graphics_probe_keeps_aqua_font_service_by_its_filename() {
+        let name = "com.apple.fontd.useragent.plist";
+        let path = format!("/System/Library/LaunchAgents/{name}");
+        let mut fontd = Dictionary::new();
+        fontd.insert("Label".into(), "com.apple.xtyped".into());
+        let mut jobs = Dictionary::new();
+        jobs.insert(path.clone(), fontd.into());
+        let mut registry = Dictionary::new();
+        registry.insert("LaunchDaemons".into(), jobs.into());
+        let original = tempfile::NamedTempFile::new().unwrap();
+        Value::Dictionary(registry)
+            .to_file_binary(original.path())
+            .unwrap();
+        let mut size = original.as_file().metadata().unwrap().len();
+        let file = Profile::GraphicsProbe
+            .open(REGISTRY, original.reopen().unwrap(), &mut size)
+            .unwrap();
+        let registry = Value::from_reader(file).unwrap();
+        let jobs = registry.as_dictionary().unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            jobs[&path].as_dictionary().unwrap()["Label"].as_string(),
+            Some("com.apple.xtyped")
+        );
+
+        let mut entries = vec![GuestDirEntry {
+            name: name.into(),
+            ino: 1,
+            d_type: crate::vfs::DT_REG,
+        }];
+        Profile::GraphicsProbe.filter_directory("/System/Library/LaunchAgents", &mut entries);
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn configured_graphics_probe_skips_mac_buddy_but_first_login_can_opt_in() {
+        for label in FIRST_LOGIN_SERVICES {
+            assert!(!first_login_service(label, false));
+            assert!(first_login_service(label, true));
+            assert!(graphics_agent(
+                &format!("/System/Library/LaunchAgents/{label}.plist"),
+                true
+            ));
+        }
+        assert!(GRAPHICS_AGENTS.contains(&"com.apple.Finder"));
+        assert!(!graphics_agent(
+            "/System/Library/LaunchAgents/com.apple.unlisted.plist",
+            true
+        ));
     }
 
     #[test]

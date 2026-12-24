@@ -255,7 +255,7 @@ impl DarwinProcess {
                     | MACH_PORT_CLOCK_REALTIME
                     | MACH_PORT_CLOCK_CALENDAR
             ) || self.iokit.contains(port)
-                || (matches!(id, 3605 | 3606 | 3616) && self.thread_priority(port).is_some())
+                || (matches!(id, 3605 | 3606 | 3616..=3618) && self.thread_priority(port).is_some())
                 || (matches!(id, 3405 | 4811) && self.ipc.task_pid(port).is_ok())
                 || (id == 3458 && self.ipc.identity_pid(port).is_ok())
                 || (matches!(id, 617200..=617206) && self.ipc.is_semaphore(port))
@@ -320,7 +320,12 @@ fn request_size(id: u32, send_size: u32) -> usize {
         3458 => 36,
         206 | 415 | 3201 | 3204..=3206 | 3228 | 3409 => 36,
         200 | 3207 | 3212 | 3215 | 3226 | 3227 | 3240 | 3405 | 3418 | 3419 | 617203..=617205 => 40,
-        3208 | 3217 | 3229 => 44,
+        3208 | 3217 | 3229 | 3618 => 44,
+        // thread_policy_set carries a variable inline policy array: 1 word
+        // for extended/precedence policy (44B), 4 words for time constraint (56B).
+        3617 if send_size == 44 => 44,
+        3617 if send_size == 56 => 56,
+        3617 => 44,
         // mach_port_set_attributes carries a variable array. A receiver
         // option has zero words, whereas a queue limit has one.
         3218 if send_size == 44 => 44,
@@ -345,6 +350,7 @@ enum Reply {
     Value(u32),
     Time(u32, u32),
     Info(Vec<u32>),
+    ThreadPolicy(Vec<u32>, bool),
     Address(u64),
     Remap(u64, u32, u32),
     Region(VmRegion),
@@ -465,6 +471,11 @@ impl Reply {
                 Self::Info(values) => {
                     data.extend_from_slice(&(values.len() as u32).to_le_bytes());
                     data.extend(values.into_iter().flat_map(u32::to_le_bytes));
+                }
+                Self::ThreadPolicy(values, get_default) => {
+                    data.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                    data.extend(values.into_iter().flat_map(u32::to_le_bytes));
+                    data.extend_from_slice(&u32::from(get_default).to_le_bytes());
                 }
                 Self::Address(addr) => data.extend_from_slice(&addr.to_le_bytes()),
                 Self::RegionRecurse(region, count) => {
@@ -603,7 +614,7 @@ impl DarwinProcess {
                 200..=299 | 400..=499 => port == MACH_PORT_HOST_SELF,
                 1000 => matches!(port, MACH_PORT_CLOCK_REALTIME | MACH_PORT_CLOCK_CALENDAR),
                 617200..=617206 => self.ipc.is_semaphore(port),
-                3605 | 3606 | 3616 => self.thread_priority(port).is_some(),
+                3605 | 3606 | 3616..=3618 => self.thread_priority(port).is_some(),
                 3405 if w(32) == 15 => self.ipc.task_pid(port).is_ok(),
                 4811 => self.ipc.task_pid(port).is_ok(),
                 3458 => self.ipc.identity_pid(port).is_ok(),
@@ -786,6 +797,44 @@ impl DarwinProcess {
                 Ok(Code(0))
             }
             3616 => Err(invalid),
+            // thread_policy_set / thread_policy_get:
+            //   1 = THREAD_EXTENDED_POLICY (1 word: timeshare)
+            //   2 = THREAD_TIME_CONSTRAINT_POLICY (4 words: period, computation, constraint, preemptible)
+            //   3 = THREAD_PRECEDENCE_POLICY (1 word: importance)
+            3617 if w(32) == 1 && w(36) == 1 && send_size == 44 => {
+                *self.thread_fixed_priority(port).ok_or(invalid)? = w(40) == 0;
+                Ok(Code(0))
+            }
+            3617 if w(32) == 2 && w(36) == 4 && send_size == 56 => {
+                *self.thread_time_constraint(port).ok_or(invalid)? = [w(40), w(44), w(48), w(52)];
+                Ok(Code(0))
+            }
+            3617 if w(32) == 3 && w(36) == 1 && send_size == 44 => {
+                *self.thread_precedence(port).ok_or(invalid)? = w(40) as i32;
+                Ok(Code(0))
+            }
+            3618 if w(32) == 1 && w(36) >= 1 && w(40) <= 1 => {
+                let want_default = w(40) != 0;
+                let fixed = *self.thread_fixed_priority(port).ok_or(invalid)?;
+                let timeshare = want_default || !fixed;
+                let is_default = want_default || !fixed;
+                Ok(ThreadPolicy(vec![timeshare.into()], is_default))
+            }
+            3618 if w(32) == 2 && w(36) >= 4 && w(40) <= 1 => {
+                let want_default = w(40) != 0;
+                let current = *self.thread_time_constraint(port).ok_or(invalid)?;
+                let values = if want_default { [0; 4] } else { current };
+                let is_default = want_default || current == [0; 4];
+                Ok(ThreadPolicy(values.to_vec(), is_default))
+            }
+            3618 if w(32) == 3 && w(36) >= 1 && w(40) <= 1 => {
+                let want_default = w(40) != 0;
+                let current = *self.thread_precedence(port).ok_or(invalid)?;
+                let value = if want_default { 0 } else { current };
+                let is_default = want_default || current == 0;
+                Ok(ThreadPolicy(vec![value as u32], is_default))
+            }
+            3617 | 3618 => Err(invalid),
             617200..=617206 => {
                 let trap = [-33, -34, -36, -35, -38, -37, -39][(id - 617200) as usize];
                 let args = match id {
@@ -1087,9 +1136,7 @@ impl DarwinProcess {
                         "mach_vm_map-memory-entry",
                         base,
                         size,
-                        Some(
-                            result.as_ref().map(|_| base).map_err(|e| *e as i32),
-                        ),
+                        Some(result.as_ref().map(|_| base).map_err(|e| *e as i32)),
                     );
                     return result;
                 }

@@ -6,6 +6,7 @@
 //! WSM_TEST_LOGIN=1 exercises the full login/logout cycle. Set
 //! WSM_CAPTURE_FRAMES_DIR to retain evidence for visual inspection.
 //! WSM_TEST_STARTUP=1 requires an interactive login prompt within 180 seconds.
+//! WSM_TEST_AQUA=1 checks Finder, the menus, and logout with a single boot deadline.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader};
@@ -33,6 +34,7 @@ const LOGIN: &str = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS
 const LOGIND: &str = "/System/Library/CoreServices/logind";
 const SECURITY: &str = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent";
 const STARTUP_LIMIT: Duration = Duration::from_secs(180);
+const AQUA_LIMIT: Duration = Duration::from_secs(780);
 
 fn canonical_job(path: String) -> String {
     if path == RESOLVED_SERVER {
@@ -293,7 +295,9 @@ fn window_server_desktop() {
     let runtime = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
     let login = std::env::var("WSM_TEST_LOGIN").as_deref() == Ok("1");
     let startup = std::env::var("WSM_TEST_STARTUP").as_deref() == Ok("1");
-    assert!(!(login && startup));
+    let aqua = std::env::var("WSM_TEST_AQUA").as_deref() == Ok("1");
+    assert!(usize::from(login) + usize::from(startup) + usize::from(aqua) <= 1);
+    let observe_prompt = startup || aqua;
     let restored_data = std::env::var_os("WSM_STARTUP_DATA_DIR").map(PathBuf::from);
     assert!(restored_data.is_none() || startup);
     let temp_data = restored_data
@@ -309,7 +313,8 @@ fn window_server_desktop() {
     let capture = std::env::var_os("WSM_CAPTURE_FRAMES_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
-    let scratch = ((login || startup) && capture.is_none()).then(|| tempfile::tempdir().unwrap());
+    let scratch =
+        ((login || observe_prompt) && capture.is_none()).then(|| tempfile::tempdir().unwrap());
     let capture = capture
         .as_deref()
         .or_else(|| scratch.as_ref().map(|d| d.path()));
@@ -331,10 +336,23 @@ fn window_server_desktop() {
         "private/tmp",
         "Library/Preferences",
         "private/var/root/Library/Caches",
-        "Users/wsmtest/Library/Preferences",
+        "Users/wsmtest/Library/Application Support",
+        "Users/wsmtest/Library/Autosave Information",
         "Users/wsmtest/Library/Caches",
+        "Users/wsmtest/Library/Containers",
+        "Users/wsmtest/Library/Group Containers",
+        "Users/wsmtest/Library/Preferences",
+        "Users/wsmtest/Library/Saved Application State",
     ] {
         std::fs::create_dir_all(data.join(dir)).unwrap();
+    }
+    if (aqua || login) && temp_data.is_some() {
+        if std::env::var("WSM_AQUA_FIRST_LOGIN").as_deref() != Ok("1") {
+            seed_configured_aqua_account(data, Path::new(&runtime));
+        }
+        if aqua {
+            restore_aqua_launchservices_cache(data);
+        }
     }
     let daemon = env!("CARGO_BIN_EXE_wsm-sessiond");
     let start_session = || {
@@ -358,7 +376,7 @@ fn window_server_desktop() {
     let session = start_session();
     let worker = || configure_worker(&session);
     let mut init = worker()
-        .args((!startup).then_some("--trace-exec"))
+        .args((!observe_prompt).then_some("--trace-exec"))
         .arg("/sbin/launchd")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -375,7 +393,7 @@ fn window_server_desktop() {
             let text = String::from_utf8_lossy(&bytes);
             eprintln!("{text}");
             // launchd claims PID 1 before an observer attaches.
-            if startup && line == 0 {
+            if observe_prompt && line == 0 {
                 let _ = tx.send(None);
             }
             if let Some((_, msg)) = text.split_once("[wsm] exec pid=")
@@ -386,15 +404,20 @@ fn window_server_desktop() {
             }
         }
     });
-    if startup {
+    if observe_prompt {
         // A diagnostic may wait longer to report the actual time while still
         // failing the three-minute acceptance criterion.
         let observation_limit = std::env::var("WSM_STARTUP_OBSERVE_SECONDS")
             .ok()
+            .filter(|_| startup)
             .map(|limit| {
                 Duration::from_secs(limit.parse().expect("invalid startup observation limit"))
             })
-            .unwrap_or(STARTUP_LIMIT)
+            .unwrap_or(if aqua {
+                Duration::from_secs(270)
+            } else {
+                STARTUP_LIMIT
+            })
             .max(STARTUP_LIMIT);
         rx.recv_timeout(observation_limit.saturating_sub(boot_start.elapsed()))
             .expect("launchd produced no startup output before the deadline");
@@ -406,10 +429,21 @@ fn window_server_desktop() {
             boot_start,
             observation_limit,
         );
-        assert!(
-            elapsed < STARTUP_LIMIT,
-            "login prompt ready after {elapsed:?}"
-        );
+        if aqua {
+            aqua_desktop(
+                &session,
+                &worker,
+                &mut init,
+                capture.unwrap(),
+                password.as_deref().unwrap(),
+                boot_start + AQUA_LIMIT,
+            );
+        } else {
+            assert!(
+                elapsed < STARTUP_LIMIT,
+                "login prompt ready after {elapsed:?}"
+            );
+        }
         return;
     }
     // The first boot can spend several minutes enumerating the physical
@@ -796,8 +830,7 @@ fn interactive_login(
                     ) else {
                         break;
                     };
-                    if changed_field_pixels(&empty.field, &sample.field) > empty.field.len() / 160
-                    {
+                    if changed_field_pixels(&empty.field, &sample.field) > empty.field.len() / 160 {
                         typed = Some((sample, start.elapsed()));
                         break;
                     }
@@ -831,6 +864,418 @@ fn interactive_login(
     );
 }
 
+fn encode_system_version(version: &str) -> i64 {
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    i64::from((major << 24) | (minor << 16) | (patch << 8))
+}
+
+fn encode_build_version(build: &str) -> i64 {
+    let bytes = build.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let train: u32 = build[..i].parse().unwrap_or(0);
+    let letter = bytes
+        .get(i)
+        .filter(|b| b.is_ascii_uppercase())
+        .map(|&b| u32::from(b - b'A'))
+        .unwrap_or(0);
+    if bytes.get(i).is_some_and(u8::is_ascii_uppercase) {
+        i += 1;
+    }
+    let seq_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let seq: u32 = build[seq_start..i].parse().unwrap_or(0);
+    let sub = bytes
+        .get(i)
+        .filter(|b| b.is_ascii_lowercase())
+        .map(|&b| u32::from(b - b'a' + 1))
+        .unwrap_or(0);
+    i64::from((train << 21) | (letter << 16) | (seq << 5) | sub)
+}
+
+fn seed_configured_aqua_account(data: &Path, runtime: &Path) {
+    let version = plist::Value::from_file(
+        runtime.join("rootfs/System/Library/CoreServices/SystemVersion.plist"),
+    )
+    .unwrap();
+    let version = version.as_dictionary().unwrap();
+    let product = version["ProductVersion"].as_string().unwrap();
+    let build = version["ProductBuildVersion"].as_string().unwrap();
+    let home = data.join("Users/wsmtest");
+    let prefs = home.join("Library/Preferences");
+    // loginwindow compares ~/Library/Preferences/loginwindow.plist's build
+    // stamp before deciding whether to run UserAccountUpdater / MiniBuddy.
+    // Stamp the current firmware version so an already-configured local
+    // account skips first-login OOBE and enters Aqua directly.
+    let mut loginwindow = plist::Dictionary::new();
+    loginwindow.insert("SystemVersionStampAsString".into(), product.into());
+    loginwindow.insert("BuildVersionStampAsString".into(), build.into());
+    loginwindow.insert(
+        "SystemVersionStampAsNumber".into(),
+        encode_system_version(product).into(),
+    );
+    loginwindow.insert(
+        "BuildVersionStampAsNumber".into(),
+        encode_build_version(build).into(),
+    );
+    plist::Value::Dictionary(loginwindow)
+        .to_writer_binary(std::fs::File::create_new(prefs.join("loginwindow.plist")).unwrap())
+        .unwrap();
+    // MiniLauncherPlugin checks ~/.skipbuddy as a cookie file if UAU ever runs.
+    std::fs::File::create_new(home.join(".skipbuddy")).unwrap();
+    // .AppleSetupDone describes the installation. MiniBuddy also tracks
+    // which setup screens this account has seen, and at which OS version.
+    let mut setup = plist::Dictionary::new();
+    for key in [
+        "DidSeeAccessibility",
+        "DidSeeActivationLock",
+        "DidSeeAppearanceSetup",
+        "DidSeeApplePaySetup",
+        "DidSeeAppStore",
+        "DidSeeAutoUpdatePrompt",
+        "DidSeeCloudSetup",
+        "DidSeeLockdownMode",
+        "DidSeePrivacy",
+        "DidSeeScreenTime",
+        "DidSeeSiriSetup",
+        "DidSeeSyncSetup",
+        "DidSeeSyncSetup2",
+        "DidSeeTermsOfAddress",
+        "DidSeeTouchIDSetup",
+        "DidSeeiCloudLoginForStorageServices",
+    ] {
+        setup.insert(key.into(), true.into());
+    }
+    for key in [
+        "LastSeenAgeRangeSelectionProductVersion",
+        "LastSeenCloudProductVersion",
+        "LastSeenDiagnosticsProductVersion",
+        "LastSeenGlassTintUpsellProductVersion",
+        "LastSeeniCloudStorageServicesProductVersion",
+        "LastSeenIntelligenceProductVersion",
+        "LastSeenSiriProductVersion",
+        "LastSeenStorageServicesProductVersion",
+        "LastSeenSyncProductVersion",
+        "PreviousSystemVersion",
+        "InitialSetupProductVersion",
+    ] {
+        setup.insert(key.into(), product.into());
+    }
+    for key in [
+        "LastSeenBuddyBuildVersion",
+        "PreviousBuildVersion",
+        "InitialSetupBuildVersion",
+        "PreviousOSBuild",
+    ] {
+        setup.insert(key.into(), build.into());
+    }
+    setup.insert("InitialAccountOnMac".into(), true.into());
+    setup.insert("SkipBuddy".into(), true.into());
+    setup.insert(
+        "InitialAccountSetupDate".into(),
+        plist::Date::from(std::time::SystemTime::now()).into(),
+    );
+    setup.insert("SkipFirstLoginOptimization".into(), true.into());
+    plist::Value::Dictionary(setup)
+        .to_writer_binary(
+            std::fs::File::create_new(prefs.join("com.apple.SetupAssistant.plist")).unwrap(),
+        )
+        .unwrap();
+}
+
+fn restore_aqua_launchservices_cache(data: &Path) {
+    let Some(source) = std::env::var_os("WSM_AQUA_VAULT_CACHE").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    // Directory data streams hold the vault class and flags. Copy only
+    // committed stores into the disposable fixture and let lsd validate them.
+    let result = Command::new("robocopy.exe")
+        .arg(source)
+        .arg(data.join(".wsm-vaults"))
+        .args([
+            "com.apple.LaunchServices-*-v2.csstore",
+            "SystemDataOnly-com.apple.LaunchServices-*-v2.csstore",
+            "/S",
+            "/DCOPY:DAT",
+            "/XJ",
+            "/R:0",
+            "/W:0",
+            "/NFL",
+            "/NDL",
+            "/NP",
+        ])
+        .output()
+        .expect("copy the LaunchServices checkpoint");
+    assert!(
+        matches!(result.status.code(), Some(1..=7)),
+        "could not restore LaunchServices stores: {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    eprintln!("login: restored LaunchServices stores to the test Data volume");
+}
+
+fn aqua_desktop(
+    session: &Session,
+    worker: &impl Fn() -> Command,
+    init: &mut std::process::Child,
+    capture: &Path,
+    password: &str,
+    deadline: Instant,
+) {
+    let mut ipc = Client::connect(session.connect().unwrap()).unwrap();
+    // Finish automatic frame captures before sending the test password.
+    while !ipc
+        .last_presentation()
+        .unwrap()
+        .is_some_and(|f| f.widespread_count >= 64)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "Aqua login frames did not settle"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let window = win_input::Window::find(session.id()).expect("login window disappeared");
+    let process_named = |ipc: &mut Client, name: &[u8]| {
+        ipc.processes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.comm.starts_with(name) && p.comm.get(name.len()) == Some(&0))
+            .map(|p| p.pid)
+    };
+    let login_agent = process_named(&mut ipc, b"SecurityAgent").expect("login agent disappeared");
+    window.type_ascii(password);
+    window.tap(0x1c);
+    let submitted = Instant::now();
+    eprintln!("login: submitted test account for Aqua smoke test");
+    let mut stable = gui_session::Stable::default();
+    let mut last_state = gui_session::State::Pending;
+    let mut next_status = Instant::now();
+    while Instant::now() < deadline {
+        assert!(init.try_wait().unwrap().is_none(), "launchd exited");
+        let processes = ipc.processes().unwrap();
+        let finder = processes
+            .iter()
+            .find(|p| p.user[1] == 501 && p.comm.starts_with(b"Finder\0"));
+        if finder.is_some() || Instant::now() >= next_status {
+            let domain = gui_session::probe(
+                worker,
+                &mut ipc,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(5)),
+            )
+            .unwrap();
+            if Instant::now() >= next_status {
+                let visible: Vec<_> = processes
+                    .iter()
+                    .filter(|p| p.user[1] == 501)
+                    .map(|p| {
+                        String::from_utf8_lossy(&p.comm)
+                            .trim_end_matches('\0')
+                            .to_owned()
+                    })
+                    .filter(|name| {
+                        matches!(
+                            name.as_str(),
+                            "Finder"
+                                | "Dock"
+                                | "ControlCenter"
+                                | "SystemUIServer"
+                                | "WindowManager"
+                                | "Setup Assistant"
+                                | "MenuBarAgent"
+                                | "SecurityAgent"
+                                | "loginwindow"
+                                | "WindowServer"
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "login: post-authentication {domain:?} processes={visible:?} at {:?}",
+                    submitted.elapsed()
+                );
+                next_status = Instant::now() + Duration::from_secs(30);
+            }
+        }
+        last_state = if let Some(finder) = finder
+            && let Ok(token) = ipc.process_audit_token(finder.pid)
+            && token[0] == 501
+            && token[1] == 501
+            && token[5] == finder.pid
+            && !matches!(token[6], 0 | 100_001 | u32::MAX)
+        {
+            gui_session::State::Running {
+                label: "com.apple.Finder",
+                pid: finder.pid,
+                asid: token[6],
+            }
+        } else {
+            gui_session::State::Pending
+        };
+        stable.observe(last_state, submitted.elapsed());
+        if let gui_session::State::Running { pid, .. } = last_state
+            && stable.ready()
+            && menu_interactive(
+                &window,
+                &mut ipc,
+                capture,
+                session.id(),
+                ("Apple", 0.014),
+                deadline,
+            )
+            && menu_interactive(
+                &window,
+                &mut ipc,
+                capture,
+                session.id(),
+                ("Finder", 0.038),
+                deadline,
+            )
+            && ipc.process_alive(pid)
+        {
+            eprintln!(
+                "login: Finder PID {pid} and interactive menu ready {:?} after submission",
+                submitted.elapsed()
+            );
+            window.logout();
+            eprintln!("login: requested logout through the Aqua shortcut");
+            while Instant::now() < deadline {
+                assert!(
+                    init.try_wait().unwrap().is_none(),
+                    "launchd exited during logout"
+                );
+                if !ipc.process_alive(pid)
+                    && !ipc.process_alive(login_agent)
+                    && let Some(agent) = process_named(&mut ipc, b"SecurityAgent")
+                    && agent != login_agent
+                    && gui_session::probe(worker, &mut ipc, remaining_probe_time(deadline)).unwrap()
+                        == gui_session::State::Absent
+                    && returned_login_responds(&window, &mut ipc, capture, session.id(), deadline)
+                    && ipc.process_alive(agent)
+                {
+                    eprintln!(
+                        "login: Aqua domain gone and returned login accepted and cleared input"
+                    );
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            panic!("Aqua logout did not return to an interactive login before the deadline");
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    if let Some(pid) = process_named(&mut ipc, b"Setup Assistant") {
+        eprintln!("login: Setup Assistant PID {pid} still present at the deadline");
+    }
+    panic!(
+        "Aqua menu and Finder unready {:?} after submission (Finder: {last_state:?})",
+        submitted.elapsed()
+    );
+}
+
+fn remaining_probe_time(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(5))
+}
+
+fn returned_login_responds(
+    window: &win_input::Window,
+    ipc: &mut Client,
+    capture: &Path,
+    session: u32,
+    deadline: Instant,
+) -> bool {
+    let cutoff = |seconds| deadline.min(Instant::now() + Duration::from_secs(seconds));
+    window.click(0.49, 0.875);
+    thread::sleep(Duration::from_millis(400));
+    let Some(empty) = snapshot_until(ipc, capture, session, "returned login", cutoff(10)) else {
+        return false;
+    };
+    window.type_ascii("xxx");
+    let typed_until = cutoff(10);
+    let mut typed = None;
+    while Instant::now() < typed_until {
+        let Some(sample) =
+            snapshot_until(ipc, capture, session, "returned login typed", typed_until)
+        else {
+            break;
+        };
+        if changed_field_pixels(&empty.field, &sample.field) > empty.field.len() / 160 {
+            typed = Some(sample);
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    for _ in 0..3 {
+        window.tap(0x0e);
+    }
+    thread::sleep(Duration::from_secs(1));
+    typed.is_some_and(|typed| {
+        snapshot_until(ipc, capture, session, "returned login cleared", cutoff(10))
+            .is_some_and(|cleared| field_responded(&empty.field, &typed.field, &cleared.field))
+    })
+}
+
+fn menu_interactive(
+    window: &win_input::Window,
+    ipc: &mut Client,
+    capture: &Path,
+    session: u32,
+    (menu, x): (&str, f64),
+    deadline: Instant,
+) -> bool {
+    let cutoff = |seconds| deadline.min(Instant::now() + Duration::from_secs(seconds));
+    let Some(before) = snapshot_until(ipc, capture, session, "Aqua menu bar", cutoff(10))
+        .filter(|frame| frame.menu_visible)
+    else {
+        return false;
+    };
+    window.click(x, 0.013);
+    let open_deadline = cutoff(20);
+    let mut opened = None;
+    let stage = format!("{menu} menu opened");
+    while Instant::now() < open_deadline {
+        thread::sleep(Duration::from_millis(400));
+        let Some(frame) = snapshot_until(ipc, capture, session, &stage, open_deadline) else {
+            break;
+        };
+        if changed_field_pixels(&before.menu_area, &frame.menu_area) > before.menu_area.len() / 80 {
+            opened = Some(frame);
+            break;
+        }
+    }
+    window.tap(0x01); // Escape dismisses the menu without invoking a command.
+    let close_deadline = cutoff(15);
+    let Some(opened) = opened else {
+        return false;
+    };
+    let changed = changed_field_pixels(&before.menu_area, &opened.menu_area);
+    let stage = format!("{menu} menu closed");
+    while Instant::now() < close_deadline {
+        thread::sleep(Duration::from_millis(400));
+        let Some(closed) = snapshot_until(ipc, capture, session, &stage, close_deadline) else {
+            break;
+        };
+        if closed.menu_visible
+            && changed_field_pixels(&before.menu_area, &closed.menu_area) < changed / 8
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn focus_field(window: &win_input::Window) {
     window.move_to(0.49, 0.89);
     thread::sleep(Duration::from_secs(5));
@@ -841,6 +1286,7 @@ fn focus_field(window: &win_input::Window) {
 struct Snapshot {
     field: Vec<u8>,
     menu_visible: bool,
+    menu_area: Vec<u8>,
 }
 
 // On the test display the foreground application's menus occupy the top
@@ -928,6 +1374,12 @@ fn snapshot_until(
             return Some(Snapshot {
                 field,
                 menu_visible: menu_visible(&image[54..], w, h),
+                menu_area: image[54..]
+                    .chunks_exact(stride)
+                    .take(h / 3)
+                    .skip(h / 28)
+                    .flat_map(|row| row[..w / 5 * 4].iter().copied())
+                    .collect(),
             });
         }
         if Instant::now() >= deadline {

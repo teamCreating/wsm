@@ -43,6 +43,9 @@ struct Thread {
     port: u32,
     worker: Option<Worker>,
     priority: u32,
+    fixed_priority: bool,
+    precedence: i32,
+    time_constraint: [u32; 4],
     mach_wait: Option<Instant>,
     pending_signals: u32,
     signal_mask: u32,
@@ -262,7 +265,10 @@ impl DarwinProcess {
                     Some((index, source))
                 })
                 .collect();
-            let micros = deadline.saturating_duration_since(now).as_micros().min(4000) as u32;
+            let micros = deadline
+                .saturating_duration_since(now)
+                .as_micros()
+                .min(4000) as u32;
             let ready = if micros != 0 && !sources.is_empty() {
                 self.ipc
                     .wait_for_sources(sources.iter().map(|&(_, source)| source).collect(), micros)
@@ -382,7 +388,11 @@ impl DarwinProcess {
 
     pub(super) fn retry_on_source(&mut self, source: WaitSource, timeout: Option<Duration>) {
         let until = timeout.and_then(|duration| {
-            self.threads.current.mach_wait.unwrap().checked_add(duration)
+            self.threads
+                .current
+                .mach_wait
+                .unwrap()
+                .checked_add(duration)
         });
         self.retry_wait();
         self.threads.current.wait_source = Some((source, until));
@@ -625,6 +635,18 @@ impl DarwinProcess {
     }
     pub(super) fn thread_priority(&mut self, port: u32) -> Option<&mut u32> {
         self.lookup_thread(port).map(|thread| &mut thread.priority)
+    }
+    pub(super) fn thread_fixed_priority(&mut self, port: u32) -> Option<&mut bool> {
+        self.lookup_thread(port)
+            .map(|thread| &mut thread.fixed_priority)
+    }
+    pub(super) fn thread_precedence(&mut self, port: u32) -> Option<&mut i32> {
+        self.lookup_thread(port)
+            .map(|thread| &mut thread.precedence)
+    }
+    pub(super) fn thread_time_constraint(&mut self, port: u32) -> Option<&mut [u32; 4]> {
+        self.lookup_thread(port)
+            .map(|thread| &mut thread.time_constraint)
     }
     pub(super) fn hold_thread(&mut self, port: u32, suspend: bool) -> Result<(), u32> {
         let thread = self.lookup_thread(port).ok_or(4u32)?;
@@ -889,7 +911,9 @@ impl DarwinProcess {
         // applies to sibling threads that are about to retry the same waits.
         // The idle workqueue loop checks again before it can retire the CPU.
         let t = &self.threads;
-        if t.next_workq_scan.is_some_and(|deadline| Instant::now() < deadline) {
+        if t.next_workq_scan
+            .is_some_and(|deadline| Instant::now() < deadline)
+        {
             return;
         }
         if !self.watch_workq() {

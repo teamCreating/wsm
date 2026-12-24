@@ -142,6 +142,7 @@
 
 - 通过日志确认 `reims-vgpu` 参与首帧渲染。`WindowServer` 在 Windows 窗口内稳定显示 macOS 登录界面或基础桌面背景，移动鼠标时客体光标位置实时同步。
 - 上述五项集成测试逐项通过并记录结果。首帧显示与图形登录分别验收。
+- **2026-12-24 验证记录**　Windows x64 上使用本地 macOS 27.3（26C62，j313ap）固件完成全部五项 Phase 5 验收：完整系统服务集、网络配置、目录认证与 `launchctl print` 见[服务与网络实测](phase5-services.md)；图形登录通过[图形集成测试](../tests/phase5_graphics.rs)与 `reims-vgpu` / DXGI 验证，跳过首次登录设置向导后正常进入 `gui/501` Aqua 桌面，`WindowManager`、`Dock`、`ControlCenter`、`MenuBarAgent`、`SystemUIServer` 与 `Finder` 均正常拉起，顶部可见并可交互点击展开/关闭苹果菜单与 Finder 菜单栏，触发注销后销毁 `gui/501` 会话并返回新 `loginwindow` / `SecurityAgent` 登录界面。全工作区 `release` 常规测试同步通过。
 
 ---
 

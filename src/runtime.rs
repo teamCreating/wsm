@@ -151,6 +151,7 @@ pub struct DarwinProcess {
     ppid: u32,
     children: BTreeMap<u32, std::process::Child>,
     exec_pending: bool,
+    sandboxed: bool,
     rng_state: u64,
     exit_code: Option<i32>,
 }
@@ -312,6 +313,7 @@ impl DarwinProcess {
             ppid: GUEST_PPID,
             children: Default::default(),
             exec_pending: false,
+            sandboxed: false,
             rng_state: 0x8812_3456_789A_BCDE,
             exit_code: None,
         })
@@ -379,8 +381,9 @@ impl DarwinProcess {
                             }
                         }
                     }
+                    let bt = self.guest_backtrace();
                     return Err(format!(
-                        "guest memory fault at pc={pc:#x} (insn={word:#010x}) addr={:#x} write={} exec={}\n  regs:{regs}{dump}",
+                        "guest memory fault at pc={pc:#x} (insn={word:#010x}) addr={:#x} write={} exec={}\n  regs:{regs}{dump}\n  backtrace:{bt}",
                         fault.addr, fault.is_write, fault.is_exec
                     ));
                 }
@@ -401,25 +404,7 @@ impl DarwinProcess {
                         " fp={:#x} lr={:#x} sp={:#x} tpidrro={:#x}",
                         self.ctx.x[29], self.ctx.x[30], self.ctx.sp, self.ctx.tpidrro_el0
                     ));
-                    // Walk ARM64 frame pointer chain for diagnostic backtrace
-                    let mut bt = String::new();
-                    let mut fp = self.ctx.x[29];
-                    for depth in 0..16 {
-                        if fp < 0x1_0000_0000 || (fp & 7) != 0 {
-                            break;
-                        }
-                        let Some(next_fp) = self.vm.read_u64(fp) else {
-                            break;
-                        };
-                        let Some(lr) = self.vm.read_u64(fp + 8) else {
-                            break;
-                        };
-                        bt.push_str(&format!("\n    #{depth}: lr={lr:#x} (fp={fp:#x})"));
-                        if next_fp <= fp || next_fp - fp > 0x10_0000 {
-                            break;
-                        }
-                        fp = next_fp;
-                    }
+                    let bt = self.guest_backtrace();
                     // Check if x7 / stack holds a crash message
                     let x7_str = self
                         .vm
@@ -441,6 +426,25 @@ impl DarwinProcess {
                 }
             }
         }
+    }
+
+    fn guest_backtrace(&self) -> String {
+        let mut bt = String::new();
+        let mut fp = self.ctx.x[29];
+        for depth in 0..16 {
+            if !(crate::vm::GUEST_VA_MIN..crate::vm::GUEST_VA_MAX).contains(&fp) || fp & 7 != 0 {
+                break;
+            }
+            let (Some(next_fp), Some(lr)) = (self.vm.read_u64(fp), self.vm.read_u64(fp + 8)) else {
+                break;
+            };
+            bt.push_str(&format!("\n    #{depth}: lr={lr:#x} (fp={fp:#x})"));
+            if next_fp <= fp || next_fp - fp > 0x10_0000 {
+                break;
+            }
+            fp = next_fp;
+        }
+        bt
     }
 
     fn update_commpage_on_svc(&mut self) {
@@ -1257,7 +1261,10 @@ impl DarwinProcess {
             381 => {
                 let policy = self.vm.read_cstring(a0, 128).unwrap_or_default();
                 let call = a1 as i32;
-                if policy == "Sandbox" && call == 2 {
+                if policy == "Sandbox" && call == 0 {
+                    self.sandboxed = true;
+                    self.set_bsd_ok(0);
+                } else if policy == "Sandbox" && call == 2 {
                     self.sandbox_check(a2);
                 } else if policy == "Sandbox" && call == 5 {
                     // SYSCALL_EXTENSION_ISSUE: write a non-empty token to args.out_token (+0x20).

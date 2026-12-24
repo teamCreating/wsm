@@ -27,6 +27,7 @@ struct Start {
     argv: Vec<String>,
     env: Vec<String>,
     descriptors: BTreeMap<i32, (FdSnapshot, Option<usize>)>,
+    sandboxed: bool,
     trace: bool,
     trace_exec: bool,
 }
@@ -47,6 +48,7 @@ pub fn run_child() -> Result<i32, String> {
         start.trace,
     )?;
     child.trace_exec = start.trace_exec;
+    child.sandboxed = start.sandboxed;
     child.nice = start.nice;
     child.umask = start.umask;
     child.io_policy = start.io_policy;
@@ -162,6 +164,33 @@ impl DarwinProcess {
             }
         }
         Ok(actions)
+    }
+
+    fn spawn_requests_sandbox(&self, desc: u64) -> bool {
+        if desc == 0 {
+            return false;
+        }
+        let (Some(size), Some(ptr)) = (self.vm.read_u64(desc + 48), self.vm.read_u64(desc + 56))
+        else {
+            return false;
+        };
+        if size < 8 || ptr == 0 {
+            return false;
+        }
+        let Some(count) = self.vm.read_u32(ptr + 4).map(u64::from) else {
+            return false;
+        };
+        // struct _ps_mac_policy_extension { char policyname[128]; uint64_t datalen; uint64_t datap; }
+        let stride = 0x90u64;
+        if count == 0 || count > 64 || 8 + count * stride > size {
+            return false;
+        }
+        (0..count).any(|i| {
+            self.vm
+                .read_cstring(ptr + 8 + i * stride, 128)
+                .as_deref()
+                == Some("Sandbox")
+        })
     }
 
     fn file_actions(
@@ -307,6 +336,7 @@ impl DarwinProcess {
         }
         let ports = self.port_actions(desc)?;
         let flags = self.file_actions(desc, &mut cwd, &mut fds)?;
+        let sandboxed = self.sandboxed || self.spawn_requests_sandbox(desc);
         fds.retain(|_, entry| !entry.cloexec && !matches!(entry.kind, FdKind::Kqueue(_)));
         let stat = self.vfs.stat(&cwd, &program, true)?;
         if crate::vfs::vault_root(&cwd).is_some()
@@ -351,6 +381,7 @@ impl DarwinProcess {
             self.vm = vm;
             self.loaded = loaded;
             self.cwd = cwd;
+            self.sandboxed = sandboxed;
             for old in std::mem::replace(&mut self.fds, fds).values() {
                 self.release_watch(old);
             }
@@ -389,6 +420,7 @@ impl DarwinProcess {
             argv,
             env,
             descriptors,
+            sandboxed,
             trace: self.trace_syscalls,
             trace_exec: self.trace_exec,
         };

@@ -357,14 +357,24 @@ impl DarwinProcess {
 
     // sandbox_check returns its decision through a separate result pointer.
     // File write checks on read-only System must agree with open and access.
+    // A NULL operation queries whether the target process is sandboxed at all.
     pub(super) fn sandbox_check(&mut self, args: u64) {
         if args.checked_add(40).is_none() {
             return self.set_bsd_err(EFAULT);
         }
-        let op = self
-            .vm
-            .read_u64(args + 16)
-            .and_then(|ptr| self.vm.read_cstring(ptr, 128));
+        let Some(op_ptr) = self.vm.read_u64(args + 16) else {
+            return self.set_bsd_err(EFAULT);
+        };
+        if op_ptr == 0 {
+            let Some(out) = self.vm.read_u64(args) else {
+                return self.set_bsd_err(EFAULT);
+            };
+            if out != 0 && !self.vm.write_u64(out, u64::from(self.sandboxed)) {
+                return self.set_bsd_err(EFAULT);
+            }
+            return self.set_bsd_ok(0);
+        }
+        let op = self.vm.read_cstring(op_ptr, 128);
         if op.as_deref() == Some("file-write-data") {
             let denied = match self.vm.read_u64(args + 24) {
                 Some(1) => {

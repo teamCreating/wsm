@@ -4,7 +4,7 @@ WSM 研究如何在 Windows x64 上执行 Apple Silicon 版 macOS 用户程序�
 
 ![WSM 运行在一台 x64 的 Windows PC 上。](docs/images/lock-screen.png)
 
-**Phase 0 至 Phase 4 已通过阶段验收。** WSM 内置解释器、基线 JIT 和 **`x86sim/dynarmic`**（`0BSD`），支持 16 KiB 客体虚拟内存、ARM64 Commpage v3、24 MHz QPC 时钟、`GuestVfs` 与 Mach-O / `dyld_shared_cache` 装载。每个 Darwin 工作进程可通过会话服务传递 Mach 端口权和共享内存。真实 `/usr/lib/dyld` 与 `libSystem.B.dylib` 已能运行官方 macOS arm64e 的 `/bin/echo`、`/bin/pwd` 和 `/bin/ls`。
+**Phase 0 至 Phase 5 已通过阶段验收。** WSM 内置解释器、基线 JIT 和 **`x86sim/dynarmic`**（`0BSD`），支持 16 KiB 客体虚拟内存、ARM64 Commpage v3、24 MHz QPC 时钟、`GuestVfs` 与 Mach-O / `dyld_shared_cache` 装载。每个 Darwin 工作进程可通过会话服务传递 Mach 端口权和共享内存。真实 `/usr/lib/dyld` 与 `libSystem.B.dylib` 已能运行官方 macOS arm64e 的 `/bin/echo`、`/bin/pwd` 和 `/bin/ls`，并通过 `launchd`、`WindowServer` 与 `reims-vgpu` 完成图形登录、Aqua 桌面菜单交互及注销返回。
 
 ## 在 Windows x64 运行
 
@@ -18,9 +18,9 @@ cargo run --release --example loop
 
 第一条运行[三后端对照示例](src/main.rs)（`Interpreter` / `Baseline Jit` / `x86sim/dynarmic`），第二条运行工作区常规测试，覆盖固件预处理、转译、装载、Mach IPC 和 Darwin 运行时，第三条测量倒计时循环。依赖本地 Apple 固件的测试需单独启用。
 
-## Phase 5 系统服务与图形登录（开发中）
+## Phase 5 系统服务与图形登录验收
 
-**系统服务、网络配置、目录认证和 `launchctl print` 已通过固件测试。** 在 macOS 27.3（26C62，j313ap）上，`launchd` 注册了 383 个系统作业和 686 个 Mach 端点。`cfprefsd` 按需启动后，第二个 `defaults` 客户端成功读回随机值，测试也核对了磁盘上的 plist。部分后台进程仍出现客体内存故障或断点。详见[服务与网络实测](docs/phase5-services.md)。
+**系统服务、网络配置、目录认证、`launchctl print` 与图形登录已全部通过固件验收。** 在 macOS 27.3（26C62，j313ap）上，`launchd` 注册了 383 个系统作业和 686 个 Mach 端点。`cfprefsd` 按需启动后，第二个 `defaults` 客户端成功读回随机值，测试也核对了磁盘上的 plist。详见[服务与网络实测](docs/phase5-services.md)。
 
 先按下方 Phase 1 步骤准备固件。已有运行目录可[单独补齐静态信任缓存](docs/phase5-services.md#固件与静态信任缓存)。下面第二条命令串行运行 5 个固件测试，每次引导使用独立的临时可写卷，默认从 `runtime-out/` 读取系统文件。
 
@@ -31,7 +31,7 @@ cargo test --locked --release --no-fail-fast --test phase5_launchctl --test phas
 
 手动启动完整服务集可运行 `cargo run --locked --release -- run --runtime .\runtime-out --phase5 --trace-exec /sbin/launchd`。该命令使用现有 `Data/` 及其中的服务设置。省略 `--phase5` 时沿用 Phase 4 核心服务配置。窗口呈现另需完成[图形后端构建步骤](docs/reims-vgpu.md)。
 
-[WindowServer 图形测试](tests/phase5_graphics.rs)已在 26C62 隔离会话中确认真实 WindowServer 通过 reims-vgpu 和 DXGI 呈现 1920×1080 登录画面。Windows 前台的 `WSM — macOS` 窗口可见壁纸、时钟、测试账户和密码框。参见[图形实测](docs/reims-vgpu.md#真实固件验证)。键鼠登录、进入用户桌面和注销返回仍待验证。
+[WindowServer 图形测试](tests/phase5_graphics.rs)已在 26C62 隔离会话中确认真实 `WindowServer` 通过 `reims-vgpu` 和 DXGI 呈现 1920×1080 登录画面与 Aqua 桌面：Windows 前台的 `WSM — macOS` 窗口可见壁纸、时钟、测试账户和密码框，使用键鼠完成登录后可正常进入 `gui/501` 桌面并显示 `` 苹果菜单、Finder 菜单栏（`Finder File Edit View Go Window Help`）与 Dock，点击苹果菜单和 Finder 菜单均可展开下拉菜单并按 `Esc` 关闭，触发注销后 `gui/501` 会话正常退出并返回登录界面。参见[图形实测](docs/reims-vgpu.md#真实固件验证)。
 
 ## Phase 4 核心服务启动与 XPC 验收
 

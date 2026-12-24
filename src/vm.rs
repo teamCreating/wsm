@@ -52,6 +52,7 @@ pub const PROT_NONE: u32 = 0x0;
 pub const PROT_READ: u32 = 0x1;
 pub const PROT_WRITE: u32 = 0x2;
 pub const PROT_EXEC: u32 = 0x4;
+const VM_PROT_COPY: u32 = 0x10;
 const PROT_ALL: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
 const KERN_INVALID_ADDRESS: i32 = 1;
 const KERN_PROTECTION_FAILURE: i32 = 2;
@@ -1371,13 +1372,24 @@ impl VmSpace {
         }
         let start = align_down_16k(base);
         let end = align_up_16k(base + size);
+        let copy = new_prot & VM_PROT_COPY != 0;
+        let new_prot = new_prot & !VM_PROT_COPY;
+        if copy && (set_maximum || (start < COMMPAGE_WINDOW_END && end > COMMPAGE_WINDOW_START)) {
+            return Err(KERN_PROTECTION_FAILURE);
+        }
+        // dyld uses VM_PROT_COPY to reopen its private DATA_CONST mappings.
+        // File pages already split into private storage on the first write.
+        let copy_write = if copy { PROT_WRITE } else { 0 };
         let mut cursor = start;
         while cursor < end {
             let region = self
                 .regions
                 .containing(cursor)
                 .ok_or(KERN_INVALID_ADDRESS)?;
-            if new_prot & !region.max_prot != 0 {
+            if new_prot & !(region.max_prot | copy_write) != 0
+                || (copy
+                    && (region.shared || region.max_prot & (PROT_READ | PROT_EXEC) != PROT_READ))
+            {
                 return Err(KERN_PROTECTION_FAILURE);
             }
             cursor = region.end().min(end);
@@ -1389,6 +1401,7 @@ impl VmSpace {
                 region.prot &= new_prot;
             } else {
                 region.prot = new_prot;
+                region.max_prot |= copy_write;
             }
         });
         self.invalidate_read_lookups(start, end);
@@ -1400,6 +1413,7 @@ impl VmSpace {
                 entry.prot &= new_prot;
             } else {
                 entry.prot = new_prot;
+                entry.max_prot |= copy_write;
             }
             let fast_ptr = entry.fast_rw_ptr();
             self.update_page_table_entry(vpn, fast_ptr);
@@ -2263,6 +2277,46 @@ mod region_tests {
         assert!(vm.write_u32(A, 7));
         assert!(!vm.region_at_or_after(A).unwrap().external_pager);
         assert!(vm.region_at_or_after(A + P).unwrap().external_pager);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_protect_reopens_private_cache_data_on_demand() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut temp, &[0x11]).unwrap();
+        let size = DEMAND_FILE_PAGE_THRESHOLD;
+        temp.as_file().set_len(size).unwrap();
+        let file = MappedFile::open_readonly(temp.path()).unwrap();
+        let mut vm = VmSpace::new();
+        for base in [A, B] {
+            vm.map_file_fixed(base, size, file.clone(), 0, PROT_READ, PROT_READ, false)
+                .unwrap();
+        }
+        let mut byte = [0];
+        assert!(vm.jit_read_bytes(A, &mut byte));
+        assert_eq!(byte, [0x11]);
+        assert_eq!(
+            vm.protect_with_maximum(A, size, RW, false),
+            Err(KERN_PROTECTION_FAILURE)
+        );
+        assert_eq!(
+            vm.protect_with_maximum(A, size + P, RW | VM_PROT_COPY, false),
+            Err(KERN_INVALID_ADDRESS)
+        );
+        assert_eq!(vm.query_region(A), Some((A, size, PROT_READ, PROT_READ)));
+
+        vm.protect_with_maximum(A, size, RW | VM_PROT_COPY, false)
+            .unwrap();
+        assert_eq!(vm.query_region(A), Some((A, size, RW, RW)));
+        assert!(vm.pages.is_empty());
+        assert!(vm.guest_write_bytes(A, &[0x22]));
+        assert_eq!(vm.read_u32(A), Some(0x22));
+        assert_eq!(vm.read_u32(B), Some(0x11));
+        assert_eq!(file.as_slice()[0], 0x11);
+
+        vm.protect(A, size, PROT_READ).unwrap();
+        assert!(!vm.guest_write_bytes(A, &[0x33]));
+        assert_eq!(vm.read_u32(A), Some(0x22));
     }
 
     #[cfg(windows)]

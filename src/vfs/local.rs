@@ -46,6 +46,7 @@ impl GuestVfs {
             0 => ("root", "/var/root"),
             88 => ("_windowserver", "/var/empty"),
             92 => ("_securityagent", "/var/db/securityagent"),
+            200 => ("_softwareupdate", "/var/db/softwareupdate"),
             282 => ("_trustd", "/var/empty"),
             501.. => {
                 // Only consider existing local homes. A login should never create
@@ -109,6 +110,12 @@ impl GuestVfs {
             || canonical.starts_with("/private/var/db/securityagent/")
         {
             let user = self.installed_user(92)?;
+            return Some((user.uid, user.gid));
+        }
+        if canonical == "/private/var/db/softwareupdate"
+            || canonical.starts_with("/private/var/db/softwareupdate/")
+        {
+            let user = self.installed_user(200)?;
             return Some((user.uid, user.gid));
         }
         if let Some(path) = canonical.strip_prefix("/private/var/folders/") {

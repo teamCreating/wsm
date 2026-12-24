@@ -270,6 +270,71 @@ fn mig_semaphore_create_and_destroy_share_the_fast_trap_namespace() {
 }
 
 #[test]
+fn thread_extended_policy_roundtrips_and_preserves_the_default() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let msg = p.loaded.initial_sp - 512;
+    let thread = wsm::runtime::MACH_PORT_THREAD_SELF;
+    let reply = trap(&mut p, -26, &[]) as u32;
+    for (id, arg, timeshare, is_default) in [
+        (3618, 0, 1, 1),
+        (3617, 0, 0, 0),
+        (3618, 0, 0, 0),
+        (3618, 1, 1, 1),
+    ] {
+        let request = [0x1513u32, 44, thread, reply, 0, id, 0, 1, 1, 1, arg];
+        let bytes: Vec<_> = request.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(p.vm.guest_write_bytes(msg, &bytes));
+        let args = [msg, 3, 44, 116, reply as u64, 0, 0];
+        assert_eq!(trap(&mut p, -31, &args), 0);
+        assert_eq!(p.vm.read_u32(msg + 20), Some(id + 100));
+        assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+        if id == 3618 {
+            assert_eq!(p.vm.read_u32(msg + 4), Some(48));
+            assert_eq!(p.vm.read_u32(msg + 36), Some(1));
+            assert_eq!(p.vm.read_u32(msg + 40), Some(timeshare));
+            assert_eq!(p.vm.read_u32(msg + 44), Some(is_default));
+        }
+    }
+    // THREAD_PRECEDENCE_POLICY (flavor 3, 1 word, 44-byte request)
+    let set_prec = [0x1513u32, 44, thread, reply, 0, 3617, 0, 1, 3, 1, 0x3d];
+    let bytes: Vec<_> = set_prec.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(p.vm.guest_write_bytes(msg, &bytes));
+    assert_eq!(trap(&mut p, -31, &[msg, 3, 44, 116, reply as u64, 0, 0]), 0);
+    assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+
+    let get_prec = [0x1513u32, 44, thread, reply, 0, 3618, 0, 1, 3, 1, 0];
+    let bytes: Vec<_> = get_prec.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(p.vm.guest_write_bytes(msg, &bytes));
+    assert_eq!(trap(&mut p, -31, &[msg, 3, 44, 116, reply as u64, 0, 0]), 0);
+    assert_eq!(p.vm.read_u32(msg + 4), Some(48));
+    assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+    assert_eq!(p.vm.read_u32(msg + 36), Some(1));
+    assert_eq!(p.vm.read_u32(msg + 40), Some(0x3d));
+    assert_eq!(p.vm.read_u32(msg + 44), Some(0));
+
+    // THREAD_TIME_CONSTRAINT_POLICY (flavor 2, 4 words, 56-byte request)
+    let set_tc = [
+        0x1513u32, 56, thread, reply, 0, 3617, 0, 1, 2, 4, 100, 20, 40, 1,
+    ];
+    let bytes: Vec<_> = set_tc.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(p.vm.guest_write_bytes(msg, &bytes));
+    assert_eq!(trap(&mut p, -31, &[msg, 3, 56, 116, reply as u64, 0, 0]), 0);
+    assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+
+    let get_tc = [0x1513u32, 44, thread, reply, 0, 3618, 0, 1, 2, 4, 0];
+    let bytes: Vec<_> = get_tc.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(p.vm.guest_write_bytes(msg, &bytes));
+    assert_eq!(trap(&mut p, -31, &[msg, 3, 44, 116, reply as u64, 0, 0]), 0);
+    assert_eq!(p.vm.read_u32(msg + 4), Some(60));
+    assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+    assert_eq!(p.vm.read_u32(msg + 36), Some(4));
+    assert_eq!(p.vm.read_u32(msg + 40), Some(100));
+    assert_eq!(p.vm.read_u32(msg + 52), Some(1));
+    assert_eq!(p.vm.read_u32(msg + 56), Some(0));
+}
+
+#[test]
 fn mig_remap_alias_and_private_copy() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();
