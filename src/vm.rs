@@ -649,6 +649,8 @@ pub struct VmSpace {
     page_table: PageTable,
     /// Optional dirty-code invalidation ranges accumulated for Dynarmic `InvalidateCacheRange`.
     pending_icache_invalidations: Vec<(u64, u64)>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) instruction_pointer_keys: Option<crate::dynarmic::InstructionPointerKeys>,
     pub last_fault: Option<VmFault>,
     next_default_hint: u64,
     next_heap_hint: u64,
@@ -682,6 +684,8 @@ impl VmSpace {
             guards: Vec::new(),
             page_table: PageTable::new(),
             pending_icache_invalidations: Vec::new(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            instruction_pointer_keys: None,
             last_fault: None,
             next_default_hint: DEFAULT_ALLOC_START,
             next_heap_hint: HEAP_ALLOC_START,

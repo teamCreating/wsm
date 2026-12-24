@@ -26,6 +26,7 @@ typedef struct WsmDynarmicCallbacks {
     void (*memory_write_128)(void* user_data, uint64_t vaddr, uint64_t lo, uint64_t hi);
 
     void (*call_svc)(void* user_data, uint32_t swi);
+    uint64_t (*pointer_auth)(void* user_data, uint64_t pointer, uint64_t modifier, uint32_t operation);
     void (*exception_raised)(void* user_data, uint64_t pc, uint32_t exception_code);
     void (*ic_operation)(void* user_data, uint32_t op, uint64_t vaddr);
     uint64_t (*get_cntpct)(void* user_data);

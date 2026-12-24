@@ -110,6 +110,13 @@ public:
         }
     }
 
+    std::uint64_t PointerAuth(std::uint64_t pointer, std::uint64_t modifier, Dynarmic::A64::PointerAuthOperation operation) override {
+        if (!cb_.pointer_auth) {
+            return Dynarmic::A64::PointerAuthFailure;
+        }
+        return cb_.pointer_auth(cb_.user_data, pointer, modifier, static_cast<std::uint32_t>(operation));
+    }
+
     void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception exception) override {
         if (cb_.exception_raised) {
             cb_.exception_raised(cb_.user_data, pc, static_cast<uint32_t>(exception));
@@ -209,6 +216,7 @@ WsmDynarmicJit* wsm_dynarmic_create(const WsmDynarmicConfig* config) {
     uc.ctr_el0 = 0x8444C004;
     uc.cntfrq_el0 = config->cntfrq_el0 ? config->cntfrq_el0 : 24'000'000ULL;
     uc.wall_clock_cntpct = true;
+    uc.enable_pointer_authentication = config->callbacks.pointer_auth != nullptr;
     // GetTicksRemaining bounds a guest scheduling quantum, including code
     // that never executes a syscall (for instance a spin lock).
     uc.enable_cycle_counting = true;

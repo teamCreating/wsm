@@ -78,6 +78,51 @@ fn dynarmic_fcmgt_fp16_respects_active_lanes_fpcr_and_fpsr() {
 }
 
 #[test]
+fn authenticated_return_checks_the_signed_link_register() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            SVC_80,
+            0xd503_237f, // pacibsp
+            0xd65f_0fff, // retab
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: text + 4,
+        sp: wsm::vm::MAIN_STACK_TOP,
+        ..Default::default()
+    };
+    ctx.x[30] = text;
+    let step = cpu.step_one(&mut vm, &clock, &mut ctx);
+    assert!(matches!(step, StepExit::Halted { .. }), "{step:?}");
+    assert_eq!(ctx.pc, text + 8);
+    assert_ne!(ctx.x[30], text);
+
+    let mut invalid = ctx.clone();
+    invalid.x[30] ^= wsm::vm::GUEST_VA_MAX;
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut invalid),
+        StepExit::UndefinedInsn {
+            pc: text + 8,
+            code: wsm_dynarmic_sys::EXC_POINTER_AUTHENTICATION_FAILURE,
+        }
+    );
+    assert_eq!(invalid.pc, text + 8);
+
+    drop(cpu);
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::Svc(0x80)
+    );
+}
+
+#[test]
 fn dynarmic_reads_and_writes_reserved_device_pages() {
     use wsm::vm::{AlignedPage16K, PROT_NONE};
     let mut vm = VmSpace::new();

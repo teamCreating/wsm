@@ -2,10 +2,74 @@
 
 use std::ffi::c_void;
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use wsm_dynarmic_sys as ffi;
 
 use crate::commpage::{APPLE_TIMEBASE_HZ, COMM_PAGE_APPROX_TIME_OFF, COMMPAGE_RW_BASE, HostClock};
-use crate::vm::{VmFault, VmSpace};
+use crate::vm::{GUEST_VA_MAX, VmFault, VmSpace};
+
+type PointerMac = Hmac<Sha256>;
+const USER_ADDRESS_MASK: u64 = GUEST_VA_MAX - 1;
+const PAC_SHIFT: u32 = GUEST_VA_MAX.trailing_zeros();
+const PAC_MASK: u64 = (1u64 << 55) - GUEST_VA_MAX;
+
+/// Instruction keys live with the guest address space across CPU recreation.
+pub(crate) struct InstructionPointerKeys {
+    key_a: PointerMac,
+    key_b: PointerMac,
+}
+
+impl InstructionPointerKeys {
+    fn new() -> Result<Self, getrandom::Error> {
+        fn new_key() -> Result<PointerMac, getrandom::Error> {
+            let mut secret = [0u8; 32];
+            getrandom::fill(&mut secret)?;
+            let mut key = PointerMac::new_from_slice(&secret).expect("HMAC accepts a 32-byte key");
+            key.update(b"WSM arm64e instruction pointer\0");
+            Ok(key)
+        }
+
+        Ok(Self {
+            key_a: new_key()?,
+            key_b: new_key()?,
+        })
+    }
+
+    fn apply(&self, pointer: u64, modifier: u64, operation: u32) -> Option<u64> {
+        let (key, authenticate) = match operation {
+            0 => (&self.key_a, false),
+            1 => (&self.key_b, false),
+            2 => (&self.key_a, true),
+            3 => (&self.key_b, true),
+            _ => return None,
+        };
+        let address = pointer & USER_ADDRESS_MASK;
+        let valid_bits = if authenticate {
+            USER_ADDRESS_MASK | PAC_MASK
+        } else {
+            USER_ADDRESS_MASK
+        };
+        if pointer & !valid_bits != 0 {
+            return None;
+        }
+
+        // Arm allows an implementation-defined pointer MAC. WSM uses
+        // HMAC-SHA-256 with separate keys and binds it to the modifier.
+        let mut mac = key.clone();
+        mac.update(&address.to_le_bytes());
+        mac.update(&modifier.to_le_bytes());
+        let digest = mac.finalize().into_bytes();
+        let value = u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 digest prefix"));
+        let tag = (value % (PAC_MASK >> PAC_SHIFT) + 1) << PAC_SHIFT;
+        let signed = address | tag;
+        if authenticate {
+            return bool::from(signed.ct_eq(&pointer)).then_some(address);
+        }
+        Some(signed)
+    }
+}
 
 /// Complete EL0 AArch64/arm64e thread register state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +137,12 @@ impl DynarmicCpu {
         clock: &HostClock,
         interpret_threshold: usize,
     ) -> Result<Self, String> {
+        if vm.instruction_pointer_keys.is_none() {
+            vm.instruction_pointer_keys = Some(
+                InstructionPointerKeys::new()
+                    .map_err(|error| format!("initialize guest instruction keys: {error}"))?,
+            );
+        }
         let mut tpidr_el0 = Box::new(0u64);
         let tpidrro_el0 = Box::new(0u64);
 
@@ -99,6 +169,7 @@ impl DynarmicCpu {
                 memory_write_64: cb_memory_write_64,
                 memory_write_128: cb_memory_write_128,
                 call_svc: Some(cb_call_svc),
+                pointer_auth: Some(cb_pointer_auth),
                 exception_raised: Some(cb_exception_raised),
                 ic_operation: Some(cb_ic_operation),
                 get_cntpct: Some(cb_get_cntpct),
@@ -486,6 +557,20 @@ unsafe extern "C" fn cb_call_svc(user_data: *mut c_void, swi: u32) {
     unsafe {
         ffi::wsm_dynarmic_halt(b.jit, ffi::HALT_USER_DEFINED_1);
     }
+}
+
+unsafe extern "C" fn cb_pointer_auth(
+    user_data: *mut c_void,
+    pointer: u64,
+    modifier: u64,
+    operation: u32,
+) -> u64 {
+    let b = unsafe { bridge_mut(user_data) };
+    let vm = unsafe { &*b.vm };
+    vm.instruction_pointer_keys
+        .as_ref()
+        .and_then(|keys| keys.apply(pointer, modifier, operation))
+        .unwrap_or(ffi::POINTER_AUTH_FAILURE)
 }
 
 unsafe extern "C" fn cb_exception_raised(user_data: *mut c_void, pc: u64, code: u32) {

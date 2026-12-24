@@ -1098,11 +1098,13 @@ name = "wsm"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
+ "hmac",
  "iced-x86",
  "plist",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "windows-sys",
  "wsm-display",

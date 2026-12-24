@@ -105,6 +105,24 @@ add_library(wsm_dynarmic_bridge STATIC
     cpp/wsm_dynarmic.cpp
 )
 target_link_libraries(wsm_dynarmic_bridge PRIVATE dynarmic Boost::headers)
+
+# Keep ABI changes coherent even on MSVC installations where Ninja misses
+# dependencies from localized /showIncludes output.
+set(WSM_DYNARMIC_ABI_FILES
+    "${DYNARMIC_ROOT}/src/dynarmic/interface/A64/config.h"
+    "${DYNARMIC_ROOT}/src/dynarmic/ir/opcodes.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cpp/wsm_dynarmic.h"
+)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${WSM_DYNARMIC_ABI_FILES})
+set(abi_hashes "")
+foreach(abi_file IN LISTS WSM_DYNARMIC_ABI_FILES)
+    file(SHA256 "${abi_file}" abi_hash)
+    string(APPEND abi_hashes "${abi_hash}")
+endforeach()
+string(SHA256 dynarmic_abi_hash "${abi_hashes}")
+target_compile_definitions(dynarmic PRIVATE "WSM_DYNARMIC_ABI_HASH=${dynarmic_abi_hash}")
+target_compile_definitions(wsm_dynarmic_bridge PRIVATE "WSM_DYNARMIC_ABI_HASH=${dynarmic_abi_hash}")
+
 target_include_directories(wsm_dynarmic_bridge PRIVATE
     "${DYNARMIC_ROOT}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpp"
