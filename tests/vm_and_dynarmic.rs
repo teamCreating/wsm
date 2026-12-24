@@ -179,6 +179,8 @@ fn authenticated_load_verifies_the_data_pointer() {
             0xdac1_1a30, // autda x16, x17
             0xdac1_2be0, // pacdza x0
             0xf820_2406, // ldraa x6, [x0, #16]
+            0xdac1_0a30, // pacda x16, x17
+            0xdac1_47f0, // xpacd x16
             SVC_80,
         ],
     );
@@ -318,22 +320,25 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
     vm.write_u64(data_base + 16, 0xDEAD_BEEF_CAFE_BABE);
 
     // Main code at code_base:
-    let main_words: [u32; 21] = [
-        // 1. PACIASP / AUTIASP (arm64e hints -> NOP in canonical mode)
+    let main_words = [
+        // 1. Sign and authenticate LR using the same stack modifier.
         0xD503_233F, // paciasp
         0xD503_23BF, // autiasp
-        // 2. XPACI X10 (strip top 16 bits of X10)
+        // 2. XPACI X10 returns the canonical instruction address.
         0xDAC1_43EA, // xpaci x10
         // 3. PACGA X11, X12, X13
         0x9ACD_318B, // pacga x11, x12, x13
+        0x9ACD_3197, // pacga x23, x12, x13
         // 4. LSE CASAL X1, X2, [X0] (expected X1=100, desired X2=250 at [data_base])
         0xC8E1_FC02, // casal x1, x2, [x0]
         // 5. LSE LDADDAL X3, X4, [X0] (add X3=5 -> returns old 250 in X4, mem becomes 255)
         0xF8E3_0004, // ldaddal x3, x4, [x0]
         // 6. ARMv8.3 LDAPR X5, [X0] (load-acquire RCpc -> 255)
         0xF8BF_C005, // ldapr x5, [x0]
-        // 7. LDRAA X6, [X0, #16] (S=0, imm9=2, W=0, Rn=0, Rt=6 -> loads 0xDEAD_BEEF_CAFE_BABE)
-        0xF820_2406, // ldraa x6, [x0, #16]
+        // 7. Authenticate the signed data address and read the doubleword.
+        0xAA00_03F2, // mov x18, x0
+        0xDAC1_2BF2, // pacdza x18
+        0xF820_2646, // ldraa x6, [x18, #16]
         // 8. Inline MRS X7, TPIDRRO_EL0 and MRS X8, TPIDR_EL0
         0xD53B_D067, // mrs x7, tpidrro_el0
         0xD53B_D048, // mrs x8, tpidr_el0
@@ -346,6 +351,7 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
         // Capture NZCV in X16 via MRS X16, NZCV
         0xD53B_4210, // mrs x16, nzcv
         // 12. BLRAA X19, X20 (call func_addr which does RETAA)
+        0xDAC1_0293, // pacia x19, x20
         0xD73F_0A74, // blraa x19, x20
         // 13. SVC #0x80 to finish
         SVC_80,
@@ -356,8 +362,9 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
         0xD503_201F,
     ];
 
-    // Callee at func_addr (+0x100): movz x21, #0x1234; retaa
-    let callee_words: [u32; 2] = [
+    // The callee signs its incoming return address before returning.
+    let callee_words: [u32; 3] = [
+        0xD503_233F, // paciasp
         0xD282_4695, // movz x21, #0x1234
         0xD65F_0BFF, // retaa
     ];
@@ -397,9 +404,9 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
     let exit = cpu.run_until_event(&mut vm, &clock, &mut ctx);
     assert_eq!(exit, StepExit::Svc(0x80));
 
-    assert_eq!(ctx.x[10], 0x0000_0001_0004_0000, "XPACI strips top 16 bits");
+    assert_eq!(ctx.x[10], 0x0000_0001_0004_0000, "XPACI strips the code PAC");
     assert_eq!(ctx.x[11] & 0xFFFF_FFFF, 0, "PACGA clears low 32 bits");
-    assert_ne!(ctx.x[11] >> 32, 0, "PACGA writes 32-bit hash in high half");
+    assert_eq!(ctx.x[11], ctx.x[23], "PACGA reproduces the keyed code");
     assert_eq!(ctx.x[1], 100, "CASAL returns old value 100");
     assert_eq!(ctx.x[4], 250, "LDADDAL returns old value 250");
     assert_eq!(ctx.x[5], 255, "LDAPR reads updated value 255");

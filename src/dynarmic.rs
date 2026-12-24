@@ -20,6 +20,7 @@ const DATA_TOP_BYTE_MASK: u64 = 0xff << 56;
 pub(crate) struct GuestPointerKeys {
     instructions: [PointerMac; 2],
     data: [PointerMac; 2],
+    generic: PointerMac,
 }
 
 impl GuestPointerKeys {
@@ -35,10 +36,21 @@ impl GuestPointerKeys {
         Ok(Self {
             instructions: [new_key()?, new_key()?],
             data: [new_key()?, new_key()?],
+            generic: new_key()?,
         })
     }
 
     fn apply(&self, pointer: u64, modifier: u64, operation: u32) -> Option<u64> {
+        match operation {
+            8 => return Some(pointer & USER_ADDRESS_MASK),
+            9 => return Some(pointer & (USER_ADDRESS_MASK | DATA_TOP_BYTE_MASK)),
+            10 => {
+                let code = Self::digest(&self.generic, pointer, modifier);
+                return Some(code & 0xffff_ffff_0000_0000);
+            }
+            _ => {}
+        }
+
         let key_index = (operation & 1) as usize;
         let (key, address_mask) = match operation {
             0..=3 => (&self.instructions[key_index], USER_ADDRESS_MASK),
@@ -61,17 +73,21 @@ impl GuestPointerKeys {
 
         // Arm allows an implementation-defined pointer MAC. WSM uses
         // HMAC-SHA-256 with separate keys and binds it to the modifier.
-        let mut mac = key.clone();
-        mac.update(&address.to_le_bytes());
-        mac.update(&modifier.to_le_bytes());
-        let digest = mac.finalize().into_bytes();
-        let value = u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 digest prefix"));
+        let value = Self::digest(key, address, modifier);
         let tag = (value % (PAC_MASK >> PAC_SHIFT) + 1) << PAC_SHIFT;
         let signed = address | tag;
         if authenticate {
             return bool::from(signed.ct_eq(&pointer)).then_some(address);
         }
         Some(signed)
+    }
+
+    fn digest(key: &PointerMac, value: u64, modifier: u64) -> u64 {
+        let mut mac = key.clone();
+        mac.update(&value.to_le_bytes());
+        mac.update(&modifier.to_le_bytes());
+        let digest = mac.finalize().into_bytes();
+        u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 digest prefix"))
     }
 }
 
