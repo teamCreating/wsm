@@ -14,42 +14,46 @@ type PointerMac = Hmac<Sha256>;
 const USER_ADDRESS_MASK: u64 = GUEST_VA_MAX - 1;
 const PAC_SHIFT: u32 = GUEST_VA_MAX.trailing_zeros();
 const PAC_MASK: u64 = (1u64 << 55) - GUEST_VA_MAX;
+const DATA_TOP_BYTE_MASK: u64 = 0xff << 56;
 
-/// Instruction keys live with the guest address space across CPU recreation.
-pub(crate) struct InstructionPointerKeys {
-    key_a: PointerMac,
-    key_b: PointerMac,
+/// Pointer keys live with the guest address space across CPU recreation.
+pub(crate) struct GuestPointerKeys {
+    instructions: [PointerMac; 2],
+    data: [PointerMac; 2],
 }
 
-impl InstructionPointerKeys {
+impl GuestPointerKeys {
     fn new() -> Result<Self, getrandom::Error> {
         fn new_key() -> Result<PointerMac, getrandom::Error> {
             let mut secret = [0u8; 32];
             getrandom::fill(&mut secret)?;
             let mut key = PointerMac::new_from_slice(&secret).expect("HMAC accepts a 32-byte key");
-            key.update(b"WSM arm64e instruction pointer\0");
+            key.update(b"WSM arm64e pointer\0");
             Ok(key)
         }
 
         Ok(Self {
-            key_a: new_key()?,
-            key_b: new_key()?,
+            instructions: [new_key()?, new_key()?],
+            data: [new_key()?, new_key()?],
         })
     }
 
     fn apply(&self, pointer: u64, modifier: u64, operation: u32) -> Option<u64> {
-        let (key, authenticate) = match operation {
-            0 => (&self.key_a, false),
-            1 => (&self.key_b, false),
-            2 => (&self.key_a, true),
-            3 => (&self.key_b, true),
+        let key_index = (operation & 1) as usize;
+        let (key, address_mask) = match operation {
+            0..=3 => (&self.instructions[key_index], USER_ADDRESS_MASK),
+            4..=7 => (
+                &self.data[key_index],
+                USER_ADDRESS_MASK | DATA_TOP_BYTE_MASK,
+            ),
             _ => return None,
         };
-        let address = pointer & USER_ADDRESS_MASK;
+        let authenticate = (operation & 2) != 0;
+        let address = pointer & address_mask;
         let valid_bits = if authenticate {
-            USER_ADDRESS_MASK | PAC_MASK
+            address_mask | PAC_MASK
         } else {
-            USER_ADDRESS_MASK
+            address_mask
         };
         if pointer & !valid_bits != 0 {
             return None;
@@ -137,11 +141,10 @@ impl DynarmicCpu {
         clock: &HostClock,
         interpret_threshold: usize,
     ) -> Result<Self, String> {
-        if vm.instruction_pointer_keys.is_none() {
-            vm.instruction_pointer_keys = Some(
-                InstructionPointerKeys::new()
-                    .map_err(|error| format!("initialize guest instruction keys: {error}"))?,
-            );
+        if vm.pointer_auth_keys.is_none() {
+            vm.pointer_auth_keys = Some(GuestPointerKeys::new().map_err(|error| {
+                format!("initialize guest pointer authentication keys: {error}")
+            })?);
         }
         let mut tpidr_el0 = Box::new(0u64);
         let tpidrro_el0 = Box::new(0u64);
@@ -567,7 +570,7 @@ unsafe extern "C" fn cb_pointer_auth(
 ) -> u64 {
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &*b.vm };
-    vm.instruction_pointer_keys
+    vm.pointer_auth_keys
         .as_ref()
         .and_then(|keys| keys.apply(pointer, modifier, operation))
         .unwrap_or(ffi::POINTER_AUTH_FAILURE)

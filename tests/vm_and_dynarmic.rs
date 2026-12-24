@@ -166,6 +166,59 @@ fn authenticated_indirect_call_checks_the_target_before_linking() {
 }
 
 #[test]
+fn authenticated_load_verifies_the_data_pointer() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    let data = text + GUEST_PAGE_SIZE;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0xdac1_0a30, // pacda x16, x17
+            0xdac1_1a30, // autda x16, x17
+            0xdac1_2be0, // pacdza x0
+            0xf820_2406, // ldraa x6, [x0, #16]
+            SVC_80,
+        ],
+    );
+    vm.map_anon_fixed(
+        data,
+        GUEST_PAGE_SIZE,
+        PROT_READ | PROT_WRITE,
+        PROT_READ | PROT_WRITE,
+    )
+    .unwrap();
+    assert!(vm.write_u64(data + 16, 42));
+
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: text,
+        ..Default::default()
+    };
+    let tagged = 0xab00_0000_0000_0000 | data;
+    ctx.x[0] = tagged;
+    ctx.x[16] = tagged;
+    ctx.x[17] = 99;
+    let mut unsigned = ctx.clone();
+    unsigned.pc = text + 12;
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut unsigned),
+        StepExit::UndefinedInsn {
+            pc: text + 12,
+            code: wsm_dynarmic_sys::EXC_POINTER_AUTHENTICATION_FAILURE,
+        }
+    );
+    assert_eq!(unsigned.x[6], 0);
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::Svc(0x80)
+    );
+    assert_eq!(ctx.x[6], 42);
+    assert_eq!(ctx.x[16], tagged);
+}
+
+#[test]
 fn dynarmic_reads_and_writes_reserved_device_pages() {
     use wsm::vm::{AlignedPage16K, PROT_NONE};
     let mut vm = VmSpace::new();
