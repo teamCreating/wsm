@@ -229,7 +229,7 @@ pub(super) fn try_emulate(ctx: &mut ThreadContext, insn: u32) -> bool {
                 0x2ec0_1400 => f32_to_f16((x - y).abs()),
                 0x2e40_2400 => mask(x >= y),
                 0x2e40_2c00 => mask(x.abs() >= y.abs()),
-                0x2ec0_2400 => mask(x > y),
+                0x2ec0_2400 if !vector => mask(x > y),
                 0x2ec0_2c00 => mask(x.abs() > y.abs()),
                 // Pairwise results concatenate reductions of Rn then Rm.
                 0x2e40_0400 | 0x2ec0_0400 | 0x2e40_1400 | 0x2e40_3400 | 0x2ec0_3400 if vector => {
@@ -297,49 +297,6 @@ fn pair(op: u32, src: &[u16; 8], index: usize) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fp16_fcmgt_4h_matches_renderbox_instruction() {
-        let mut ctx = ThreadContext {
-            pc: 0x196e2bf64,
-            ..Default::default()
-        };
-        // v12.4h = [0.0, 1.0, -1.0, NaN], v10.4h = [-1.0, 1.0, -2.0, 0.0]
-        ctx.v[12] = pack(
-            [
-                f32_to_f16(0.0),
-                f32_to_f16(1.0),
-                f32_to_f16(-1.0),
-                0x7e00,
-                0,
-                0,
-                0,
-                0,
-            ],
-            4,
-        );
-        ctx.v[10] = pack(
-            [
-                f32_to_f16(-1.0),
-                f32_to_f16(1.0),
-                f32_to_f16(-2.0),
-                f32_to_f16(0.0),
-                0,
-                0,
-                0,
-                0,
-            ],
-            4,
-        );
-        ctx.v[0] = [0xdead, 0xbeef];
-        // fcmgt v0.4h, v12.4h, v10.4h
-        assert!(try_emulate(&mut ctx, 0x2eca_2580));
-        assert_eq!(ctx.pc, 0x196e2bf68);
-        assert_eq!(
-            lanes(ctx.v[0]),
-            [0xffff, 0x0000, 0xffff, 0x0000, 0, 0, 0, 0]
-        );
-    }
 
     #[test]
     fn fp16_arithmetic_and_zero_compare_work() {
@@ -480,6 +437,15 @@ mod tests {
             assert_eq!(ctx.pc, 0);
             assert_eq!(ctx.v, before);
         }
+    }
+
+    #[test]
+    fn vector_fcmgt_is_owned_by_dynarmic() {
+        let mut ctx = ThreadContext::default();
+        let before = ctx.clone();
+        assert!(!try_emulate(&mut ctx, 0x2eca_2580));
+        assert!(!try_emulate(&mut ctx, 0x6eca_2580));
+        assert_eq!(ctx, before);
     }
 
     #[test]

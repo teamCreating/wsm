@@ -25,6 +25,59 @@ fn map_code(vm: &mut VmSpace, base: u64, words: &[u32]) {
 }
 
 #[test]
+fn dynarmic_fcmgt_fp16_respects_active_lanes_fpcr_and_fpsr() {
+    const FZ16: u32 = 1 << 19;
+    const IOC: u32 = 1;
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0x2eca_2580, // fcmgt v0.4h, v12.4h, v10.4h, used by RenderBox
+            SVC_80,
+            0x6eca_2580, // fcmgt v0.8h, v12.8h, v10.8h
+            SVC_80,
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+
+    for (offset, fpcr, upper_result, fpsr) in [
+        (0, 0, 0, 0),
+        (8, 0, 0x0000_ffff_0000_ffff, IOC),
+        (8, FZ16, 0x0000_ffff_0000_0000, IOC),
+    ] {
+        let mut ctx = ThreadContext {
+            fpcr,
+            pc: text + offset,
+            ..Default::default()
+        };
+        ctx.v[0] = [u64::MAX; 2];
+        // Low lanes exercise signed zero and negative numbers. High lanes
+        // exercise a positive subnormal, a quiet NaN and both infinities.
+        ctx.v[12] = [0x8000_bc00_3c00_0000, 0xfc00_7c00_7e00_0001];
+        ctx.v[10] = [0x0000_c000_3c00_bc00, 0xfbff_7bff_0000_0000];
+        let expected = [0x0000_ffff_0000_ffff, upper_result];
+        let mut block_ctx = ctx.clone();
+
+        // Single stepping isolates the exception flags set by FCMGT itself.
+        let step = cpu.step_one(&mut vm, &clock, &mut ctx);
+        assert!(matches!(step, StepExit::Halted { .. }), "{step:?}");
+        assert_eq!(ctx.pc, text + offset + 4);
+        assert_eq!(ctx.v[0], expected);
+        assert_eq!(ctx.fpsr, fpsr, "offset={offset} fpcr={fpcr:#x}");
+
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut block_ctx),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(block_ctx.v[0], expected);
+        assert_eq!(block_ctx.fpsr & IOC, fpsr, "offset={offset} fpcr={fpcr:#x}");
+    }
+}
+
+#[test]
 fn dynarmic_reads_and_writes_reserved_device_pages() {
     use wsm::vm::{AlignedPage16K, PROT_NONE};
     let mut vm = VmSpace::new();
