@@ -106,11 +106,12 @@ add_library(wsm_dynarmic_bridge STATIC
 )
 target_link_libraries(wsm_dynarmic_bridge PRIVATE dynarmic Boost::headers)
 
-# Keep ABI changes coherent even on MSVC installations where Ninja misses
-# dependencies from localized /showIncludes output.
+# Keep ABI and decode table changes coherent even on MSVC installations
+# where Ninja misses dependencies from localized /showIncludes output.
 set(WSM_DYNARMIC_ABI_FILES
     "${DYNARMIC_ROOT}/src/dynarmic/interface/A64/config.h"
     "${DYNARMIC_ROOT}/src/dynarmic/ir/opcodes.inc"
+    "${DYNARMIC_ROOT}/src/dynarmic/frontend/A64/decoder/a64.inc"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpp/wsm_dynarmic.h"
 )
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${WSM_DYNARMIC_ABI_FILES})

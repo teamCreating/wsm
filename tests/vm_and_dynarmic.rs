@@ -123,6 +123,49 @@ fn authenticated_return_checks_the_signed_link_register() {
 }
 
 #[test]
+fn authenticated_indirect_call_checks_the_target_before_linking() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0xdac1_0130, // pacia x16, x9
+            0xdac1_1130, // autia x16, x9
+            0xdac1_0130, // pacia x16, x9
+            0xd73f_0a09, // blraa x16, x9
+            SVC_80,
+            0xd503_233f, // paciasp
+            0xd65f_0bff, // retaa
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: text,
+        sp: wsm::vm::MAIN_STACK_TOP,
+        ..Default::default()
+    };
+    ctx.x[9] = 42;
+    ctx.x[16] = text + 20;
+    ctx.x[30] = text;
+    let mut unsigned = ctx.clone();
+    unsigned.pc = text + 12;
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut unsigned),
+        StepExit::UndefinedInsn {
+            pc: text + 12,
+            code: wsm_dynarmic_sys::EXC_POINTER_AUTHENTICATION_FAILURE,
+        }
+    );
+    assert_eq!(unsigned.x[30], text);
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::Svc(0x80)
+    );
+}
+
+#[test]
 fn dynarmic_reads_and_writes_reserved_device_pages() {
     use wsm::vm::{AlignedPage16K, PROT_NONE};
     let mut vm = VmSpace::new();
