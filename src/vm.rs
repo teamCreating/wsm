@@ -14,6 +14,11 @@ use std::sync::Arc;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::shared::SharedMapping;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod cache_fixups;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use cache_fixups::CacheFixups;
+
 pub const GUEST_PAGE_SHIFT: usize = 14;
 pub const GUEST_PAGE_SIZE: u64 = 1 << GUEST_PAGE_SHIFT; // 16 KiB (0x4000)
 pub const GUEST_PAGE_MASK: u64 = GUEST_PAGE_SIZE - 1;
@@ -478,6 +483,8 @@ struct LazyFileMapping {
     file: Arc<MappedFile>,
     file_offset: u64,
     cow: bool,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fixups: Option<Arc<CacheFixups>>,
 }
 
 impl LazyFileMapping {
@@ -489,6 +496,20 @@ impl LazyFileMapping {
         let delta = addr - self.base;
         let offset = self.file_offset + delta;
         (delta < self.file_len && offset < self.file.len() as u64).then_some(offset as usize)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn relocated_page(
+        &self,
+        addr: u64,
+        keys: Option<&crate::dynarmic::GuestPointerKeys>,
+    ) -> Result<Option<&Arc<AlignedPage16K>>, ()> {
+        match &self.fixups {
+            Some(fixups) => fixups
+                .page(addr, &self.file, keys.ok_or(())?)
+                .map_err(|_| ()),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1058,6 +1079,53 @@ impl VmSpace {
         max_prot: u32,
         cow: bool,
     ) -> Result<u64, String> {
+        self.map_file_fixed_inner(
+            base,
+            size,
+            file,
+            file_offset,
+            prot,
+            max_prot,
+            cow,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            None,
+        )
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn map_authenticated_cache(
+        &mut self,
+        file: Arc<MappedFile>,
+        mapping: &wsm_fwprep::cache::dsc::DyldCacheMappingAndSlide,
+        fixups: CacheFixups,
+    ) -> Result<u64, String> {
+        if mapping.address & GUEST_PAGE_MASK != 0 {
+            return Err("authenticated cache mapping is not guest-page aligned".into());
+        }
+        crate::dynarmic::GuestPointerKeys::initialize(self)?;
+        self.map_file_fixed_inner(
+            mapping.address,
+            mapping.size,
+            file,
+            mapping.file_offset,
+            mapping.init_prot,
+            mapping.max_prot,
+            false,
+            Some(Arc::new(fixups)),
+        )
+    }
+
+    fn map_file_fixed_inner(
+        &mut self,
+        base: u64,
+        size: u64,
+        file: Arc<MappedFile>,
+        file_offset: u64,
+        prot: u32,
+        max_prot: u32,
+        cow: bool,
+        #[cfg(all(windows, target_arch = "x86_64"))] fixups: Option<Arc<CacheFixups>>,
+    ) -> Result<u64, String> {
         check_protection(prot, max_prot)?;
         let base = align_down_16k(base);
         let size = mapping_size(size).ok_or("mapping exceeds guest address space")?;
@@ -1073,6 +1141,8 @@ impl VmSpace {
         self.remove_guards(base, base + size);
         let file_len = align_up_16k((file.len() as u64).saturating_sub(file_offset).min(size));
         let demand_paged = size >= DEMAND_FILE_PAGE_THRESHOLD;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let demand_paged = demand_paged || fixups.is_some();
         self.remove_lazy_file_overlaps(base, base + size);
         self.remove_page_entries(base, base + size);
         if file_len > 0 {
@@ -1099,6 +1169,8 @@ impl VmSpace {
                     file,
                     file_offset,
                     cow: cow || (prot & PROT_WRITE) != 0,
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    fixups,
                 },
             );
             return Ok(base);
@@ -1440,14 +1512,16 @@ impl VmSpace {
                 file_offset,
                 valid_len,
             } => {
-                // The guest now sees a private page rather than file bytes.
-                let start = vpn << GUEST_PAGE_SHIFT;
-                self.regions
-                    .edit(start, start + GUEST_PAGE_SIZE, |r| r.external_pager = false);
                 let slice = &file.as_slice()[*file_offset..*file_offset + *valid_len];
                 AlignedPage16K::from_slice(slice)
             }
         };
+        // Relocated cache pages also need a private copy on the first write.
+        let start = vpn << GUEST_PAGE_SHIFT;
+        if self.regions.containing(start).is_some_and(|r| r.external_pager) {
+            self.regions
+                .edit(start, start + GUEST_PAGE_SIZE, |r| r.external_pager = false);
+        }
         entry.backing = PageBacking::Anon(new_page);
         entry.cow = false;
         let fast_ptr = entry.fast_rw_ptr();
@@ -1530,6 +1604,19 @@ impl VmSpace {
     fn lazy_page(&self, vpn: u64) -> Option<PageEntry> {
         let addr = vpn << GUEST_PAGE_SHIFT;
         let (region, mapping) = self.lazy_region(vpn)?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(mapping) = mapping
+            && let Some(page) = mapping
+                .relocated_page(addr, self.pointer_auth_keys.as_ref())
+                .ok()?
+        {
+            return Some(PageEntry {
+                prot: region.prot,
+                max_prot: region.max_prot,
+                cow: true,
+                backing: PageBacking::Anon(Arc::clone(page)),
+            });
+        }
         let file_backing = mapping.and_then(|mapping| {
             let file_offset = mapping.page_file_offset(addr)?;
             let valid_len = (mapping.file.len() - file_offset).min(GUEST_PAGE_SIZE as usize);
@@ -1567,11 +1654,24 @@ impl VmSpace {
         } else {
             let addr = vpn << GUEST_PAGE_SHIFT;
             let (region, mapping) = self.lazy_region(vpn)?;
-            let backing = mapping.and_then(|mapping| {
-                let offset = mapping.page_file_offset(addr)?;
-                let bytes = &mapping.file.as_slice()[offset..];
-                Some((bytes.as_ptr(), bytes.len().min(GUEST_PAGE_SIZE as usize)))
-            });
+            let backing = match mapping {
+                Some(mapping) => {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    let relocated = mapping
+                        .relocated_page(addr, self.pointer_auth_keys.as_ref())
+                        .ok()?;
+                    #[cfg(not(all(windows, target_arch = "x86_64")))]
+                    let relocated: Option<&Arc<AlignedPage16K>> = None;
+                    relocated
+                        .map(|page| (page.as_ptr(), GUEST_PAGE_SIZE as usize))
+                        .or_else(|| {
+                            let offset = mapping.page_file_offset(addr)?;
+                            let bytes = &mapping.file.as_slice()[offset..];
+                            Some((bytes.as_ptr(), bytes.len().min(GUEST_PAGE_SIZE as usize)))
+                        })
+                }
+                None => None,
+            };
             (region.prot, backing)
         };
         let (ptr, len) = backing.unwrap_or((std::ptr::null(), 0));

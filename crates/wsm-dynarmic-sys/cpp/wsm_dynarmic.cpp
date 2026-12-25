@@ -110,11 +110,8 @@ public:
         }
     }
 
-    std::uint64_t PointerAuth(std::uint64_t pointer, std::uint64_t modifier, Dynarmic::A64::PointerAuthOperation operation) override {
-        if (!cb_.pointer_auth) {
-            return Dynarmic::A64::PointerAuthFailure;
-        }
-        return cb_.pointer_auth(cb_.user_data, pointer, modifier, static_cast<std::uint32_t>(operation));
+    bool PointerAuth(std::uint64_t pointer, std::uint64_t modifier, Dynarmic::A64::PointerAuthOperation operation, std::uint64_t& result) override {
+        return cb_.pointer_auth && cb_.pointer_auth(cb_.user_data, pointer, modifier, static_cast<std::uint32_t>(operation), &result);
     }
 
     void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception exception) override {

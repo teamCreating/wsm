@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::Path;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use wsm_fwprep::cache::dsc::{Arm64eSlide, DyldCacheMappingAndSlide};
 use wsm_fwprep::cache::dsc::{
     format_uuid, parse_cache_header, parse_mappings_with_slide, parse_subcache_entries,
 };
@@ -13,8 +15,8 @@ use crate::commpage::{
 };
 use crate::vfs::{GUEST_DEV_ROOTFS, GuestVfs};
 use crate::vm::{
-    GUEST_PAGE_SIZE, MAIN_STACK_BASE, MAIN_STACK_GUARD, MAIN_STACK_SIZE, MAIN_STACK_TOP,
-    PROT_NONE, PROT_READ, PROT_WRITE, VmSpace, align_down_16k, align_up_16k,
+    GUEST_PAGE_SIZE, MAIN_STACK_BASE, MAIN_STACK_GUARD, MAIN_STACK_SIZE, MAIN_STACK_TOP, PROT_NONE,
+    PROT_READ, PROT_WRITE, VmSpace, align_down_16k, align_up_16k,
 };
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -424,7 +426,8 @@ fn map_cache_with_metadata(
     let mut files = vec![(main_name.to_owned(), main_file, main_mappings)];
     for sc in &subcaches {
         let sub_path = main_dir.join(format!("{main_name}{}", sc.file_suffix));
-        let sub_file = vfs.map_dyld_file(&sub_path)
+        let sub_file = vfs
+            .map_dyld_file(&sub_path)
             .map_err(|e| format!("cannot open DSC subcache '{}': {e}", sc.file_suffix))?;
         let sub_hdr_len = sub_file.len().min(4 * 1024 * 1024);
         let sub_hdr = parse_cache_header(&sub_file.as_slice()[..sub_hdr_len])
@@ -439,11 +442,18 @@ fn map_cache_with_metadata(
         }
         let sub_mappings = parse_mappings_with_slide(&sub_file.as_slice()[..sub_hdr_len], &sub_hdr)
             .map_err(|e| format!("parse subcache '{}' mappings: {e}", sc.file_suffix))?;
-        files.push((sc.file_suffix.clone(), sub_file, sub_mappings));
+        files.push((
+            format!("{main_name}{}", sc.file_suffix),
+            sub_file,
+            sub_mappings,
+        ));
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let mut fixups = Vec::new();
     for (name, file, mappings) in &files {
         for m in mappings {
             if m.size == 0
+                || m.address.checked_add(m.size).is_none()
                 || m.file_offset
                     .checked_add(m.size)
                     .is_none_or(|end| end > file.len() as u64)
@@ -451,10 +461,26 @@ fn map_cache_with_metadata(
                 return Err(format!("invalid or truncated DSC mapping in '{name}'"));
             }
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        fixups.extend(cache_file_fixups(
+            vfs,
+            main_dir == vfs.cache_dir,
+            name,
+            file,
+            mappings,
+        )?);
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let mut fixups = fixups.into_iter();
     let mut max_end = cache_base;
     for (_, file, mappings) in files {
         for m in mappings {
+            max_end = max_end.max(m.address + m.size);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some(fixups) = fixups.next().unwrap() {
+                vm.map_authenticated_cache(file.clone(), &m, fixups)?;
+                continue;
+            }
             let is_cow = (m.init_prot & PROT_WRITE) != 0;
             vm.map_file_fixed(
                 m.address,
@@ -465,9 +491,6 @@ fn map_cache_with_metadata(
                 m.max_prot,
                 is_cow,
             )?;
-            if m.address + m.size > max_end {
-                max_end = m.address + m.size;
-            }
         }
     }
 
@@ -521,14 +544,96 @@ fn map_cache_with_metadata(
 }
 
 fn find_prepared_shared_cache(vfs: &GuestVfs) -> Option<std::path::PathBuf> {
+    let prepared = vfs.cache_dir.join("dyld_shared_cache_arm64e");
+    prepared
+        .exists()
+        .then_some(prepared)
+        .or_else(|| find_original_shared_cache(vfs))
+}
+
+fn find_original_shared_cache(vfs: &GuestVfs) -> Option<std::path::PathBuf> {
     let candidates = [
-        vfs.cache_dir.join("dyld_shared_cache_arm64e"),
-        vfs.rootfs_dir
-            .join("System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"),
-        vfs.rootfs_dir
-            .join("System/Library/dyld/dyld_shared_cache_arm64e"),
-    ];
+        "System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e",
+        "System/Library/dyld/dyld_shared_cache_arm64e",
+        "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e",
+    ]
+    .map(|relative| vfs.rootfs_dir.join(relative));
     candidates.into_iter().find(|p| p.exists())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn cache_file_fixups(
+    vfs: &mut GuestVfs,
+    prepared: bool,
+    name: &str,
+    file: &std::sync::Arc<crate::vm::MappedFile>,
+    mappings: &[DyldCacheMappingAndSlide],
+) -> Result<Vec<Option<crate::vm::CacheFixups>>, String> {
+    let slides = mappings
+        .iter()
+        .map(|mapping| {
+            Arm64eSlide::parse(file.as_slice(), mapping).map_err(|error| format!("{name}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !prepared
+        && slides
+            .iter()
+            .zip(mappings)
+            .any(|(slide, mapping)| slide.is_none() && mapping.slide_info_file_size != 0)
+    {
+        return Err(format!(
+            "{name}: V2 slide records require a prepared shared cache"
+        ));
+    }
+    if slides.iter().all(Option::is_none) {
+        return Ok(slides.into_iter().map(|_| None).collect());
+    }
+    let original = if prepared {
+        let path = find_original_shared_cache(vfs)
+            .ok_or_else(|| {
+                format!("{name}: original shared cache is required for authenticated rebases")
+            })?
+            .with_file_name(name);
+        let original = vfs
+            .map_dyld_file(&path)
+            .map_err(|error| format!("open original DSC {name}: {error}"))?;
+        let original_header = parse_cache_header(original.as_slice()).map_err(|e| e.to_string())?;
+        let prepared_header = parse_cache_header(file.as_slice()).map_err(|e| e.to_string())?;
+        if original_header.uuid != prepared_header.uuid
+            || parse_mappings_with_slide(original.as_slice(), &original_header)
+                .map_err(|e| e.to_string())?
+                != mappings
+        {
+            return Err(format!(
+                "{name}: original and prepared DSC UUID or mappings differ"
+            ));
+        }
+        original
+    } else {
+        file.clone()
+    };
+    slides
+        .into_iter()
+        .zip(mappings)
+        .map(|(slide, mapping)| {
+            if mapping
+                .file_offset
+                .checked_add(mapping.size)
+                .is_none_or(|end| end > original.len() as u64)
+                || (prepared
+                    && Arm64eSlide::parse(original.as_slice(), mapping)
+                        .map_err(|e| e.to_string())?
+                        != slide)
+            {
+                return Err(format!(
+                    "{name}: original cache mapping or slide info does not match"
+                ));
+            }
+            Ok(slide.map(|slide| {
+                crate::vm::CacheFixups::new(original.clone(), mapping, slide, prepared)
+            }))
+        })
+        .collect()
 }
 
 /// Full Phase 2 process loader: maps Commpage, pre-maps `dyld_shared_cache`, maps main

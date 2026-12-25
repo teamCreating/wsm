@@ -19,7 +19,6 @@ pub const EXC_YIELD: u32 = 7;
 pub const EXC_BREAKPOINT: u32 = 8;
 pub const EXC_NO_EXECUTE_FAULT: u32 = 9;
 pub const EXC_POINTER_AUTHENTICATION_FAILURE: u32 = 10;
-pub const POINTER_AUTH_FAILURE: u64 = u64::MAX;
 
 #[repr(C)]
 pub struct WsmDynarmicJit {
@@ -42,7 +41,7 @@ pub struct WsmDynarmicCallbacks {
     pub memory_write_64: unsafe extern "C" fn(*mut c_void, u64, u64),
     pub memory_write_128: unsafe extern "C" fn(*mut c_void, u64, u64, u64),
     pub call_svc: Option<unsafe extern "C" fn(*mut c_void, u32)>,
-    pub pointer_auth: Option<unsafe extern "C" fn(*mut c_void, u64, u64, u32) -> u64>,
+    pub pointer_auth: Option<unsafe extern "C" fn(*mut c_void, u64, u64, u32, *mut u64) -> u8>,
     pub exception_raised: Option<unsafe extern "C" fn(*mut c_void, u64, u32)>,
     pub ic_operation: Option<unsafe extern "C" fn(*mut c_void, u32, u64)>,
     pub get_cntpct: Option<unsafe extern "C" fn(*mut c_void) -> u64>,

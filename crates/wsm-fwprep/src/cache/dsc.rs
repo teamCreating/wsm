@@ -33,7 +33,7 @@ pub struct DyldCacheHeader {
     pub dynamic_data_max_size: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DyldCacheMappingAndSlide {
     pub address: u64,
     pub size: u64,
@@ -43,6 +43,165 @@ pub struct DyldCacheMappingAndSlide {
     pub flags: u64,
     pub max_prot: u32,
     pub init_prot: u32,
+}
+
+/// Key encoded in an authenticated shared-cache rebase record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachePointerKey {
+    InstructionA,
+    InstructionB,
+    DataA,
+    DataB,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachePointerAuth {
+    pub key: CachePointerKey,
+    pub diversity: u16,
+    pub address_diversity: bool,
+}
+
+/// Slide chains retained in the original cache, before preparation rebases the words.
+#[derive(PartialEq, Eq)]
+pub struct Arm64eSlide {
+    version: u32,
+    pub page_size: usize,
+    page_starts: Box<[u16]>,
+    value_add: u64,
+}
+
+impl Arm64eSlide {
+    pub fn parse(cache: &[u8], mapping: &DyldCacheMappingAndSlide) -> Result<Option<Self>> {
+        if mapping.slide_info_file_size == 0 {
+            return Ok(None);
+        }
+        let start = mapping.slide_info_file_offset as usize;
+        let end = start
+            .checked_add(mapping.slide_info_file_size as usize)
+            .ok_or_else(|| FwprepError::invalid("dsc-slide", "slide info extent overflows"))?;
+        let slide = cache
+            .get(start..end)
+            .filter(|bytes| start != 0 && bytes.len() >= 4)
+            .ok_or_else(|| FwprepError::invalid("dsc-slide", "truncated slide info"))?;
+        Self::parse_table(slide, mapping)
+    }
+
+    fn parse_table(slide: &[u8], mapping: &DyldCacheMappingAndSlide) -> Result<Option<Self>> {
+        let version = read_u32(slide, 0);
+        match version {
+            2 => return Ok(None), // V2 has no authenticated pointers.
+            3 | 5 => {}
+            _ => {
+                return Err(FwprepError::unsupported(
+                    "dsc-slide",
+                    format!("version {version}"),
+                ));
+            }
+        }
+        if slide.len() < 24 {
+            return Err(FwprepError::invalid(
+                "dsc-slide",
+                "truncated arm64e slide header",
+            ));
+        }
+        let page_size = read_u32(slide, 4) as usize;
+        let count = read_u32(slide, 8) as usize;
+        if !matches!(page_size, 4096 | 16384)
+            || count > (slide.len() - 24) / 2
+            || count as u64 > mapping.size / page_size as u64
+        {
+            return Err(FwprepError::invalid(
+                "dsc-slide",
+                "invalid arm64e slide page table",
+            ));
+        }
+        Ok(Some(Self {
+            version,
+            page_size,
+            page_starts: slide[24..24 + count * 2]
+                .chunks_exact(2)
+                .map(|entry| u16::from_le_bytes([entry[0], entry[1]]))
+                .collect(),
+            value_add: read_u64(slide, 16),
+        }))
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.page_starts.len()
+    }
+
+    pub fn has_chain(&self, page: usize) -> bool {
+        self.page_starts
+            .get(page)
+            .is_some_and(|&start| start != u16::MAX)
+    }
+
+    /// Visit the relocated value and authentication recipe for each word of an original page.
+    pub fn visit_page(
+        &self,
+        page: usize,
+        original: &[u8],
+        mut visit: impl FnMut(usize, u64, Option<CachePointerAuth>) -> Result<()>,
+    ) -> Result<()> {
+        if !self.has_chain(page) {
+            return Ok(());
+        }
+        let mut offset = self.page_starts[page] as usize;
+        loop {
+            let bytes = original
+                .get(offset..offset + 8)
+                .filter(|_| offset + 8 <= self.page_size)
+                .ok_or_else(|| FwprepError::invalid("dsc-slide", "arm64e chain leaves its page"))?;
+            let word = u64::from_le_bytes(bytes.try_into().unwrap());
+            let (target, auth, next) = self.decode(word)?;
+            visit(offset, target, auth)?;
+            if next == 0 {
+                return Ok(());
+            }
+            offset += next * 8;
+        }
+    }
+
+    fn decode(&self, word: u64) -> Result<(u64, Option<CachePointerAuth>, usize)> {
+        let authenticated = word >> 63 != 0;
+        let target_offset = |bits: u32| word & ((1u64 << bits) - 1);
+        let add_address = |offset| {
+            self.value_add
+                .checked_add(offset)
+                .ok_or_else(|| FwprepError::invalid("dsc-slide", "arm64e target overflows"))
+        };
+        let (target, diversity_bit, key, next) = if self.version == 3 {
+            let key = match (word >> 49) & 3 {
+                0 => CachePointerKey::InstructionA,
+                1 => CachePointerKey::InstructionB,
+                2 => CachePointerKey::DataA,
+                _ => CachePointerKey::DataB,
+            };
+            let target = if authenticated {
+                add_address(target_offset(32))?
+            } else {
+                target_offset(43) | (((word >> 43) & 0xff) << 56)
+            };
+            (target, 32, key, (word >> 51) & 0x7ff)
+        } else {
+            let key = if (word >> 51) & 1 != 0 {
+                CachePointerKey::DataA
+            } else {
+                CachePointerKey::InstructionA
+            };
+            let mut target = add_address(target_offset(34))?;
+            if !authenticated {
+                target |= ((word >> 34) & 0xff) << 56;
+            }
+            (target, 34, key, (word >> 52) & 0x7ff)
+        };
+        let auth = authenticated.then(|| CachePointerAuth {
+            key,
+            diversity: (word >> diversity_bit) as u16,
+            address_diversity: (word >> (diversity_bit + 16)) & 1 != 0,
+        });
+        Ok((target, auth, next as usize))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -314,33 +473,34 @@ pub fn parse_images(buf: &[u8], hdr: &DyldCacheHeader) -> Result<Vec<DyldImageIn
     Ok(out)
 }
 
-/// Apply Slide-0 rebase (V2, V3, V5) to a single cache file in place, stripping all PAC
-/// authentication bits and writing clean 64-bit canonical virtual addresses.
+/// Rebase a copy of a cache file at slide zero. Retain the original in rootfs
+/// so the loader can recover authentication metadata for each guest VM.
 pub fn rebase_cache_file_slide0(
     file: &mut File,
     mappings: &[DyldCacheMappingAndSlide],
 ) -> Result<u64> {
     let mut total_rebased = 0u64;
+    let file_len = file.metadata()?.len();
 
     for m in mappings {
-        if m.slide_info_file_offset == 0 || m.slide_info_file_size < 4 {
+        if m.slide_info_file_size == 0 {
             continue;
+        }
+        if m.slide_info_file_offset == 0
+            || m.slide_info_file_size < 4
+            || m.slide_info_file_offset
+                .checked_add(m.slide_info_file_size)
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(FwprepError::invalid("dsc-slide", "truncated slide info"));
         }
         file.seek(SeekFrom::Start(m.slide_info_file_offset))?;
         let mut slide_buf = vec![0u8; m.slide_info_file_size as usize];
         file.read_exact(&mut slide_buf)?;
 
-        let version = read_u32(&slide_buf, 0);
-        let rebased = match version {
-            2 => apply_slide_v2(file, m, &slide_buf)?,
-            3 => apply_slide_v3(file, m, &slide_buf)?,
-            5 => apply_slide_v5(file, m, &slide_buf)?,
-            other => {
-                return Err(FwprepError::unsupported(
-                    "dsc-slide",
-                    format!("unsupported slide info version {other}"),
-                ));
-            }
+        let rebased = match Arm64eSlide::parse_table(&slide_buf, m)? {
+            Some(slide) => apply_arm64e_slide(file, m, &slide)?,
+            None => apply_slide_v2(file, m, &slide_buf)?,
         };
         total_rebased += rebased;
     }
@@ -408,150 +568,35 @@ fn apply_slide_v2(
     Ok(count)
 }
 
-/// Slide Info V3 (arm64e): chained pointers with authenticated (PAC) and plain variants.
-fn apply_slide_v3(
+/// Write the same slide-zero targets that the runtime will verify against the
+/// original chains. Only the guest VM can supply the per-process signatures.
+fn apply_arm64e_slide(
     file: &mut File,
     mapping: &DyldCacheMappingAndSlide,
-    slide: &[u8],
+    slide: &Arm64eSlide,
 ) -> Result<u64> {
-    // struct dyld_cache_slide_info3:
-    // 0: version (u32) = 3
-    // 4: page_size (u32)
-    // 8: page_starts_count (u32)
-    // 12: pad (u32)
-    // 16: auth_value_add (u64)
-    // 24: page_starts[page_starts_count] (u16)
-    if slide.len() < 24 {
-        return Err(FwprepError::invalid("dsc-slide", "truncated V3 header"));
-    }
-    let page_size = read_u32(slide, 4) as u64;
-    let page_starts_count = read_u32(slide, 8) as usize;
-    let auth_value_add = read_u64(slide, 16);
-
-    let mut count = 0u64;
-    let mut page_buf = vec![0u8; page_size as usize];
-
-    for page_idx in 0..page_starts_count {
-        let ps_off = 24 + page_idx * 2;
-        if ps_off + 2 > slide.len() {
-            break;
-        }
-        let page_start = read_u16(slide, ps_off);
-        if page_start == 0xFFFF {
+    let mut count = 0;
+    let mut original = vec![0; slide.page_size];
+    let mut rebased = vec![0; slide.page_size];
+    for page in 0..slide.page_count() {
+        if !slide.has_chain(page) {
             continue;
         }
-
-        let page_file_off = mapping.file_offset + (page_idx as u64) * page_size;
-        file.seek(SeekFrom::Start(page_file_off))?;
-        file.read_exact(&mut page_buf)?;
-
-        let mut cur = page_start as usize;
-        loop {
-            if cur + 8 > page_buf.len() {
-                break;
-            }
-            let raw = u64::from_le_bytes(page_buf[cur..cur + 8].try_into().unwrap());
-            let is_auth = ((raw >> 63) & 1) != 0;
-            let delta = ((raw >> 51) & 0x7FF) as usize;
-
-            let target_vm = if is_auth {
-                // offsetFromSharedCacheBase is bits [31:0]
-                let offset_from_base = raw & 0xFFFF_FFFF;
-                auth_value_add.wrapping_add(offset_from_base)
-            } else {
-                // Plain pointer: target = bits[42:0] | (high8 << 56), slide 0
-                let target_lo = raw & ((1u64 << 43) - 1);
-                let high8 = (raw >> 43) & 0xFF;
-                target_lo | (high8 << 56)
-            };
-
-            // Strip PAC bits (keep clean canonical 64-bit address)
-            page_buf[cur..cur + 8].copy_from_slice(&target_vm.to_le_bytes());
+        let start = mapping
+            .file_offset
+            .checked_add((page * slide.page_size) as u64)
+            .ok_or_else(|| FwprepError::invalid("dsc-slide", "page offset overflows"))?;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut original)?;
+        rebased.copy_from_slice(&original);
+        slide.visit_page(page, &original, |offset, target, _| {
+            rebased[offset..offset + 8].copy_from_slice(&target.to_le_bytes());
             count += 1;
-
-            if delta == 0 {
-                break;
-            }
-            cur += delta * 8;
-        }
-
-        file.seek(SeekFrom::Start(page_file_off))?;
-        file.write_all(&page_buf)?;
+            Ok(())
+        })?;
+        file.seek(SeekFrom::Start(start))?;
+        file.write_all(&rebased)?;
     }
-
-    Ok(count)
-}
-
-/// Slide Info V5 (modern macOS 14/15+ arm64e): chained pointers with `value_add` and auth bit.
-fn apply_slide_v5(
-    file: &mut File,
-    mapping: &DyldCacheMappingAndSlide,
-    slide: &[u8],
-) -> Result<u64> {
-    // struct dyld_cache_slide_info5:
-    // 0: version (u32) = 5
-    // 4: page_size (u32)
-    // 8: page_starts_count (u32)
-    // 12: pad (u32)
-    // 16: value_add (u64)
-    // 24: page_starts[page_starts_count] (u16)
-    if slide.len() < 24 {
-        return Err(FwprepError::invalid("dsc-slide", "truncated V5 header"));
-    }
-    let page_size = read_u32(slide, 4) as u64;
-    let page_starts_count = read_u32(slide, 8) as usize;
-    let value_add = read_u64(slide, 16);
-
-    let mut count = 0u64;
-    let mut page_buf = vec![0u8; page_size as usize];
-
-    for page_idx in 0..page_starts_count {
-        let ps_off = 24 + page_idx * 2;
-        if ps_off + 2 > slide.len() {
-            break;
-        }
-        let page_start = read_u16(slide, ps_off);
-        if page_start == 0xFFFF {
-            continue;
-        }
-
-        let page_file_off = mapping.file_offset + (page_idx as u64) * page_size;
-        file.seek(SeekFrom::Start(page_file_off))?;
-        file.read_exact(&mut page_buf)?;
-
-        let mut cur = page_start as usize;
-        loop {
-            if cur + 8 > page_buf.len() {
-                break;
-            }
-            let raw = u64::from_le_bytes(page_buf[cur..cur + 8].try_into().unwrap());
-            let is_auth = ((raw >> 63) & 1) != 0;
-            // In Slide Info V5 (dyld_cache_slide_pointer5):
-            // - regular: runtimeOffset[33:0], high8[41:34], unused[51:42], next[62:52], auth[63]=0
-            // - auth:    runtimeOffset[33:0], diversity[49:34], hasAddrDiv[50], keyIsData[51], next[62:52], auth[63]=1
-            let runtime_offset = raw & ((1u64 << 34) - 1);
-            let next = ((raw >> 52) & 0x7FF) as usize;
-            let target_vm = if is_auth {
-                value_add.wrapping_add(runtime_offset)
-            } else {
-                let high8 = (raw >> 34) & 0xFF;
-                value_add.wrapping_add(runtime_offset) | (high8 << 56)
-            };
-            let delta = next;
-
-            page_buf[cur..cur + 8].copy_from_slice(&target_vm.to_le_bytes());
-            count += 1;
-
-            if delta == 0 {
-                break;
-            }
-            cur += delta * 8;
-        }
-
-        file.seek(SeekFrom::Start(page_file_off))?;
-        file.write_all(&page_buf)?;
-    }
-
     Ok(count)
 }
 

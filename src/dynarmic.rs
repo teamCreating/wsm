@@ -8,13 +8,26 @@ use subtle::ConstantTimeEq;
 use wsm_dynarmic_sys as ffi;
 
 use crate::commpage::{APPLE_TIMEBASE_HZ, COMM_PAGE_APPROX_TIME_OFF, COMMPAGE_RW_BASE, HostClock};
-use crate::vm::{GUEST_VA_MAX, VmFault, VmSpace};
+use crate::vm::{VmFault, VmSpace};
 
 type PointerMac = Hmac<Sha256>;
-const USER_ADDRESS_MASK: u64 = GUEST_VA_MAX - 1;
-const PAC_SHIFT: u32 = GUEST_VA_MAX.trailing_zeros();
-const PAC_MASK: u64 = (1u64 << 55) - GUEST_VA_MAX;
+// macOS arm64e packed pointers (including Objective-C isa) reserve the low
+// 47 bits for addresses even when WSM allocates a smaller guest VA range.
+const PAC_SHIFT: u32 = 47;
+const USER_ADDRESS_MASK: u64 = (1 << PAC_SHIFT) - 1;
+const PAC_MASK: u64 = (1u64 << 55) - (1 << PAC_SHIFT);
 const DATA_TOP_BYTE_MASK: u64 = 0xff << 56;
+
+// Bit 55 selects the address range. libdispatch signs negative sentinel
+// values as well as user addresses. Data pointers also retain their TBI tag.
+fn canonical_pointer(pointer: u64, data: bool) -> u64 {
+    let mask = USER_ADDRESS_MASK | if data { DATA_TOP_BYTE_MASK } else { 0 };
+    if pointer & (1 << 55) != 0 {
+        pointer | !mask
+    } else {
+        pointer & mask
+    }
+}
 
 /// Pointer keys live with the guest address space across CPU recreation.
 pub(crate) struct GuestPointerKeys {
@@ -24,6 +37,43 @@ pub(crate) struct GuestPointerKeys {
 }
 
 impl GuestPointerKeys {
+    pub(crate) fn initialize(vm: &mut VmSpace) -> Result<(), String> {
+        if vm.pointer_auth_keys.is_none() {
+            vm.pointer_auth_keys = Some(Self::new().map_err(|error| {
+                format!("initialize guest pointer authentication keys: {error}")
+            })?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sign_cache_pointer(
+        &self,
+        target: u64,
+        slot: u64,
+        auth: wsm_fwprep::cache::dsc::CachePointerAuth,
+    ) -> Option<u64> {
+        use wsm_fwprep::cache::dsc::CachePointerKey;
+
+        let operation = match auth.key {
+            CachePointerKey::InstructionA => 0,
+            CachePointerKey::InstructionB => 1,
+            CachePointerKey::DataA => 4,
+            CachePointerKey::DataB => 5,
+        };
+        let diversity = u64::from(auth.diversity);
+        // arm64e blends a 16-bit discriminator into the high bits of the storage address.
+        let modifier = if auth.address_diversity {
+            (slot & 0x0000_ffff_ffff_ffff) | (diversity << 48)
+        } else {
+            diversity
+        };
+        self.apply(target, modifier, operation)
+    }
+
+    pub(crate) fn authenticate_function_pointer(&self, pointer: u64) -> Option<u64> {
+        self.apply(pointer, 0, 2)
+    }
+
     fn new() -> Result<Self, getrandom::Error> {
         fn new_key() -> Result<PointerMac, getrandom::Error> {
             let mut secret = [0u8; 32];
@@ -42,8 +92,8 @@ impl GuestPointerKeys {
 
     fn apply(&self, pointer: u64, modifier: u64, operation: u32) -> Option<u64> {
         match operation {
-            8 => return Some(pointer & USER_ADDRESS_MASK),
-            9 => return Some(pointer & (USER_ADDRESS_MASK | DATA_TOP_BYTE_MASK)),
+            8 => return Some(canonical_pointer(pointer, false)),
+            9 => return Some(canonical_pointer(pointer, true)),
             10 => {
                 let code = Self::digest(&self.generic, pointer, modifier);
                 return Some(code & 0xffff_ffff_0000_0000);
@@ -52,22 +102,14 @@ impl GuestPointerKeys {
         }
 
         let key_index = (operation & 1) as usize;
-        let (key, address_mask) = match operation {
-            0..=3 => (&self.instructions[key_index], USER_ADDRESS_MASK),
-            4..=7 => (
-                &self.data[key_index],
-                USER_ADDRESS_MASK | DATA_TOP_BYTE_MASK,
-            ),
+        let key = match operation {
+            0..=3 => &self.instructions[key_index],
+            4..=7 => &self.data[key_index],
             _ => return None,
         };
         let authenticate = (operation & 2) != 0;
-        let address = pointer & address_mask;
-        let valid_bits = if authenticate {
-            address_mask | PAC_MASK
-        } else {
-            address_mask
-        };
-        if pointer & !valid_bits != 0 {
+        let address = canonical_pointer(pointer, operation >= 4);
+        if !authenticate && address != pointer {
             return None;
         }
 
@@ -75,7 +117,7 @@ impl GuestPointerKeys {
         // HMAC-SHA-256 with separate keys and binds it to the modifier.
         let value = Self::digest(key, address, modifier);
         let tag = (value % (PAC_MASK >> PAC_SHIFT) + 1) << PAC_SHIFT;
-        let signed = address | tag;
+        let signed = address ^ tag;
         if authenticate {
             return bool::from(signed.ct_eq(&pointer)).then_some(address);
         }
@@ -157,11 +199,7 @@ impl DynarmicCpu {
         clock: &HostClock,
         interpret_threshold: usize,
     ) -> Result<Self, String> {
-        if vm.pointer_auth_keys.is_none() {
-            vm.pointer_auth_keys = Some(GuestPointerKeys::new().map_err(|error| {
-                format!("initialize guest pointer authentication keys: {error}")
-            })?);
-        }
+        GuestPointerKeys::initialize(vm)?;
         let mut tpidr_el0 = Box::new(0u64);
         let tpidrro_el0 = Box::new(0u64);
 
@@ -583,13 +621,19 @@ unsafe extern "C" fn cb_pointer_auth(
     pointer: u64,
     modifier: u64,
     operation: u32,
-) -> u64 {
+    result: *mut u64,
+) -> u8 {
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &*b.vm };
-    vm.pointer_auth_keys
+    let Some(value) = vm
+        .pointer_auth_keys
         .as_ref()
         .and_then(|keys| keys.apply(pointer, modifier, operation))
-        .unwrap_or(ffi::POINTER_AUTH_FAILURE)
+    else {
+        return 0;
+    };
+    unsafe { result.write(value) };
+    1
 }
 
 unsafe extern "C" fn cb_exception_raised(user_data: *mut c_void, pc: u64, code: u32) {

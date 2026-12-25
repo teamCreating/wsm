@@ -164,3 +164,137 @@ fn missing_or_mismatched_subcache_is_rejected_before_mapping() {
     );
     assert!(vm.read_u64(SHARED_REGION_BASE_ARM64).is_none());
 }
+
+#[test]
+fn shared_cache_authenticates_rebases_at_their_guest_storage_address() {
+    use wsm::commpage::HostClock;
+    use wsm::dynarmic::{DynarmicCpu, StepExit, ThreadContext};
+    use wsm_fwprep::cache::dsc::{
+        parse_cache_header, parse_mappings_with_slide, rebase_cache_file_slide0,
+    };
+
+    let base = SHARED_REGION_BASE_ARM64;
+    let slot = base + GUEST_PAGE_SIZE;
+    let target = base + 0x1100;
+    let diversity = 0x3142u64;
+    for version in [3, 5] {
+        // The cache starts with an executable page. The next page has an
+        // address-diverse authenticated pointer followed by a plain pointer.
+        let fixture = Fixture::new(&format!("auth-v{version}"));
+        let mut cache = vec![0; (2 * GUEST_PAGE_SIZE) as usize];
+        cache[..8].copy_from_slice(b"dyld_v1 ");
+        cache[0x58..0x68].fill(0xaa);
+        put32(&mut cache, 0x10, 0x200);
+        put32(&mut cache, 0x138, 0x200);
+        put32(&mut cache, 0x13c, 1);
+        put64(&mut cache, 0x200, base);
+        put64(&mut cache, 0x208, 2 * GUEST_PAGE_SIZE);
+        put64(&mut cache, 0x218, 0x300);
+        put64(&mut cache, 0x220, 28);
+        put32(&mut cache, 0x230, PROT_READ | PROT_EXEC);
+        put32(&mut cache, 0x234, PROT_READ | PROT_EXEC);
+        put32(&mut cache, 0x300, version);
+        put32(&mut cache, 0x304, GUEST_PAGE_SIZE as u32);
+        put32(&mut cache, 0x308, 2);
+        put64(&mut cache, 0x310, base);
+        cache[0x318..0x31a].copy_from_slice(&u16::MAX.to_le_bytes());
+        put32(&mut cache, 0x1000, 0xd73f_0a09); // blraa x16, x9
+        put32(&mut cache, 0x1100, 0xd400_1001); // svc #0x80
+        let (diversity_bit, next_bit, plain) = if version == 3 {
+            (32, 51, target)
+        } else {
+            (34, 52, target - base)
+        };
+        let auth = (1 << 63)
+            | (1 << next_bit)
+            | (1 << (diversity_bit + 16))
+            | (diversity << diversity_bit)
+            | (target - base);
+        put64(&mut cache, GUEST_PAGE_SIZE as usize, auth);
+        put64(&mut cache, GUEST_PAGE_SIZE as usize + 8, plain);
+        let original = fixture
+            .0
+            .join("rootfs/System/Library/dyld/dyld_shared_cache_arm64e");
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        fs::write(&original, &cache).unwrap();
+        {
+            // A runtime with only the original cache must also relocate the
+            // plain pointer, including V5's relative offset.
+            let mut vm = VmSpace::new();
+            let mut vfs = GuestVfs::open(&fixture.0).unwrap();
+            map_shared_cache(&mut vm, &mut vfs).unwrap();
+            assert_ne!(vm.read_u64(slot).unwrap(), target);
+            assert_eq!(vm.read_u64(slot + 8), Some(target));
+        }
+        fs::copy(&original, fixture.cache_path("")).unwrap();
+        let mappings =
+            parse_mappings_with_slide(&cache, &parse_cache_header(&cache).unwrap()).unwrap();
+        let mut prepared = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(fixture.cache_path(""))
+            .unwrap();
+        assert_eq!(
+            rebase_cache_file_slide0(&mut prepared, &mappings).unwrap(),
+            2
+        );
+        drop(prepared);
+        put64(&mut cache, GUEST_PAGE_SIZE as usize, target);
+        put64(&mut cache, GUEST_PAGE_SIZE as usize + 8, target);
+        assert_eq!(fs::read(fixture.cache_path("")).unwrap(), cache);
+
+        let mut vm = VmSpace::new();
+        let mut vfs = GuestVfs::open(&fixture.0).unwrap();
+        map_shared_cache(&mut vm, &mut vfs).unwrap();
+        let signed = vm.read_u64(slot).unwrap();
+        assert_ne!(signed, target);
+        assert_eq!(signed & ((1 << 47) - 1), target);
+        assert_eq!(vm.read_u64(slot + 8), Some(target));
+        let clock = HostClock::new();
+        let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+        let mut ctx = ThreadContext {
+            pc: base + 0x1000,
+            ..Default::default()
+        };
+        ctx.x[16] = signed;
+        ctx.x[9] = (diversity << 48) | slot;
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut ctx),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(ctx.pc, target + 4);
+
+        // The signed view stays private to this VM, including on the first write.
+        assert!(vm.write_bytes_force(slot + 8, &0u64.to_le_bytes()));
+        assert_eq!(vm.read_u64(slot), Some(signed));
+        assert_eq!(vm.read_u64(slot + 8), Some(0));
+        assert!(!vm.region_at_or_after(slot).unwrap().external_pager);
+        assert_eq!(fs::read(fixture.cache_path("")).unwrap(), cache);
+        drop(cpu);
+        drop(vm);
+        drop(vfs);
+
+        // A changed prepared slot fails instead of acquiring a signature for
+        // a target absent from the original record.
+        put64(&mut cache, GUEST_PAGE_SIZE as usize, target + 4);
+        fs::write(fixture.cache_path(""), &cache).unwrap();
+        let mut vm = VmSpace::new();
+        let mut vfs = GuestVfs::open(&fixture.0).unwrap();
+        map_shared_cache(&mut vm, &mut vfs).unwrap();
+        assert_eq!(vm.read_u64(slot), None);
+        drop(vm);
+        drop(vfs);
+
+        // Metadata disagreement must be caught before mapping executable pages.
+        cache[0x58] ^= 1;
+        fs::write(fixture.cache_path(""), &cache).unwrap();
+        let mut vm = VmSpace::new();
+        let mut vfs = GuestVfs::open(&fixture.0).unwrap();
+        assert!(
+            map_shared_cache(&mut vm, &mut vfs)
+                .unwrap_err()
+                .contains("UUID")
+        );
+        assert_eq!(vm.read_u64(base), None);
+    }
+}

@@ -104,7 +104,7 @@ fn authenticated_return_checks_the_signed_link_register() {
     assert_ne!(ctx.x[30], text);
 
     let mut invalid = ctx.clone();
-    invalid.x[30] ^= wsm::vm::GUEST_VA_MAX;
+    invalid.x[30] ^= 1 << 48;
     assert_eq!(
         cpu.run_until_event(&mut vm, &clock, &mut invalid),
         StepExit::UndefinedInsn {
@@ -163,6 +163,44 @@ fn authenticated_indirect_call_checks_the_target_before_linking() {
         cpu.run_until_event(&mut vm, &clock, &mut ctx),
         StepExit::Svc(0x80)
     );
+}
+
+#[test]
+fn authenticated_data_preserves_negative_sentinels_and_top_byte_tags() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0xdac1_0a11, // pacda x17, x16
+            0xaa11_03e0, // mov x0, x17
+            0xdac1_47e0, // xpacd x0
+            0xdac1_1a11, // autda x17, x16
+            SVC_80,
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    for pointer in [
+        u64::MAX,
+        u64::MAX - 1,
+        0x42ff_ffff_ffff_fffe,
+        0xab00_0001_0000_0000,
+    ] {
+        let mut ctx = ThreadContext {
+            pc: text,
+            ..Default::default()
+        };
+        ctx.x[16] = 0x6ae1_0000_0000_1000;
+        ctx.x[17] = pointer;
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut ctx),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(ctx.x[0], pointer);
+        assert_eq!(ctx.x[17], pointer);
+    }
 }
 
 #[test]
@@ -391,7 +429,7 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
     ctx.x[2] = 250;
     ctx.x[3] = 5;
     ctx.x[9] = 0xCAFE_0000_0000_1234;
-    ctx.x[10] = 0xABCD_0001_0004_0000; // tagged pointer for XPACI
+    ctx.x[10] = 0xAB4D_0001_0004_0000; // XPACI, lower address range (bit 55 clear)
     ctx.x[12] = 0x1111_2222_3333_4444;
     ctx.x[13] = 0x5555_6666_7777_8888;
     ctx.x[19] = func_addr;
@@ -404,7 +442,10 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
     let exit = cpu.run_until_event(&mut vm, &clock, &mut ctx);
     assert_eq!(exit, StepExit::Svc(0x80));
 
-    assert_eq!(ctx.x[10], 0x0000_0001_0004_0000, "XPACI strips the code PAC");
+    assert_eq!(
+        ctx.x[10], 0x0000_0001_0004_0000,
+        "XPACI strips the code PAC"
+    );
     assert_eq!(ctx.x[11] & 0xFFFF_FFFF, 0, "PACGA clears low 32 bits");
     assert_eq!(ctx.x[11], ctx.x[23], "PACGA reproduces the keyed code");
     assert_eq!(ctx.x[1], 100, "CASAL returns old value 100");
@@ -499,7 +540,10 @@ fn inline_read_only_pages_reject_stores_and_observe_protection_changes() {
             0xf900_0003, // str x3, [x0]
         ],
     );
-    let mut ctx = ThreadContext { pc: code, ..Default::default() };
+    let mut ctx = ThreadContext {
+        pc: code,
+        ..Default::default()
+    };
     ctx.x[0] = data;
     let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
     let step = cpu.run_until_event(&mut vm, &clock, &mut ctx);
