@@ -68,7 +68,7 @@ fn registration_authenticates_arm64e_thread_entries() {
 }
 
 #[test]
-fn fp16_fallback_resumes_at_the_next_instruction() {
+fn native_fp16_conversion_executes_following_instructions() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();
     let data = p.ctx.sp - 128;

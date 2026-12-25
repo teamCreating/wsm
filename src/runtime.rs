@@ -1,7 +1,6 @@
 //! macOS Darwin worker. CPU and private mappings stay local, Mach objects live in the session.
 
 mod boot;
-mod fp16;
 mod mach;
 mod mktimer;
 mod signature;
@@ -393,9 +392,6 @@ impl DarwinProcess {
                     // advanced the live PC. Emulation retires exactly one
                     // instruction, starting at the reported address.
                     self.ctx.pc = pc;
-                    if code == 0 && fp16::try_emulate(&mut self.ctx, word) {
-                        continue;
-                    }
                     let mut regs = String::new();
                     for r in 0..8 {
                         regs.push_str(&format!(" x{r}={:#x}", self.ctx.x[r]));

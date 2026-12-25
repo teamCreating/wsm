@@ -51,9 +51,9 @@
 
 ### C. RenderBox FP16 补全与 Dynarmic 异常恢复 PC 修复
 
-- **补全 RenderBox FP16 指令**（[src/runtime/fp16.rs](../src/runtime/fp16.rs)）：
-  - `login19` 暴露 `iconservicesagent` 触发 `0x0f339060`、`0x5f309001`（indexed `fmul`），`login20` 暴露 `0x9ee302c0`（`ucvtf h0, x22`）。
-  - 本轮补齐 indexed/vector/scalar `FMLA`/`FMLS`/`FMUL`/`FMULX`、`FADDP`、`FCMLT`、`FNEG` 及标量/SIMD 整数与 FP16 互转指令，修复 two-reg 零比较掩码，新增多组单测（默认近偶舍入，未模拟 FPCR 自定义舍入或 FPSR 标志；不修改 `vendor/dynarmic`）。
+- **RenderBox FP16 已迁移到 Dynarmic 原生执行**：
+  - `login19` 暴露的 indexed `fmul` 和 `login20` 暴露的 `ucvtf h0, x22` 现由 Dynarmic 直接译码和执行。
+  - indexed/vector/scalar 算术、比较、pairwise、平方根及标量/SIMD 整数转换均由 Dynarmic 处理。`src/runtime/fp16.rs` 和异常路径中的 Rust 手写回退已移除，新增 `fp16_arithmetic`、`fp16_compare` 和 `fp16_conversion` 直接执行回归。下面关于旧回退的描述保留为历史记录。
 - **修复 Dynarmic 异常后双倍步进 PC 的严重 Bug**（[src/runtime.rs](../src/runtime.rs)、[tests/phase4_threads.rs](../tests/phase4_threads.rs)）：
   - `login21` 中 `iconservicesagent` 越过 `0x196e520d8`（`ucvtf h0, x22`）后立刻在 `0x196e520e0`（`str h0, [x9, #0x10]`）写 `addr=0x110` 触发访存故障。
   - **根因**：`vendor/dynarmic` 在 `TranslatorVisitor::RaiseException` 抛出 `UnallocatedEncoding` 前已把 live PC 设为 `pc + 4`；WSM 的 `StepExit::UndefinedInsn` 模拟完成后又在当前 `ctx.pc` 上再加 4，直接跳过了 `0x196e520dc`（`ldp x9, x8, [x19, #0x10]`）！
@@ -116,7 +116,7 @@
 - **Git 状态**：`HEAD` 为 `697e412`，工作区共 **22 个已修改文件**、无未跟踪文件，`git diff --check` 干净。**切勿 `git reset` 回退已有提交或改动 `vendor/dynarmic`**。
   - 主要改动清单：
     - 容器与权限：[src/vfs.rs](../src/vfs.rs)、[src/runtime/files.rs](../src/runtime/files.rs)、[src/runtime/files/attrs.rs](../src/runtime/files/attrs.rs)、[src/runtime/spawn.rs](../src/runtime/spawn.rs)、[src/runtime/boot.rs](../src/runtime/boot.rs)、[tests/phase4_files.rs](../tests/phase4_files.rs)、[tests/phase5_vault.rs](../tests/phase5_vault.rs)；
-    - 进程信号、`KERN_PROC_ALL` 与 FP16：[src/ipc.rs](../src/ipc.rs)、[src/ipc/kernel.rs](../src/ipc/kernel.rs)、[src/runtime.rs](../src/runtime.rs)、[src/runtime/fp16.rs](../src/runtime/fp16.rs)、[src/runtime/threads.rs](../src/runtime/threads.rs)、[tests/phase4_spawn.rs](../tests/phase4_spawn.rs)、[tests/phase4_threads.rs](../tests/phase4_threads.rs)；
+    - 进程信号、`KERN_PROC_ALL` 与 FP16：[src/ipc.rs](../src/ipc.rs)、[src/ipc/kernel.rs](../src/ipc/kernel.rs)、[src/runtime.rs](../src/runtime.rs)、[src/runtime/threads.rs](../src/runtime/threads.rs)、[tests/phase4_spawn.rs](../tests/phase4_spawn.rs)、[tests/phase4_threads.rs](../tests/phase4_threads.rs)；
     - Mach VM 区域查询：[src/vm.rs](../src/vm.rs)、[src/runtime/mach.rs](../src/runtime/mach.rs)、[tests/phase5_memory_entry.rs](../tests/phase5_memory_entry.rs)；
     - 图形验收与文档：[src/session.rs](../src/session.rs)、[tests/common/gui_session.rs](../tests/common/gui_session.rs)、[tests/common/win_input.rs](../tests/common/win_input.rs)、[tests/phase5_graphics.rs](../tests/phase5_graphics.rs)、[docs/reims-vgpu.md](../docs/reims-vgpu.md)。
   - **待格式化**：部分修改文件尚未统一执行 `rustfmt --edition 2024 --config skip_children=true <modified_files>`（注意仓库有大量历史未格式化文件，**不要**跑全仓 `cargo fmt --all`）。
@@ -163,4 +163,4 @@
    cargo test --locked --release --test phase5_iokit -- --include-ignored --nocapture --test-threads=1
    ```
    并保证最终代码上跑通一次无缓存冷启动 `phase5_graphics::window_server_desktop`。
-4. 全套验收与目视确认通过后，按实测结果同步更新 [docs/07-roadmap.md](07-roadmap.md)、[docs/reims-vgpu.md](reims-vgpu.md)、[docs/phase5-services.md](phase5-services.md) 与 [README.md](../README.md) 的阶段状态与复测命令（并按需说明限制项，如 FP16 兜底暂不模拟 FPCR/FPSR、已打开描述符权限缓存语义等）。
+4. 全套验收与目视确认通过后，按实测结果同步更新 [docs/07-roadmap.md](07-roadmap.md)、[docs/reims-vgpu.md](reims-vgpu.md)、[docs/phase5-services.md](phase5-services.md) 与 [README.md](../README.md) 的阶段状态与复测命令（并按需说明已打开描述符权限缓存语义等限制项）。

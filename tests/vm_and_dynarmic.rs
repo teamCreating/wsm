@@ -78,6 +78,216 @@ fn dynarmic_fcmgt_fp16_respects_active_lanes_fpcr_and_fpsr() {
 }
 
 #[test]
+fn dynarmic_fcmgt_fp16_preserves_flags_and_handles_rhs_nan() {
+    const FZ16: u32 = 1 << 19;
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    // The destination aliases the right operand. The high lanes must be ignored.
+    map_code(&mut vm, text, &[0x2eca_258a]); // fcmgt v10.4h, v12.4h, v10.4h
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    // One NaN at a time so neither form can hide a missing invalid flag.
+    // Lanes 0 and 2 compare zero with negative subnormals.
+    for (rhs, fpcr, expected, flags) in [
+        (0x0000_83ff_0000_8001, 0, 0x0000_ffff_0000_ffff, DZC),
+        (0x0000_83ff_7c01_8001, 0, 0x0000_ffff_0000_ffff, DZC | IOC),
+        (0x7e00_83ff_0000_8001, FZ16, 0, DZC | IOC),
+    ] {
+        let mut ctx = ThreadContext {
+            pc: text,
+            fpcr,
+            fpsr: DZC,
+            ..Default::default()
+        };
+        ctx.v[10] = [rhs, u64::MAX];
+        let step = cpu.step_one(&mut vm, &clock, &mut ctx);
+        assert!(matches!(step, StepExit::Halted { .. }), "{step:?}");
+        assert_eq!(ctx.pc, text + 4);
+        assert_eq!(ctx.v[10], [expected, 0]);
+        assert_eq!(ctx.fpsr, flags, "rhs={rhs:#x}");
+    }
+}
+
+#[test]
+fn dynarmic_fp16_vector_sign_operations_preserve_payload_and_flags() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0x0ef8_f820, // fabs v0.4h, v1.4h
+            0x6ef8_f821, // fneg v1.8h, v1.8h
+            SVC_80,
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: text,
+        fpcr: (1 << 25) | (1 << 19), // DN and FZ16
+        fpsr: 1 << 1,                // DZC
+        ..Default::default()
+    };
+    ctx.v[0] = [u64::MAX; 2];
+    ctx.v[1] = [0xfc01_8000_8001_3c00, 0x7e02_7c00_0000_bc00];
+
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::Svc(0x80)
+    );
+    assert_eq!(ctx.v[0], [0x7c01_0000_0001_3c00, 0]);
+    assert_eq!(ctx.v[1], [0x7c01_0000_0001_bc00, 0xfe02_fc00_8000_3c00]);
+    assert_eq!(ctx.fpsr, 1 << 1);
+}
+
+#[test]
+fn dynarmic_fp16_vector_sqrt_obeys_fpcr_and_keeps_inactive_lanes_clear() {
+    const IOC: u32 = 1;
+    const DZC: u32 = 1 << 1;
+    const IXC: u32 = 1 << 4;
+    const FZ16: u32 = 1 << 19;
+    const ROUND_UP: u32 = 1 << 22;
+    const DN: u32 = 1 << 25;
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0x2ef9_f800, // fsqrt v0.4h, v0.4h
+            0xd53b_4420, // mrs x0, fpsr
+            SVC_80,
+            0x6ef9_f800, // fsqrt v0.8h, v0.8h
+            0xd53b_4420, // mrs x0, fpsr
+            SVC_80,
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    for (offset, fpcr, result, flags) in [
+        (0, 0, [0x8000_0c00_3da8_4000, 0], IXC),
+        (0, ROUND_UP | FZ16, [0x8000_0000_3da9_4000, 0], IXC),
+        (
+            12,
+            0,
+            [0x8000_0c00_3da8_4000, 0x7e11_fe01_7e00_7c00],
+            IOC | IXC,
+        ),
+        (
+            12,
+            DN,
+            [0x8000_0c00_3da8_4000, 0x7e00_7e00_7e00_7c00],
+            IOC | IXC,
+        ),
+    ] {
+        let mut ctx = ThreadContext {
+            pc: text + offset,
+            fpcr,
+            fpsr: DZC,
+            ..Default::default()
+        };
+        ctx.v[0] = [0x8000_0001_4000_4400, 0x7e11_fc01_bc00_7c00];
+        let mut block_ctx = ctx.clone();
+
+        let step = cpu.step_one(&mut vm, &clock, &mut ctx);
+        assert!(matches!(step, StepExit::Halted { .. }), "{step:?}");
+        assert_eq!(ctx.pc, text + offset + 4);
+        assert_eq!(ctx.v[0], result);
+        assert_eq!(ctx.fpsr, DZC | flags);
+
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut block_ctx),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(block_ctx.v[0], result);
+        assert_eq!(block_ctx.x[0], u64::from(DZC | flags));
+        assert_eq!(block_ctx.fpsr, DZC | flags);
+    }
+}
+
+#[test]
+fn dynarmic_fp16_pairwise_reduces_each_source_in_lane_order() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    // Each fixture gives the vector and scalar encodings, followed by
+    // the adjacent-pair results for the two vector operands.
+    let cases = [
+        (
+            0x2e42_1421,
+            0x5e30_d821,
+            [0x3c00, 0x4400, 0xc500, 0],
+            [0x4500, 0x4200, 0x7e55, 0x7e21],
+        ), // faddp
+        (
+            0x2e42_3421,
+            0x5e30_f821,
+            [0x4000, 0x4200, 0xc000, 0],
+            [0x4400, 0x4500, 0x7e55, 0x7e21],
+        ), // fmaxp
+        (
+            0x2ec2_3421,
+            0x5eb0_f821,
+            [0xbc00, 0x3c00, 0xc200, 0x8000],
+            [0x3c00, 0xc000, 0x7e55, 0x7e21],
+        ), // fminp
+        (
+            0x2e42_0421,
+            0x5e30_c821,
+            [0x4000, 0x4200, 0xc000, 0],
+            [0x4400, 0x4500, 0x3c00, 0x7e21],
+        ), // fmaxnmp
+        (
+            0x2ec2_0421,
+            0x5eb0_c821,
+            [0xbc00, 0x3c00, 0xc200, 0x8000],
+            [0x3c00, 0xc000, 0x3c00, 0x7e21],
+        ), // fminnmp
+    ];
+    let words: Vec<u32> = cases
+        .iter()
+        .flat_map(|&(vector, scalar, _, _)| {
+            [vector, SVC_80, vector | (1 << 30), SVC_80, scalar, SVC_80]
+        })
+        .collect();
+    map_code(&mut vm, text, &words);
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let pack = |lanes: [u16; 4]| {
+        lanes
+            .into_iter()
+            .enumerate()
+            .fold(0, |value, (lane, bits)| {
+                value | (u64::from(bits) << (16 * lane))
+            })
+    };
+    for (i, &(vector, _, n, m)) in cases.iter().enumerate() {
+        for (offset, expected, fpsr) in [
+            (0, [pack([n[0], n[1], m[0], m[1]]), 0], 0),
+            (8, [pack(n), pack(m)], 1), // IOC from the last lane of Vm
+            (16, [u64::from(n[0]), 0], 0),
+        ] {
+            let mut ctx = ThreadContext {
+                pc: text + i as u64 * 24 + offset,
+                ..Default::default()
+            };
+            // Vd aliases Vn in every form.
+            ctx.v[1] = [0x4200_3c00_bc00_4000, 0x8000_0000_c200_c000];
+            ctx.v[2] = [0xc000_4500_3c00_4400, 0xbc00_7c21_3c00_7e55];
+            assert_eq!(
+                cpu.run_until_event(&mut vm, &clock, &mut ctx),
+                StepExit::Svc(0x80),
+                "family={vector:#010x}, offset={offset}"
+            );
+            assert_eq!(ctx.v[1], expected, "family={vector:#010x}, offset={offset}");
+            assert_eq!(ctx.fpsr, fpsr, "family={vector:#010x}, offset={offset}");
+        }
+    }
+}
+
+#[test]
 fn authenticated_return_checks_the_signed_link_register() {
     let mut vm = VmSpace::new();
     let clock = HostClock::new();

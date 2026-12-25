@@ -58,8 +58,8 @@
 3. **`iconservicesagent` 在 `RenderBox` 的 FP16 SIMD 指令触发未译码异常（18 次），导致 `Dock` 主线程死等图标生成**
    - **现象**：`login17` 中 `iconservicesagent` 反复在 `RenderBox.framework` `pc=0x196e2bf64 insn=0x2eca2580` 触发 `guest exception code=0`（`UnallocatedEncoding`）；同时 `Dock` 主线程 8 次采样全部停在 `IconServices.framework!___46-[ISConcreteIcon generateImageWithDescriptor:]_block_invoke` 同步等待 `iconservicesagent`。
    - **精确根因**：`0x2eca2580` 为 ARMv8.2-A FEAT_FP16 向量指令 `fcmgt v0.4h, v12.4h, v10.4h`（扫描 `RenderBox` `__text` 另含 `fadd/fsub/fmul/fcmeq/fmla .4h`）。当前 `vendor/dynarmic`（处于 `.gitignore`，本轮按用户要求不修改 `vendor/dynarmic`）的 `a64.inc` 注释掉了上述 FP16 SIMD 译码。
-   - **已实施修复**：新增 [src/runtime/fp16.rs](../src/runtime/fp16.rs)，在 [src/runtime.rs](../src/runtime.rs) 的 `StepExit::UndefinedInsn { code: 0 }` 分支拦截未译码的 FP16 SIMD three-same 与 two-register misc 指令进行 IEEE-754 精确模拟，已通过 2 项单元测试（含 `0x2eca2580` 实测编码）。
-   - **说明**：该模块是针对 `vendor/dynarmic` 缺失 FP16 SIMD 译码的过渡兜底；用户已确认 `dynarmic` 侧暂不改动。若后续上游/本地 `dynarmic` 补齐 FP16 SIMD 原生译码，可移除此 fallback。
+   - **历史记录**：早期版本曾在 [src/runtime.rs](../src/runtime.rs) 的 `StepExit::UndefinedInsn { code: 0 }` 分支使用 Rust FP16 回退。该路径已由 Dynarmic 原生 FEAT_FP16 译码和执行取代，当前版本不再包含 `src/runtime/fp16.rs`。
+   - **状态更新（2026-12-25）**：Dynarmic 集成已补齐原生 FP16 执行，`src/runtime/fp16.rs` 及运行时 fallback 已删除。FP16 算术、比较与转换直接执行测试分别为 6/6、4/4、5/5 通过。转换回归还覆盖负数转无符号整数的舍入边界，`FCVTNU(-0.5)` 舍入到零只报告 IXC，`FCVTAU(-0.5)` 舍入到负一报告 IOC。
 
 ---
 
@@ -80,7 +80,7 @@
 - **Git 状态**：基于提交 `429c994`（无新增提交），工作区共 20 个已修改文件与 6 个未跟踪路径。**切勿 `git reset` 回退已有提交或用户修改（如 `README.md` 与 `docs/images/lock-screen.png`）**。
   - 本轮新增/主要改动：
     - [src/ipc.rs](../src/ipc.rs)、[src/ipc/kernel.rs](../src/ipc/kernel.rs)、[src/ipc/kernel/queue.rs](../src/ipc/kernel/queue.rs)、[src/runtime/mach.rs](../src/runtime/mach.rs)、[src/runtime/spawn.rs](../src/runtime/spawn.rs)、[src/runtime/events.rs](../src/runtime/events.rs)、[src/runtime/threads.rs](../src/runtime/threads.rs)：MIG `3215` 与 syscall `520` 完整实现；
-    - [src/runtime.rs](../src/runtime.rs)、[src/runtime/files/attrs.rs](../src/runtime/files/attrs.rs)、[src/runtime/fp16.rs](../src/runtime/fp16.rs)：`__persona`/`__gettid` 返回 `ESRCH`、`__mac_syscall("Sandbox", 5/6)`、`ATTR_CMN_DATA_PROTECT_FLAGS`、`hw.product` 与 FP16 SIMD fallback；
+    - [src/runtime.rs](../src/runtime.rs)、[src/runtime/files/attrs.rs](../src/runtime/files/attrs.rs)：`__persona`/`__gettid` 返回 `ESRCH`、`__mac_syscall("Sandbox", 5/6)`、`ATTR_CMN_DATA_PROTECT_FLAGS`、`hw.product` 与当时的 FP16 回退（现由 Dynarmic 执行）；
     - [tests/phase5_identity.rs](../tests/phase5_identity.rs)、[tests/phase4_spawn.rs](../tests/phase4_spawn.rs)：对应单元测试（均已通过，且最新 `release` 版 `wsm.exe` / `wsm-sessiond.exe` 已编译就绪）。
 - **无残留进程**：当前无运行中的 `wsm.exe`、`wsm-sessiond.exe` 或 `cargo.exe`。
 - **磁盘空间**：`E:` 盘当前可用 **5.07 GiB**（已清理 `login16`/`login17` 及早期冗余 `.bmp` 帧，保留关键 `.png` 证据图与 `target/phase5/cache86`、`login17.log`）。
