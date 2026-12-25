@@ -17,7 +17,9 @@ cargo test --workspace --release --all-targets
 cargo run --release --example loop
 ```
 
-Git 从 WSM 维护的 fork 拉取固定提交及其构建依赖。随后三条 Cargo 命令依次运行[三后端对照示例](src/main.rs)、工作区常规测试和倒计时循环。依赖本地 Apple 固件的测试需单独启用。当前 fork 的指针认证支持仍有缺口，依赖相关指令的 arm64e 启动流程需要单独验证。
+Git 从 [WSM 维护的 Dynarmic 分支](https://github.com/yushu789/dynarmic/tree/wsm/compat) 拉取子模块指定的提交及其构建依赖。随后三条 Cargo 命令依次运行[三后端对照示例](src/main.rs)、工作区常规测试和倒计时循环。依赖本地 Apple 固件的测试需单独启用。
+
+**已有 `runtime-out` 的用户请同时保留 `rootfs/` 中的原始 dyld 共享缓存和 `cache/` 中的预处理副本。** Windows x64 装载器从原始 V3/V5 链读取认证信息，核对预处理副本后按进程生成签名。原始缓存缺失或版本不符时，需要从同一份 IPSW 恢复。详见 [arm64e 装载与认证](docs/03-translator.md#arm64e-装载与认证)。
 
 ## Phase 5 系统服务与图形登录验收
 
