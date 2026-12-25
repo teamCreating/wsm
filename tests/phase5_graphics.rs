@@ -53,6 +53,7 @@ enum Stage {
     },
     LoggingOut {
         aqua: u32,
+        finder: u32,
         agent: u32,
     },
     Returning {
@@ -493,6 +494,7 @@ fn window_server_desktop() {
     let mut next_probe = Duration::ZERO;
     let mut next_desktop_check = Duration::ZERO;
     let mut stable = gui_session::Stable::default();
+    let mut stable_finder = gui_session::Stable::default();
     let mut domain = gui_session::State::Pending;
     let require_stable = std::env::var("WSM_REQUIRE_STABLE_CONTENT").as_deref() != Ok("0");
     let require_movement = std::env::var("WSM_REQUIRE_CURSOR_MOVEMENT").as_deref() == Ok("1");
@@ -568,11 +570,19 @@ fn window_server_desktop() {
         };
         // The bootstrap domain can disappear while the old producer is
         // still shutting down. Keep observing it across process restarts.
-        if let Stage::LoggingOut { aqua, agent } = stage {
+        if let Stage::LoggingOut {
+            aqua,
+            finder,
+            agent,
+        } = stage
+        {
             if elapsed >= next_probe {
                 domain = probe(&mut ipc);
                 next_probe = start.elapsed() + Duration::from_secs(10);
-                if domain == gui_session::State::Absent && !ipc.process_alive(aqua) {
+                if domain == gui_session::State::Absent
+                    && !ipc.process_alive(aqua)
+                    && !ipc.process_alive(finder)
+                {
                     stage = Stage::Returning { agent };
                     content.restart(&ipc.last_presentation().unwrap().unwrap());
                     eprintln!("login: original Aqua process exited and domain absent");
@@ -658,8 +668,22 @@ fn window_server_desktop() {
                 }
                 domain = result;
                 stable.observe(domain, start.elapsed());
+                let finder = ipc
+                    .processes()
+                    .unwrap()
+                    .into_iter()
+                    .find(|p| p.user[1] == 501 && p.comm.starts_with(b"Finder\0"));
+                let finder = finder_state(&mut ipc, finder.map(|p| p.pid));
+                stable_finder.observe(finder, start.elapsed());
                 next_probe = start.elapsed() + Duration::from_secs(8);
-                if let gui_session::State::Running { pid, .. } = domain
+                if let gui_session::State::Running { pid, asid, .. } = domain
+                    && let gui_session::State::Running {
+                        pid: finder,
+                        asid: finder_asid,
+                        ..
+                    } = finder
+                    && finder_asid == asid
+                    && stable_finder.ready()
                     && stable.ready()
                     && content.stable(elapsed)
                     && elapsed >= next_desktop_check
@@ -677,14 +701,33 @@ fn window_server_desktop() {
                         eprintln!("login: waiting for the foreground application's menu bar");
                         continue;
                     }
-                    let current = ipc.last_presentation().unwrap().unwrap();
-                    content.observe(&current, start.elapsed());
-                    if !content.stable(start.elapsed()) || !ipc.process_alive(pid) {
+                    if !desktop_menus(
+                        &window,
+                        &mut ipc,
+                        dir,
+                        session.id(),
+                        start + Duration::from_secs(observe),
+                    ) {
                         continue;
                     }
+                    let current = ipc.last_presentation().unwrap().unwrap();
+                    content.observe(&current, start.elapsed());
+                    if !content.stable(start.elapsed())
+                        || !ipc.process_alive(pid)
+                        || !ipc.process_alive(finder)
+                    {
+                        continue;
+                    }
+                    eprintln!(
+                        "login: Finder PID {finder} in Aqua session {asid} passed both menu checks"
+                    );
                     window.logout();
                     eprintln!("login: requested logout at {:?}", start.elapsed());
-                    stage = Stage::LoggingOut { aqua: pid, agent };
+                    stage = Stage::LoggingOut {
+                        aqua: pid,
+                        finder,
+                        agent,
+                    };
                     next_probe = start.elapsed() + Duration::from_secs(5);
                 }
             }
@@ -1023,6 +1066,24 @@ fn restore_aqua_launchservices_cache(data: &Path) {
     eprintln!("login: restored LaunchServices stores to the test Data volume");
 }
 
+fn finder_state(ipc: &mut Client, pid: Option<u32>) -> gui_session::State {
+    if let Some(pid) = pid
+        && let Ok(token) = ipc.process_audit_token(pid)
+        && token[0] == 501
+        && token[1] == 501
+        && token[5] == pid
+        && !matches!(token[6], 0 | 100_001 | u32::MAX)
+    {
+        gui_session::State::Running {
+            label: "com.apple.Finder",
+            pid,
+            asid: token[6],
+        }
+    } else {
+        gui_session::State::Pending
+    }
+}
+
 fn aqua_desktop(
     session: &Session,
     worker: &impl Fn() -> Command,
@@ -1107,40 +1168,11 @@ fn aqua_desktop(
                 next_status = Instant::now() + Duration::from_secs(30);
             }
         }
-        last_state = if let Some(finder) = finder
-            && let Ok(token) = ipc.process_audit_token(finder.pid)
-            && token[0] == 501
-            && token[1] == 501
-            && token[5] == finder.pid
-            && !matches!(token[6], 0 | 100_001 | u32::MAX)
-        {
-            gui_session::State::Running {
-                label: "com.apple.Finder",
-                pid: finder.pid,
-                asid: token[6],
-            }
-        } else {
-            gui_session::State::Pending
-        };
+        last_state = finder_state(&mut ipc, finder.map(|p| p.pid));
         stable.observe(last_state, submitted.elapsed());
         if let gui_session::State::Running { pid, .. } = last_state
             && stable.ready()
-            && menu_interactive(
-                &window,
-                &mut ipc,
-                capture,
-                session.id(),
-                ("Apple", 0.014),
-                deadline,
-            )
-            && menu_interactive(
-                &window,
-                &mut ipc,
-                capture,
-                session.id(),
-                ("Finder", 0.038),
-                deadline,
-            )
+            && desktop_menus(&window, &mut ipc, capture, session.id(), deadline)
             && ipc.process_alive(pid)
         {
             eprintln!(
@@ -1225,6 +1257,18 @@ fn returned_login_responds(
         snapshot_until(ipc, capture, session, "returned login cleared", cutoff(10))
             .is_some_and(|cleared| field_responded(&empty.field, &typed.field, &cleared.field))
     })
+}
+
+fn desktop_menus(
+    window: &win_input::Window,
+    ipc: &mut Client,
+    capture: &Path,
+    session: u32,
+    deadline: Instant,
+) -> bool {
+    [("Apple", 0.014), ("Finder", 0.038)]
+        .into_iter()
+        .all(|menu| menu_interactive(window, ipc, capture, session, menu, deadline))
 }
 
 fn menu_interactive(
