@@ -711,9 +711,26 @@ impl DarwinProcess {
         if self.threads.registration.is_some() || start == 0 || !(8..=65536).contains(&size) {
             return Err(EINVAL);
         }
+        // bsdthread_register accepts code addresses. arm64e libpthread passes
+        // C function pointers, signed with IA and discriminator zero.
+        let entry = |pointer| {
+            let address = if pointer < crate::vm::GUEST_VA_MAX {
+                pointer
+            } else {
+                self.vm
+                    .pointer_auth_keys
+                    .as_ref()?
+                    .authenticate_function_pointer(pointer)?
+            };
+            self.vm.fetch_code_u32(address).map(|_| address)
+        };
         let mut reg = Registration {
-            start,
-            workq,
+            start: entry(start).ok_or(EINVAL)?,
+            workq: if workq == 0 {
+                0
+            } else {
+                entry(workq).ok_or(EINVAL)?
+            },
             size,
             tsd: 0,
             port_offset: None,

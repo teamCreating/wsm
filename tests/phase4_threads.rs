@@ -36,6 +36,38 @@ fn register(p: &mut DarwinProcess, start: u64) {
 }
 
 #[test]
+fn registration_authenticates_arm64e_thread_entries() {
+    use wsm::commpage::HostClock;
+    use wsm::dynarmic::{DynarmicCpu, StepExit};
+
+    let f = Fixture::new();
+    let mut p = f.spawn("/").unwrap();
+    let start = p.loaded.entry_pc;
+    p.ctx.pc = code(&mut p, &[0xdac1_23e0]); // paciza x0
+    p.ctx.x[0] = start;
+    let clock = HostClock::new();
+    let mut cpu = DynarmicCpu::new(&mut p.vm, &clock, 0).unwrap();
+    assert!(matches!(
+        cpu.step_one(&mut p.vm, &clock, &mut p.ctx),
+        StepExit::Halted { .. }
+    ));
+    drop(cpu);
+    let signed = p.ctx.x[0];
+    assert_ne!(signed, start);
+    let invalid = start
+        | if signed ^ start == (1 << 48) {
+            1 << 49
+        } else {
+            1 << 48
+        };
+    assert_eq!(
+        trap(&mut p, 366, &[signed, invalid, GUEST_PAGE_SIZE, 0, 0]),
+        22
+    );
+    register(&mut p, signed);
+}
+
+#[test]
 fn fp16_fallback_resumes_at_the_next_instruction() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();
