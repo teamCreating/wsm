@@ -6,16 +6,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: wsm-firmware
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
 env:
   RUSTUP_TOOLCHAIN: 1.90.0-x86_64-pc-windows-msvc
 
 jobs:
   firmware:
     name: CLI, launchd and Aqua on Windows x64
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'teamCreating/wsm' && github.ref == 'refs/heads/main'
     runs-on:
       group: wsm-firmware
-      labels: [self-hosted, Windows, X64]
+      labels: [self-hosted, Windows, X64, wsm-interactive]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -23,18 +31,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Check runner prerequisites
-        run: |
-          if ((Get-Process -Id $PID).SessionId -eq 0) {
-            throw 'Run the firmware runner in an interactive Windows desktop session.'
-          }
-          if (-not $env:WSM_RUNTIME_DIR -or -not [IO.Path]::IsPathFullyQualified($env:WSM_RUNTIME_DIR) -or
-              -not (Test-Path -LiteralPath (Join-Path $env:WSM_RUNTIME_DIR 'manifest.json') -PathType Leaf)) {
-            throw 'Set WSM_RUNTIME_DIR on the runner to a prepared firmware directory.'
-          }
-          if (-not $env:WSM_REIMS_DLL -or -not [IO.Path]::IsPathFullyQualified($env:WSM_REIMS_DLL) -or
-              -not (Test-Path -LiteralPath $env:WSM_REIMS_DLL -PathType Leaf)) {
-            throw 'Set WSM_REIMS_DLL on the runner to the local Reims graphics DLL.'
-          }
+        run: ./scripts/firmware-runner.ps1 -Mode Check
       - name: Set up Rust
         run: |
           "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'wsm')" >> $env:GITHUB_ENV
@@ -54,7 +51,7 @@ jobs:
           WSM_TEST_STARTUP: '0'
           WSM_OBSERVE_SECONDS: '2100'
         run: |
-          Remove-Item Env:WSM_STARTUP_DATA_DIR, Env:WSM_CAPTURE_FRAMES_DIR -ErrorAction SilentlyContinue
+          Remove-Item Env:WSM_STARTUP_DATA_DIR, Env:WSM_CAPTURE_FRAMES_DIR, Env:WSM_AQUA_FIRST_LOGIN, Env:WSM_AQUA_VAULT_CACHE, Env:WSM_DATA_DIR -ErrorAction SilentlyContinue
           $log = Join-Path $env:RUNNER_TEMP 'wsm-aqua.log'
           cargo test --locked --release --test phase5_graphics window_server_desktop -- --ignored --nocapture --test-threads=1 *> $log
           $result = $LASTEXITCODE

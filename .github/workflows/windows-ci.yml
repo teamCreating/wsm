@@ -29,3 +29,14 @@ jobs:
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
       - name: Test workspace
         run: cargo test --locked --workspace --release --all-targets --no-fail-fast
+      - name: Verify firmware runner installer without registering a runner
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'wsm-runner'
+          ./scripts/firmware-runner.ps1 -Mode Install -RunnerDir $dir
+          foreach ($file in 'config.cmd', 'run.cmd', 'bin/Runner.Listener.exe') {
+            if (!(Test-Path -LiteralPath (Join-Path $dir $file) -PathType Leaf)) {
+              throw "Runner package is missing $file"
+            }
+          }
+          & (Join-Path $dir 'bin/Runner.Listener.exe') --version

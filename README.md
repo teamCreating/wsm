@@ -25,7 +25,7 @@ Git 从 [WSM 维护的 Dynarmic 分支](https://github.com/yushu789/dynarmic/tre
 
 [Windows regression tests](.github/workflows/windows-ci.yml) 在推送到 `main` 或提交面向 `main` 的 PR 时递归拉取子模块，并用 Rust 1.90.0 和 MSVC x64 运行全工作区的 release 测试。
 
-[Local firmware acceptance](.github/workflows/firmware.yml) 可从 `main` 手动运行，依次检查真实固件 CLI、`launchd` 与 XPC、Aqua 菜单和注销。在独立的交互式 Windows x64 runner 上设置 `WSM_RUNTIME_DIR` 和 `WSM_REIMS_DLL` 的本机绝对路径。把 runner 放进 `wsm-firmware` 组织 runner group，并将该组的工作流访问限制为 `teamCreating/wsm/.github/workflows/firmware.yml@refs/heads/main`。固件和图形 DLL 由 runner 本机提供。参见 [GitHub runner group 访问配置](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)和[图形验收前置条件](docs/reims-vgpu.md#真实固件验证)。
+[Local firmware acceptance](.github/workflows/firmware.yml) 可从 `main` 手动运行，依次检查真实固件 CLI、`launchd` 与 XPC、Aqua 菜单和注销。请按[交互式 Windows runner 配置指南](docs/firmware-runner.md)限制组织组的工作流权限，再用 [PowerShell 脚本](scripts/firmware-runner.ps1)检查环境、安装和启动一次性 runner。固件和图形 DLL 由专用执行机提供。
 
 ## Phase 5 系统服务与图形登录验收
 
