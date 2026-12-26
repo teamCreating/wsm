@@ -17,6 +17,7 @@ sha2 = "0.10"
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 getrandom = "0.4"
 hmac = "0.12"
+image-webp = "0.2.4"
 subtle = "2.6"
 plist = "1.7"
 tempfile = "3"

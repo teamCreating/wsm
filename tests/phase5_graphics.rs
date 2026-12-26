@@ -1304,7 +1304,7 @@ fn menu_interactive(
     window.click(x, 0.013);
     let open_deadline = cutoff(20);
     let mut opened = None;
-    let stage = format!("{menu} menu opened");
+    let stage = format!("waiting for {menu} menu to open");
     while Instant::now() < open_deadline {
         thread::sleep(Duration::from_millis(400));
         let Some(frame) = snapshot_until(ipc, capture, session, &stage, open_deadline) else {
@@ -1312,25 +1312,42 @@ fn menu_interactive(
         };
         let changed = changed_field_pixels(&before.menu_area, &frame.menu_area);
         if changed > before.menu_area.len() / 80 {
+            eprintln!("login: {menu} menu opened ({changed} changed pixels)");
             opened = Some(changed);
             break;
         }
     }
     window.tap(0x01); // Escape dismisses the menu without invoking a command.
     let close_deadline = cutoff(15);
-    let changed = opened?;
-    let stage = format!("{menu} menu closed");
+    let Some(changed) = opened else {
+        eprintln!("login: {menu} menu did not open before the deadline");
+        return None;
+    };
+    // A menu can be painted before it accepts key events. Retry Escape only
+    // while fresh frames still show the popup, within the original deadline.
+    let mut retry_at = cutoff(4);
+    let mut remaining = changed;
+    let stage = format!("waiting for {menu} menu to close");
     while Instant::now() < close_deadline {
         thread::sleep(Duration::from_millis(400));
         let Some(closed) = snapshot_until(ipc, capture, session, &stage, close_deadline) else {
             break;
         };
-        if closed.menu_visible
-            && changed_field_pixels(&before.menu_area, &closed.menu_area) < changed / 8
-        {
+        remaining = changed_field_pixels(&before.menu_area, &closed.menu_area);
+        if closed.menu_visible && remaining < changed / 8 {
+            eprintln!("login: {menu} menu closed ({remaining} changed pixels)");
             return Some(closed);
         }
+        if remaining >= changed / 2 && Instant::now() >= retry_at && Instant::now() < close_deadline
+        {
+            eprintln!(
+                "login: {menu} menu still visible ({remaining} changed pixels), retrying Escape"
+            );
+            window.tap(0x01);
+            retry_at = cutoff(4);
+        }
     }
+    eprintln!("login: {menu} menu did not close ({remaining} changed pixels)");
     None
 }
 
@@ -1350,9 +1367,9 @@ struct Snapshot {
 // On the test display the foreground application's menus occupy the top
 // left. Require horizontal text edges across multiple labels. The gradient
 // that appears during login, the wallpaper and the clock are insufficient.
-fn menu_visible(bgra: &[u8], width: usize, height: usize) -> bool {
+fn menu_visible(pixels: &[u8], width: usize, height: usize) -> bool {
     let mut bands = [0usize; 5];
-    for row in bgra.chunks_exact(width * 4).take(height / 40) {
+    for row in pixels.chunks_exact(width * 4).take(height / 40) {
         for (i, count) in bands.iter_mut().enumerate() {
             let left = width * i / 20;
             let right = width * (i + 1) / 20;
@@ -1385,7 +1402,7 @@ fn desktop_needs_application_menus_beyond_a_gradient_or_clock() {
 }
 
 // Request exactly one completed desktop frame. The display writes its
-// top-down BGRA bitmap before publishing the corresponding serial.
+// lossless WebP image before publishing the corresponding serial.
 // Returns `None` if WindowServer emits no new frame within 30 seconds (e.g. a
 // static desktop); `capture_next_frame` remains armed for the next frame.
 fn snapshot(ipc: &mut Client, dir: &Path, session: u32, stage: &str) -> Option<Snapshot> {
@@ -1413,17 +1430,21 @@ fn snapshot_until(
         assert_eq!(previous.producer_pid, current.producer_pid);
         while serial < current.serial {
             serial += 1;
-            let path = dir.join(format!("wsm-{session}-frame-{serial:06}.bmp"));
+            let path = dir.join(format!("wsm-{session}-frame-{serial:06}.webp"));
             if !path.exists() {
                 continue;
             }
             eprintln!("login: {stage} captured at {}", path.display());
-            let image = std::fs::read(path).unwrap();
+            let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+            let mut decoder = image_webp::WebPDecoder::new(reader).unwrap();
+            assert_eq!(decoder.dimensions(), (current.width, current.height));
+            assert!(decoder.has_alpha(), "desktop capture must use RGBA");
             let (w, h) = (current.width as usize, current.height as usize);
-            assert_eq!(image.len(), 54 + 4 * w * h);
+            let mut image = vec![0; 4 * w * h];
+            decoder.read_image(&mut image).unwrap();
             // Central part of the password field, including the placeholder.
             let stride = w * 4;
-            let field = image[54..]
+            let field = image
                 .chunks_exact(stride)
                 .take(h * 90 / 100)
                 .skip(h * 86 / 100)
@@ -1431,8 +1452,8 @@ fn snapshot_until(
                 .collect();
             return Some(Snapshot {
                 field,
-                menu_visible: menu_visible(&image[54..], w, h),
-                menu_area: image[54..]
+                menu_visible: menu_visible(&image, w, h),
+                menu_area: image
                     .chunks_exact(stride)
                     .take(h / 3)
                     .skip(h / 28)

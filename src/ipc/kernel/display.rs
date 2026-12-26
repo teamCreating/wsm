@@ -3,7 +3,7 @@
 use super::*;
 use crate::ipc::display::{Display, View};
 use crate::surface::SurfaceDesc;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -365,25 +365,21 @@ struct DesktopFrame {
 // Opt-in snapshots of the exact, tightly packed BGRA8 image handed to DXGI.
 // One file per selected serial, even if several milestones coincide.
 fn capture_frame(dir: &Path, serial: u64, w: u32, h: u32, bgra: &[u8]) -> std::io::Result<()> {
-    let path = dir.join(format!("wsm-{}-frame-{serial:06}.bmp", std::process::id()));
-    let mut file = std::fs::File::create_new(&path)?;
-    // BITMAPFILEHEADER + BITMAPINFOHEADER. Negative height stores top row first.
-    let mut header = [0u8; 54];
-    header[..2].copy_from_slice(b"BM");
-    let size = bgra.len() as u32;
-    for (offset, value) in [
-        (2, 54 + size),
-        (10, 54),
-        (14, 40),
-        (18, w),
-        (22, (-(h as i32)) as u32),
-        (26, 1 | (32 << 16)),
-        (34, size),
-    ] {
-        header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    let path = dir.join(format!("wsm-{}-frame-{serial:06}.webp", std::process::id()));
+    let mut rgba = bgra.to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
-    file.write_all(&header)?;
-    file.write_all(bgra)?;
+
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut writer = BufWriter::new(file.as_file_mut());
+        image_webp::WebPEncoder::new(&mut writer)
+            .encode(&rgba, w, h, image_webp::ColorType::Rgba8)
+            .map_err(std::io::Error::other)?;
+        writer.flush()?;
+    }
+    file.persist_noclobber(&path).map_err(|error| error.error)?;
     eprintln!(
         "[wsm] captured desktop frame {serial} at {}",
         path.display()
@@ -703,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn bmp_retains_top_down_rows_and_never_overwrites() {
+    fn webp_retains_top_down_pixels_and_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let pixels = [1, 2, 3, 255, 4, 5, 6, 0];
         capture_frame(dir.path(), 17, 1, 2, &pixels).unwrap();
@@ -715,19 +711,14 @@ mod tests {
         );
         let path = dir
             .path()
-            .read_dir()
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let bmp = std::fs::read(path).unwrap();
-        assert_eq!(&bmp[0..2], b"BM");
-        assert_eq!(&bmp[2..6], &62u32.to_le_bytes());
-        assert_eq!(&bmp[10..14], &54u32.to_le_bytes());
-        assert_eq!(&bmp[18..22], &1u32.to_le_bytes());
-        assert_eq!(&bmp[22..26], &(-2i32).to_le_bytes());
-        assert_eq!(&bmp[26..30], &[1, 0, 32, 0]);
-        assert_eq!(&bmp[54..], &pixels);
+            .join(format!("wsm-{}-frame-000017.webp", std::process::id()));
+        let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let mut decoder = image_webp::WebPDecoder::new(reader).unwrap();
+        assert_eq!(decoder.dimensions(), (1, 2));
+        assert!(decoder.has_alpha());
+        let mut rgba = [0; 8];
+        decoder.read_image(&mut rgba).unwrap();
+        assert_eq!(rgba, [3, 2, 1, 255, 6, 5, 4, 0]);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }
