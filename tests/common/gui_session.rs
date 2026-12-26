@@ -5,6 +5,7 @@ mod launchctl;
 
 use std::io::{Read, Seek};
 use std::process::Command;
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 use wsm::ipc::Client;
@@ -77,8 +78,113 @@ pub fn probe(
 
 enum Response {
     Missing,
+    Unsupported,
     Transition,
     Printed(String),
+}
+
+/// Only domain-level launchd notices, never individual service removals.
+#[derive(Debug, PartialEq)]
+pub enum DomainEvent {
+    Bootstrap,
+    Cleaning(u32),
+    Removed,
+}
+
+impl DomainEvent {
+    pub fn parse(line: &str) -> Option<Self> {
+        let (_, notice) = line
+            .strip_prefix("com.apple.xpc.launchd|")?
+            .split_once(" (")?;
+        let notice = notice.trim_end();
+        if notice == "user/501) <Notice>: removing child: gui/501" {
+            return Some(Self::Removed);
+        }
+        let (asid, action) = notice
+            .strip_prefix("gui/501 [")?
+            .split_once("]) <Notice>: ")?;
+        let asid = asid.parse().ok()?;
+        match action {
+            "cleaning up" => Some(Self::Cleaning(asid)),
+            "entering bootstrap mode" | "exiting bootstrap mode" => Some(Self::Bootstrap),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Removal {
+    Waiting,
+    Cleaning,
+    Removed,
+    Replaced,
+}
+
+/// Scope evidence to the login that actually received the logout shortcut.
+#[derive(Clone, Copy, Debug)]
+pub struct Logout<'a> {
+    events: &'a Receiver<DomainEvent>,
+    asid: u32,
+    aqua: u32,
+    finder: u32,
+    removal: Removal,
+}
+
+impl<'a> Logout<'a> {
+    pub fn begin(asid: u32, aqua: u32, finder: u32, events: &'a Receiver<DomainEvent>) -> Self {
+        // Discard bootstrap and any teardown from before this request.
+        events.try_iter().for_each(drop);
+        Self {
+            events,
+            asid,
+            aqua,
+            finder,
+            removal: Removal::Waiting,
+        }
+    }
+
+    pub fn probe(
+        &mut self,
+        worker: &impl Fn() -> Command,
+        ipc: &mut Client,
+        timeout: Duration,
+    ) -> Result<bool, String> {
+        let response = print(worker, DOMAIN, Instant::now() + timeout)?;
+        let result = match &response {
+            Response::Missing => "missing (112)",
+            Response::Unsupported => "unsupported (125)",
+            Response::Transition => "timed out",
+            Response::Printed(_) => "present",
+        };
+        let gone = self.confirm(response, |pid| ipc.process_alive(pid));
+        eprintln!("login: {DOMAIN} {result}, {self:?}, logout confirmed={gone}");
+        Ok(gone)
+    }
+
+    fn confirm(&mut self, response: Response, mut alive: impl FnMut(u32) -> bool) -> bool {
+        if self.removal == Removal::Removed && matches!(response, Response::Printed(_)) {
+            // A fresh successful print supersedes evidence of an earlier removal.
+            self.removal = Removal::Replaced;
+        }
+        for event in self.events.try_iter() {
+            self.removal = match (self.removal, event) {
+                (Removal::Replaced, _) | (_, DomainEvent::Bootstrap) => Removal::Replaced,
+                (_, DomainEvent::Cleaning(asid)) if asid != self.asid => Removal::Replaced,
+                (_, DomainEvent::Cleaning(_)) => Removal::Cleaning,
+                (Removal::Cleaning, DomainEvent::Removed) => Removal::Removed,
+                (state, DomainEvent::Removed) => state,
+            };
+        }
+        // On 26C62 a surviving user/501 without its GUI child can make
+        // launchctl return 125 indefinitely. Never create user/501 by
+        // querying it, or infer removal from 125 (or a timeout) alone.
+        let gone = match response {
+            Response::Missing => self.removal != Removal::Replaced,
+            Response::Unsupported => self.removal == Removal::Removed,
+            Response::Transition | Response::Printed(_) => false,
+        };
+        gone && !alive(self.aqua) && !alive(self.finder)
+    }
 }
 
 fn query_session(
@@ -87,7 +193,7 @@ fn query_session(
 ) -> Result<State, String> {
     let domain = match query(DOMAIN)? {
         Response::Missing => return Ok(State::Absent),
-        Response::Transition => return Ok(State::Pending),
+        Response::Transition | Response::Unsupported => return Ok(State::Pending),
         Response::Printed(text) => text,
     };
     let services = launchctl::services(&domain);
@@ -143,7 +249,7 @@ fn missing_service(target: &str, code: Option<i32>, stderr: &str) -> bool {
     code == Some(113) && stderr.lines().any(|line| line.trim() == expected)
 }
 
-fn transient_domain(code: Option<i32>, stderr: &str) -> bool {
+fn unsupported_domain(code: Option<i32>, stderr: &str) -> bool {
     code == Some(125)
         && stderr.trim() == "Could not print domain: 125: Domain does not support specified action"
 }
@@ -205,8 +311,8 @@ fn print(
     if missing_domain(status.code(), &text) || missing_service(target, status.code(), &text) {
         return Ok(Response::Missing);
     }
-    if transient_domain(status.code(), &text) {
-        return Ok(Response::Transition);
+    if unsupported_domain(status.code(), &text) {
+        return Ok(Response::Unsupported);
     }
     if !status.success() {
         return Err(format!(
@@ -274,14 +380,85 @@ fn domain_lost_during_detail_lookup_needs_a_fresh_probe() {
 #[test]
 fn domain_transition_never_establishes_logout() {
     let msg = "Could not print domain: 125: Domain does not support specified action\n";
-    assert!(transient_domain(Some(125), msg));
-    assert!(!transient_domain(Some(112), msg));
-    assert!(!transient_domain(Some(125), "other failure"));
+    assert!(unsupported_domain(Some(125), msg));
+    assert!(!unsupported_domain(Some(112), msg));
+    assert!(!unsupported_domain(Some(125), "other failure"));
     assert!(!missing_domain(Some(125), msg));
     assert_eq!(
         query_session(&mut Client::default(), |_| Ok(Response::Transition)),
         Ok(State::Pending)
     );
+    assert_eq!(
+        query_session(&mut Client::default(), |_| Ok(Response::Unsupported)),
+        Ok(State::Pending)
+    );
+}
+
+#[test]
+fn logout_needs_both_original_processes_to_exit_even_on_112() {
+    let (_tx, events) = std::sync::mpsc::channel();
+    let mut logout = Logout::begin(100_003, 168, 183, &events);
+    for pid in [168, 183] {
+        assert!(!logout.confirm(Response::Missing, |p| p == pid));
+    }
+    assert!(logout.confirm(Response::Missing, |_| false));
+}
+
+#[test]
+fn user_domain_surviving_logout_needs_ordered_removal_of_the_same_gui_session() {
+    let (tx, events) = std::sync::mpsc::channel();
+    let notice = |s: &str| {
+        let line = format!("com.apple.xpc.launchd|2026-12-26 04:07:01.141767 {s}\r");
+        tx.send(DomainEvent::parse(&line).unwrap()).unwrap();
+    };
+    let cleaning = "(gui/501 [100003]) <Notice>: cleaning up";
+    let removed = "(user/501) <Notice>: removing child: gui/501";
+    notice(cleaning);
+    notice(removed);
+    let mut logout = Logout::begin(100_003, 168, 183, &events);
+    assert!(!logout.confirm(Response::Unsupported, |_| false));
+    notice(removed);
+    notice(cleaning);
+    assert!(!logout.confirm(Response::Unsupported, |_| false));
+    notice(removed);
+    assert!(!logout.confirm(Response::Transition, |_| false));
+    for pid in [168, 183] {
+        assert!(!logout.confirm(Response::Unsupported, |p| p == pid));
+    }
+    assert!(logout.confirm(Response::Unsupported, |_| false));
+    // Recheck after typing and clearing the returned password field.
+    assert!(logout.confirm(Response::Unsupported, |_| false));
+    notice("(gui/501 [100004]) <Notice>: entering bootstrap mode");
+    assert!(!logout.confirm(Response::Unsupported, |_| false));
+}
+
+#[test]
+fn another_session_or_a_printable_domain_invalidates_logout_evidence() {
+    let (tx, events) = std::sync::mpsc::channel();
+    let mut logout = Logout::begin(100_003, 168, 183, &events);
+    tx.send(DomainEvent::Cleaning(100_004)).unwrap();
+    tx.send(DomainEvent::Removed).unwrap();
+    assert!(!logout.confirm(Response::Unsupported, |_| false));
+
+    let mut logout = Logout::begin(100_003, 168, 183, &events);
+    tx.send(DomainEvent::Cleaning(100_003)).unwrap();
+    tx.send(DomainEvent::Removed).unwrap();
+    assert!(logout.confirm(Response::Unsupported, |_| false));
+    assert!(!logout.confirm(Response::Printed("gui/501 = {\n}".into()), |_| false));
+    assert!(!logout.confirm(Response::Unsupported, |_| false));
+}
+
+#[test]
+fn unrelated_notices_cannot_establish_gui_removal() {
+    for line in [
+        "(gui/501 [100003]) <Notice>: cleaning up",
+        "com.apple.xpc.launchd|time (gui/501/com.apple.Finder [183]) <Notice>: cleaning up",
+        "com.apple.xpc.launchd|time (gui/502 [100003]) <Notice>: cleaning up",
+        "com.apple.xpc.launchd|time (user/501) <Notice>: removing child: gui/5010",
+        "com.apple.xpc.launchd|time (user/502) <Notice>: removing child: gui/501",
+    ] {
+        assert_eq!(DomainEvent::parse(line), None);
+    }
 }
 
 #[test]

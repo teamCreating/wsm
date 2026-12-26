@@ -35,6 +35,8 @@ const LOGIND: &str = "/System/Library/CoreServices/logind";
 const SECURITY: &str = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent";
 const STARTUP_LIMIT: Duration = Duration::from_secs(180);
 const AQUA_LIMIT: Duration = Duration::from_secs(780);
+// On the 1080p display the 1x and 2x password fields overlap at row 970.
+const RETURNED_FIELD_Y: f64 = 0.899;
 
 fn canonical_job(path: String) -> String {
     if path == RESOLVED_SERVER {
@@ -45,23 +47,23 @@ fn canonical_job(path: String) -> String {
 }
 
 #[derive(Debug, Default)]
-enum Stage {
+enum Stage<'a> {
     #[default]
     Login,
     Submitted {
         agent: u32,
     },
     LoggingOut {
-        aqua: u32,
-        finder: u32,
+        logout: gui_session::Logout<'a>,
         agent: u32,
     },
     Returning {
+        logout: gui_session::Logout<'a>,
         agent: u32,
     },
 }
 
-impl Stage {
+impl Stage<'_> {
     fn after_logout_request(&self) -> bool {
         matches!(self, Self::LoggingOut { .. } | Self::Returning { .. })
     }
@@ -385,6 +387,7 @@ fn window_server_desktop() {
         .unwrap();
     let trace = init.stderr.take().unwrap();
     let (tx, rx) = mpsc::channel();
+    let (domain_tx, domain_events) = mpsc::channel();
     thread::spawn(move || {
         for (line, bytes) in BufReader::new(trace)
             .split(b'\n')
@@ -393,6 +396,9 @@ fn window_server_desktop() {
         {
             let text = String::from_utf8_lossy(&bytes);
             eprintln!("{text}");
+            if let Some(event) = gui_session::DomainEvent::parse(&text) {
+                let _ = domain_tx.send(event);
+            }
             // launchd claims PID 1 before an observer attaches.
             if observe_prompt && line == 0 {
                 let _ = tx.send(None);
@@ -438,6 +444,7 @@ fn window_server_desktop() {
                 capture.unwrap(),
                 password.as_deref().unwrap(),
                 boot_start + AQUA_LIMIT,
+                &domain_events,
             );
         } else {
             assert!(
@@ -571,19 +578,21 @@ fn window_server_desktop() {
         // The bootstrap domain can disappear while the old producer is
         // still shutting down. Keep observing it across process restarts.
         if let Stage::LoggingOut {
-            aqua,
-            finder,
+            ref mut logout,
             agent,
         } = stage
         {
             if elapsed >= next_probe {
-                domain = probe(&mut ipc);
+                let gone = logout
+                    .probe(&worker, &mut ipc, Duration::from_secs(45))
+                    .unwrap();
                 next_probe = start.elapsed() + Duration::from_secs(10);
-                if domain == gui_session::State::Absent
-                    && !ipc.process_alive(aqua)
-                    && !ipc.process_alive(finder)
-                {
-                    stage = Stage::Returning { agent };
+                if gone {
+                    domain = gui_session::State::Absent;
+                    stage = Stage::Returning {
+                        logout: *logout,
+                        agent,
+                    };
                     content.restart(&ipc.last_presentation().unwrap().unwrap());
                     eprintln!("login: original Aqua process exited and domain absent");
                 }
@@ -652,7 +661,7 @@ fn window_server_desktop() {
                 };
                 snapshot(&mut ipc, dir, session.id(), "login")
                     .expect("no desktop capture for login");
-                focus_field(&window);
+                focus_field(&window, 0.89);
                 window.type_ascii(password.as_deref().unwrap());
                 thread::sleep(Duration::from_secs(5));
                 window.tap(0x1c);
@@ -722,17 +731,18 @@ fn window_server_desktop() {
                     eprintln!(
                         "login: Finder PID {finder} in Aqua session {asid} passed both menu checks"
                     );
+                    let logout = gui_session::Logout::begin(asid, pid, finder, &domain_events);
                     window.logout();
                     eprintln!("login: requested logout at {:?}", start.elapsed());
-                    stage = Stage::LoggingOut {
-                        aqua: pid,
-                        finder,
-                        agent,
-                    };
+                    domain = gui_session::State::Pending;
+                    stage = Stage::LoggingOut { logout, agent };
                     next_probe = start.elapsed() + Duration::from_secs(5);
                 }
             }
-            Stage::Returning { agent } if content.controls_ready(elapsed) => {
+            Stage::Returning {
+                ref mut logout,
+                agent,
+            } if content.controls_ready(elapsed) => {
                 let Some(&new_agent) = jobs.get(SECURITY) else {
                     continue;
                 };
@@ -742,7 +752,7 @@ fn window_server_desktop() {
                 let Some(window) = win_input::Window::find(session.id()) else {
                     continue;
                 };
-                focus_field(&window);
+                focus_field(&window, RETURNED_FIELD_Y);
                 let empty = snapshot(&mut ipc, dir, session.id(), "returned login")
                     .expect("no desktop capture for returned login");
                 window.type_ascii("x");
@@ -754,10 +764,15 @@ fn window_server_desktop() {
                 let cleared = snapshot(&mut ipc, dir, session.id(), "after backspace")
                     .expect("no desktop capture for after backspace");
                 assert!(
-                    field_responded(&empty.field, &filled.field, &cleared.field),
+                    empty.returned_field_responded(&filled, &cleared),
                     "no reversible input response in returned login field"
                 );
-                assert_eq!(probe(&mut ipc), gui_session::State::Absent);
+                assert!(
+                    logout
+                        .probe(&worker, &mut ipc, Duration::from_secs(45))
+                        .unwrap(),
+                    "could not reconfirm logout after input: {logout:?}"
+                );
                 assert!(
                     ipc.process_alive(new_agent)
                         && ipc.process_alive(jobs[LOGIN])
@@ -1092,6 +1107,7 @@ fn aqua_desktop(
     capture: &Path,
     password: &str,
     deadline: Instant,
+    domain_events: &mpsc::Receiver<gui_session::DomainEvent>,
 ) {
     let mut ipc = Client::connect(session.connect().unwrap()).unwrap();
     // Finish automatic frame captures before sending the test password.
@@ -1128,7 +1144,7 @@ fn aqua_desktop(
         let finder = processes
             .iter()
             .find(|p| p.user[1] == 501 && p.comm.starts_with(b"Finder\0"));
-        if finder.is_some() || Instant::now() >= next_status {
+        let domain = if finder.is_some() || Instant::now() >= next_status {
             let domain = gui_session::probe(
                 worker,
                 &mut ipc,
@@ -1168,10 +1184,19 @@ fn aqua_desktop(
                 );
                 next_status = Instant::now() + Duration::from_secs(30);
             }
-        }
+            domain
+        } else {
+            gui_session::State::Pending
+        };
         last_state = finder_state(&mut ipc, finder.map(|p| p.pid));
         stable.observe(last_state, submitted.elapsed());
-        if let gui_session::State::Running { pid, .. } = last_state
+        if let gui_session::State::Running { pid, asid, .. } = last_state
+            && let gui_session::State::Running {
+                pid: aqua,
+                asid: aqua_asid,
+                ..
+            } = domain
+            && asid == aqua_asid
             && stable.ready()
             && let Some(desktop) = snapshot_until(
                 &mut ipc,
@@ -1182,11 +1207,18 @@ fn aqua_desktop(
             )
             && desktop_menus(&window, &mut ipc, capture, session.id(), desktop, deadline)
             && ipc.process_alive(pid)
+            && ipc.process_alive(aqua)
         {
             eprintln!(
                 "login: Finder PID {pid} and interactive menu ready {:?} after submission",
                 submitted.elapsed()
             );
+            let mut logout = gui_session::Logout::begin(asid, aqua, pid, domain_events);
+            let mut logged_out = |ipc: &mut Client| {
+                logout
+                    .probe(worker, ipc, remaining_probe_time(deadline))
+                    .unwrap()
+            };
             window.logout();
             eprintln!("login: requested logout through the Aqua shortcut");
             while Instant::now() < deadline {
@@ -1198,10 +1230,10 @@ fn aqua_desktop(
                     && !ipc.process_alive(login_agent)
                     && let Some(agent) = process_named(&mut ipc, b"SecurityAgent")
                     && agent != login_agent
-                    && gui_session::probe(worker, &mut ipc, remaining_probe_time(deadline)).unwrap()
-                        == gui_session::State::Absent
+                    && logged_out(&mut ipc)
                     && returned_login_responds(&window, &mut ipc, capture, session.id(), deadline)
                     && ipc.process_alive(agent)
+                    && logged_out(&mut ipc)
                 {
                     eprintln!(
                         "login: Aqua domain gone and returned login accepted and cleared input"
@@ -1237,7 +1269,7 @@ fn returned_login_responds(
     deadline: Instant,
 ) -> bool {
     let cutoff = |seconds| deadline.min(Instant::now() + Duration::from_secs(seconds));
-    window.click(0.49, 0.875);
+    window.click(0.49, RETURNED_FIELD_Y);
     thread::sleep(Duration::from_millis(400));
     let Some(empty) = snapshot_until(ipc, capture, session, "returned login", cutoff(10)) else {
         return false;
@@ -1251,7 +1283,10 @@ fn returned_login_responds(
         else {
             break;
         };
-        if changed_field_pixels(&empty.field, &sample.field) > empty.field.len() / 160 {
+        if changed_field_pixels(&empty.field, &sample.field) > empty.field.len() / 160
+            || changed_field_pixels(&empty.compact_field, &sample.compact_field)
+                > empty.compact_field.len() / 160
+        {
             typed = Some(sample);
             break;
         }
@@ -1263,7 +1298,7 @@ fn returned_login_responds(
     thread::sleep(Duration::from_secs(1));
     typed.is_some_and(|typed| {
         snapshot_until(ipc, capture, session, "returned login cleared", cutoff(10))
-            .is_some_and(|cleared| field_responded(&empty.field, &typed.field, &cleared.field))
+            .is_some_and(|cleared| empty.returned_field_responded(&typed, &cleared))
     })
 }
 
@@ -1351,17 +1386,59 @@ fn menu_interactive(
     None
 }
 
-fn focus_field(window: &win_input::Window) {
-    window.move_to(0.49, 0.89);
+fn focus_field(window: &win_input::Window, y: f64) {
+    window.move_to(0.49, y);
     thread::sleep(Duration::from_secs(5));
-    window.click(0.49, 0.89);
+    window.click(0.49, y);
     thread::sleep(Duration::from_secs(8));
 }
 
 struct Snapshot {
     field: Vec<u8>,
+    compact_field: Vec<u8>,
     menu_visible: bool,
     menu_area: Vec<u8>,
+}
+
+impl Snapshot {
+    fn from_rgba(image: &[u8], w: usize, h: usize) -> Self {
+        // After logout SecurityAgent can draw at 1x instead of 2x on the
+        // same display. Sample the placeholder at both scales (per mille).
+        let stride = w * 4;
+        let field = |left, top, right, bottom| {
+            image
+                .chunks_exact(stride)
+                .take(h * bottom / 1000)
+                .skip(h * top / 1000)
+                .flat_map(|row| {
+                    row[w * left / 1000 * 4..w * right / 1000 * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect()
+        };
+        Self {
+            field: field(430, 860, 570, 900),
+            compact_field: field(465, 900, 535, 920),
+            menu_visible: menu_visible(image, w, h),
+            menu_area: image
+                .chunks_exact(stride)
+                .take(h / 3)
+                .skip(h / 28)
+                .flat_map(|row| row[..w / 5 * 4].iter().copied())
+                .collect(),
+        }
+    }
+
+    fn returned_field_responded(&self, typed: &Self, cleared: &Self) -> bool {
+        // Require a reversible change within one layout across all three frames.
+        field_responded(&self.field, &typed.field, &cleared.field)
+            || field_responded(
+                &self.compact_field,
+                &typed.compact_field,
+                &cleared.compact_field,
+            )
+    }
 }
 
 // On the test display the foreground application's menus occupy the top
@@ -1442,24 +1519,7 @@ fn snapshot_until(
             let (w, h) = (current.width as usize, current.height as usize);
             let mut image = vec![0; 4 * w * h];
             decoder.read_image(&mut image).unwrap();
-            // Central part of the password field, including the placeholder.
-            let stride = w * 4;
-            let field = image
-                .chunks_exact(stride)
-                .take(h * 90 / 100)
-                .skip(h * 86 / 100)
-                .flat_map(|row| row[w * 43 / 100 * 4..w * 57 / 100 * 4].iter().copied())
-                .collect();
-            return Some(Snapshot {
-                field,
-                menu_visible: menu_visible(&image, w, h),
-                menu_area: image
-                    .chunks_exact(stride)
-                    .take(h / 3)
-                    .skip(h / 28)
-                    .flat_map(|row| row[..w / 5 * 4].iter().copied())
-                    .collect(),
-            });
+            return Some(Snapshot::from_rgba(&image, w, h));
         }
         if Instant::now() >= deadline {
             return None;
@@ -1492,6 +1552,26 @@ fn changed_field_pixels(empty: &[u8], typed: &[u8]) -> usize {
         .zip(typed.chunks_exact(4))
         .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 32))
         .count()
+}
+
+#[test]
+fn returned_password_field_requires_reversible_input_at_either_scale() {
+    let mut image = vec![128; 1920 * 1080 * 4];
+    let empty = Snapshot::from_rgba(&image, 1920, 1080);
+    for y in [947, 981] {
+        let mut sample = |width: usize| {
+            image.fill(128);
+            for row in y - 7..y + 7 {
+                let start = (row * 1920 + 896) * 4;
+                image[start..start + width * 4].fill(240);
+            }
+            Snapshot::from_rgba(&image, 1920, 1080)
+        };
+        assert!(!empty.returned_field_responded(&sample(2), &empty));
+        let typed = sample(40);
+        assert!(!empty.returned_field_responded(&typed, &typed));
+        assert!(empty.returned_field_responded(&typed, &empty));
+    }
 }
 
 #[test]
