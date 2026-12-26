@@ -25,6 +25,28 @@ impl Fixture {
         self.0
             .join(format!("cache/dyld_shared_cache_arm64e{suffix}"))
     }
+
+    fn write_original(&self, cache: &[u8]) {
+        let original = self
+            .0
+            .join("rootfs/System/Library/dyld/dyld_shared_cache_arm64e");
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        fs::write(original, cache).unwrap();
+    }
+
+    fn prepare_cache(&self, cache: &[u8], expected_rebases: u64) {
+        use wsm_fwprep::cache::dsc::{
+            parse_cache_header, parse_mappings_with_slide, rebase_cache_file_slide0,
+        };
+        let mappings =
+            parse_mappings_with_slide(cache, &parse_cache_header(cache).unwrap()).unwrap();
+        let mut file = fs::File::create_new(self.cache_path("")).unwrap();
+        std::io::Write::write_all(&mut file, cache).unwrap();
+        assert_eq!(
+            rebase_cache_file_slide0(&mut file, &mappings).unwrap(),
+            expected_rebases
+        );
+    }
 }
 
 impl Drop for Fixture {
@@ -89,6 +111,50 @@ fn cache_image(main: bool, uuid: u8) -> Vec<u8> {
         image[0x238..0x23b].copy_from_slice(b".01");
     }
     image
+}
+
+fn arm64e_cache(
+    version: u32,
+    slide_page_size: usize,
+    page_starts: &[u16],
+    pointers: &[(usize, u64)],
+) -> Vec<u8> {
+    let mapping_size = (page_starts.len() * slide_page_size).max(GUEST_PAGE_SIZE as usize);
+    let mut cache = vec![0u8; mapping_size];
+    cache[..8].copy_from_slice(b"dyld_v1 ");
+    cache[0x58..0x68].fill(0xaa);
+    put32(&mut cache, 0x10, 0x200);
+    put32(&mut cache, 0x14, 1);
+    put32(&mut cache, 0x138, 0x200);
+    put32(&mut cache, 0x13c, 1);
+    put64(&mut cache, 0x200, SHARED_REGION_BASE_ARM64);
+    put64(&mut cache, 0x208, mapping_size as u64);
+    put64(&mut cache, 0x218, 0x300);
+    put64(&mut cache, 0x220, 24 + 2 * page_starts.len() as u64);
+    put32(&mut cache, 0x230, PROT_READ | PROT_EXEC);
+    put32(&mut cache, 0x234, PROT_READ | PROT_EXEC);
+    put32(&mut cache, 0x300, version);
+    put32(&mut cache, 0x304, slide_page_size as u32);
+    put32(&mut cache, 0x308, page_starts.len() as u32);
+    put64(&mut cache, 0x310, SHARED_REGION_BASE_ARM64);
+    for (index, start) in page_starts.iter().enumerate() {
+        let offset = 0x318 + index * 2;
+        cache[offset..offset + 2].copy_from_slice(&start.to_le_bytes());
+    }
+    for &(offset, value) in pointers {
+        put64(&mut cache, offset, value);
+    }
+    cache
+}
+
+const DIVERSITY: u64 = 0x3142;
+
+fn arm64e_auth_word(version: u32, target: u64) -> u64 {
+    let diversity_bit = if version == 3 { 32 } else { 34 };
+    (1u64 << 63)
+        | (1u64 << (diversity_bit + 16))
+        | (DIVERSITY << diversity_bit)
+        | (target - SHARED_REGION_BASE_ARM64)
 }
 
 #[test]
@@ -169,54 +235,30 @@ fn missing_or_mismatched_subcache_is_rejected_before_mapping() {
 fn shared_cache_authenticates_rebases_at_their_guest_storage_address() {
     use wsm::commpage::HostClock;
     use wsm::dynarmic::{DynarmicCpu, StepExit, ThreadContext};
-    use wsm_fwprep::cache::dsc::{
-        parse_cache_header, parse_mappings_with_slide, rebase_cache_file_slide0,
-    };
 
     let base = SHARED_REGION_BASE_ARM64;
     let slot = base + GUEST_PAGE_SIZE;
     let target = base + 0x1100;
-    let diversity = 0x3142u64;
+    let page_size = GUEST_PAGE_SIZE as usize;
     for version in [3, 5] {
         // The cache starts with an executable page. The next page has an
         // address-diverse authenticated pointer followed by a plain pointer.
         let fixture = Fixture::new(&format!("auth-v{version}"));
-        let mut cache = vec![0; (2 * GUEST_PAGE_SIZE) as usize];
-        cache[..8].copy_from_slice(b"dyld_v1 ");
-        cache[0x58..0x68].fill(0xaa);
-        put32(&mut cache, 0x10, 0x200);
-        put32(&mut cache, 0x138, 0x200);
-        put32(&mut cache, 0x13c, 1);
-        put64(&mut cache, 0x200, base);
-        put64(&mut cache, 0x208, 2 * GUEST_PAGE_SIZE);
-        put64(&mut cache, 0x218, 0x300);
-        put64(&mut cache, 0x220, 28);
-        put32(&mut cache, 0x230, PROT_READ | PROT_EXEC);
-        put32(&mut cache, 0x234, PROT_READ | PROT_EXEC);
-        put32(&mut cache, 0x300, version);
-        put32(&mut cache, 0x304, GUEST_PAGE_SIZE as u32);
-        put32(&mut cache, 0x308, 2);
-        put64(&mut cache, 0x310, base);
-        cache[0x318..0x31a].copy_from_slice(&u16::MAX.to_le_bytes());
+        let (next_bit, plain) = if version == 3 {
+            (51, target)
+        } else {
+            (52, target - base)
+        };
+        let auth = arm64e_auth_word(version, target) | (1 << next_bit);
+        let mut cache = arm64e_cache(
+            version,
+            page_size,
+            &[u16::MAX, 0],
+            &[(page_size, auth), (page_size + 8, plain)],
+        );
         put32(&mut cache, 0x1000, 0xd73f_0a09); // blraa x16, x9
         put32(&mut cache, 0x1100, 0xd400_1001); // svc #0x80
-        let (diversity_bit, next_bit, plain) = if version == 3 {
-            (32, 51, target)
-        } else {
-            (34, 52, target - base)
-        };
-        let auth = (1 << 63)
-            | (1 << next_bit)
-            | (1 << (diversity_bit + 16))
-            | (diversity << diversity_bit)
-            | (target - base);
-        put64(&mut cache, GUEST_PAGE_SIZE as usize, auth);
-        put64(&mut cache, GUEST_PAGE_SIZE as usize + 8, plain);
-        let original = fixture
-            .0
-            .join("rootfs/System/Library/dyld/dyld_shared_cache_arm64e");
-        fs::create_dir_all(original.parent().unwrap()).unwrap();
-        fs::write(&original, &cache).unwrap();
+        fixture.write_original(&cache);
         {
             // A runtime with only the original cache must also relocate the
             // plain pointer, including V5's relative offset.
@@ -226,19 +268,7 @@ fn shared_cache_authenticates_rebases_at_their_guest_storage_address() {
             assert_ne!(vm.read_u64(slot).unwrap(), target);
             assert_eq!(vm.read_u64(slot + 8), Some(target));
         }
-        fs::copy(&original, fixture.cache_path("")).unwrap();
-        let mappings =
-            parse_mappings_with_slide(&cache, &parse_cache_header(&cache).unwrap()).unwrap();
-        let mut prepared = fs::File::options()
-            .read(true)
-            .write(true)
-            .open(fixture.cache_path(""))
-            .unwrap();
-        assert_eq!(
-            rebase_cache_file_slide0(&mut prepared, &mappings).unwrap(),
-            2
-        );
-        drop(prepared);
+        fixture.prepare_cache(&cache, 2);
         put64(&mut cache, GUEST_PAGE_SIZE as usize, target);
         put64(&mut cache, GUEST_PAGE_SIZE as usize + 8, target);
         assert_eq!(fs::read(fixture.cache_path("")).unwrap(), cache);
@@ -257,7 +287,7 @@ fn shared_cache_authenticates_rebases_at_their_guest_storage_address() {
             ..Default::default()
         };
         ctx.x[16] = signed;
-        ctx.x[9] = (diversity << 48) | slot;
+        ctx.x[9] = (DIVERSITY << 48) | slot;
         assert_eq!(
             cpu.run_until_event(&mut vm, &clock, &mut ctx),
             StepExit::Svc(0x80)
@@ -296,5 +326,56 @@ fn shared_cache_authenticates_rebases_at_their_guest_storage_address() {
                 .contains("UUID")
         );
         assert_eq!(vm.read_u64(base), None);
+    }
+}
+
+#[test]
+fn shared_cache_relocates_4k_slide_pages_at_16k_page_tail() {
+    let base = SHARED_REGION_BASE_ARM64;
+    let target = base + 0x1100;
+    let slide_page_size = 4096usize;
+    for version in [3, 5] {
+        let fixture = Fixture::new(&format!("tail-v{version}"));
+        let mut page_starts = [u16::MAX; 8];
+        let auth = arm64e_auth_word(version, target);
+        // Two chains per guest page, with the final slot at the very end.
+        let slots = [1, 3, 5, 7].map(|part| {
+            page_starts[part] = (slide_page_size - 8) as u16;
+            ((part + 1) * slide_page_size - 8, auth)
+        });
+        let cache = arm64e_cache(version, slide_page_size, &page_starts, &slots);
+        fixture.write_original(&cache);
+        fixture.prepare_cache(&cache, 4);
+
+        let mut vm = VmSpace::new();
+        let mut vfs = GuestVfs::open(&fixture.0).unwrap();
+        map_shared_cache(&mut vm, &mut vfs).unwrap();
+        for (offset, _) in slots {
+            let slot = base + offset as u64;
+            let signed = vm.read_u64(slot).unwrap();
+            assert_ne!(signed, target);
+            assert_eq!(signed & ((1 << 47) - 1), target);
+        }
+    }
+}
+
+#[test]
+fn shared_cache_missing_original_arm64e_cache_fails_before_mapping() {
+    let base = SHARED_REGION_BASE_ARM64;
+    let target = base + 0x1100;
+    for version in [3, 5] {
+        let fixture = Fixture::new(&format!("missing-original-v{version}"));
+        let cache = arm64e_cache(
+            version,
+            GUEST_PAGE_SIZE as usize,
+            &[0x100],
+            &[(0x100, target)],
+        );
+        fs::write(fixture.cache_path(""), &cache).unwrap();
+        let mut vm = VmSpace::new();
+        let mut vfs = GuestVfs::open(&fixture.0).unwrap();
+        let err = map_shared_cache(&mut vm, &mut vfs).unwrap_err();
+        assert!(err.contains("original shared cache is required"), "{err}");
+        assert!(vm.query_region(base).is_none());
     }
 }
