@@ -706,6 +706,7 @@ fn window_server_desktop() {
                         &mut ipc,
                         dir,
                         session.id(),
+                        desktop,
                         start + Duration::from_secs(observe),
                     ) {
                         continue;
@@ -1172,7 +1173,14 @@ fn aqua_desktop(
         stable.observe(last_state, submitted.elapsed());
         if let gui_session::State::Running { pid, .. } = last_state
             && stable.ready()
-            && desktop_menus(&window, &mut ipc, capture, session.id(), deadline)
+            && let Some(desktop) = snapshot_until(
+                &mut ipc,
+                capture,
+                session.id(),
+                "Aqua menu bar",
+                deadline.min(Instant::now() + Duration::from_secs(10)),
+            )
+            && desktop_menus(&window, &mut ipc, capture, session.id(), desktop, deadline)
             && ipc.process_alive(pid)
         {
             eprintln!(
@@ -1264,11 +1272,23 @@ fn desktop_menus(
     ipc: &mut Client,
     capture: &Path,
     session: u32,
+    mut desktop: Snapshot,
     deadline: Instant,
 ) -> bool {
-    [("Apple", 0.014), ("Finder", 0.038)]
-        .into_iter()
-        .all(|menu| menu_interactive(window, ipc, capture, session, menu, deadline))
+    // An idle desktop need not present another frame until the next click.
+    // Each verified close is already the baseline for the following menu.
+    for menu in [("Apple", 0.014), ("Finder", 0.038)] {
+        if !desktop.menu_visible || Instant::now() >= deadline {
+            return false;
+        }
+        let Some(closed) =
+            menu_interactive(window, ipc, capture, session, menu, &desktop, deadline)
+        else {
+            return false;
+        };
+        desktop = closed;
+    }
+    true
 }
 
 fn menu_interactive(
@@ -1277,14 +1297,10 @@ fn menu_interactive(
     capture: &Path,
     session: u32,
     (menu, x): (&str, f64),
+    before: &Snapshot,
     deadline: Instant,
-) -> bool {
+) -> Option<Snapshot> {
     let cutoff = |seconds| deadline.min(Instant::now() + Duration::from_secs(seconds));
-    let Some(before) = snapshot_until(ipc, capture, session, "Aqua menu bar", cutoff(10))
-        .filter(|frame| frame.menu_visible)
-    else {
-        return false;
-    };
     window.click(x, 0.013);
     let open_deadline = cutoff(20);
     let mut opened = None;
@@ -1294,17 +1310,15 @@ fn menu_interactive(
         let Some(frame) = snapshot_until(ipc, capture, session, &stage, open_deadline) else {
             break;
         };
-        if changed_field_pixels(&before.menu_area, &frame.menu_area) > before.menu_area.len() / 80 {
-            opened = Some(frame);
+        let changed = changed_field_pixels(&before.menu_area, &frame.menu_area);
+        if changed > before.menu_area.len() / 80 {
+            opened = Some(changed);
             break;
         }
     }
     window.tap(0x01); // Escape dismisses the menu without invoking a command.
     let close_deadline = cutoff(15);
-    let Some(opened) = opened else {
-        return false;
-    };
-    let changed = changed_field_pixels(&before.menu_area, &opened.menu_area);
+    let changed = opened?;
     let stage = format!("{menu} menu closed");
     while Instant::now() < close_deadline {
         thread::sleep(Duration::from_millis(400));
@@ -1314,10 +1328,10 @@ fn menu_interactive(
         if closed.menu_visible
             && changed_field_pixels(&before.menu_area, &closed.menu_area) < changed / 8
         {
-            return true;
+            return Some(closed);
         }
     }
-    false
+    None
 }
 
 fn focus_field(window: &win_input::Window) {
