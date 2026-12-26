@@ -21,6 +21,12 @@ Git 从 [WSM 维护的 Dynarmic 分支](https://github.com/yushu789/dynarmic/tre
 
 **已有 `runtime-out` 的用户请同时保留 `rootfs/` 中的原始 dyld 共享缓存和 `cache/` 中的预处理副本。** Windows x64 装载器从原始 V3/V5 链读取认证信息，核对预处理副本后按进程生成签名。原始缓存缺失或版本不符时，需要从同一份 IPSW 恢复。详见 [arm64e 装载与认证](docs/03-translator.md#arm64e-装载与认证)。
 
+### GitHub Actions 验证
+
+[Windows regression tests](.github/workflows/windows-ci.yml) 在推送到 `main` 或提交面向 `main` 的 PR 时递归拉取子模块，并用 Rust 1.90.0 和 MSVC x64 运行全工作区的 release 测试。
+
+[Local firmware acceptance](.github/workflows/firmware.yml) 可从 `main` 手动运行，依次检查真实固件 CLI、`launchd` 与 XPC、Aqua 菜单和注销。在独立的交互式 Windows x64 runner 上设置 `WSM_RUNTIME_DIR` 和 `WSM_REIMS_DLL` 的本机绝对路径。把 runner 放进 `wsm-firmware` 组织 runner group，并将该组的工作流访问限制为 `teamCreating/wsm/.github/workflows/firmware.yml@refs/heads/main`。固件和图形 DLL 由 runner 本机提供。参见 [GitHub runner group 访问配置](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access)和[图形验收前置条件](docs/reims-vgpu.md#真实固件验证)。
+
 ## Phase 5 系统服务与图形登录验收
 
 **系统服务、网络配置、目录认证、`launchctl print` 与图形登录已全部通过固件验收。** 在 macOS 27.3（26C62，j313ap）上，`launchd` 注册了 383 个系统作业和 686 个 Mach 端点。`cfprefsd` 按需启动后，第二个 `defaults` 客户端成功读回随机值，测试也核对了磁盘上的 plist。详见[服务与网络实测](docs/phase5-services.md)。
