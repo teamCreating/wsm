@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
     },
-    Storage::FileSystem::{FILE_TYPE_DISK, GetFileType},
+    Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
     System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE},
 };
 
@@ -23,21 +23,26 @@ pub(super) fn process(pid: u32) -> Option<OwnedHandle> {
 }
 
 fn worker(stream: &TcpStream) -> Option<OwnedHandle> {
+    // Concurrent worker launches can grow the TCP table between queries.
+    const HEADROOM: u32 = 64 * size_of::<MIB_TCPROW_OWNER_PID>() as u32;
     let local = stream.local_addr().ok()?.port().to_be() as u32;
     let peer = stream.peer_addr().ok()?.port().to_be() as u32;
     let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
-    let mut size = 0;
+    let mut size = size_of::<u32>() as u32 + HEADROOM;
     for _ in 0..4 {
         let mut table = vec![0u32; (size as usize).div_ceil(4)];
-        let ptr = if size == 0 {
-            std::ptr::null_mut()
-        } else {
-            table.as_mut_ptr().cast()
-        };
         let status = unsafe {
-            GetExtendedTcpTable(ptr, &mut size, 0, 2, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+            GetExtendedTcpTable(
+                table.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                2,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
         };
         if status == ERROR_INSUFFICIENT_BUFFER {
+            size = size.checked_add(HEADROOM)?;
             continue;
         }
         if status != 0 {
@@ -67,8 +72,27 @@ fn duplicate(src: HANDLE, file: HANDLE, dst: HANDLE) -> Kr<HANDLE> {
 }
 
 impl Kernel {
-    pub(crate) fn attach_worker(&self, stream: &TcpStream) -> Id {
-        self.attach_process(worker(stream))
+    pub(crate) fn attach_worker(
+        &self,
+        stream: &TcpStream,
+        handles: [u8; 16],
+    ) -> std::io::Result<(Id, std::fs::File, std::fs::File)> {
+        use std::io::Error;
+        let owner = worker(stream).ok_or_else(|| Error::other("unknown worker process"))?;
+        let pipe = |bytes: &[u8]| {
+            let raw = u64::from_le_bytes(bytes.try_into().unwrap()) as HANDLE;
+            let handle = duplicate(owner.as_raw_handle(), raw, unsafe { GetCurrentProcess() })
+                .map_err(|_| Error::last_os_error())?;
+            // Only the kernel-created duplicate is owned by this process.
+            let file = unsafe { std::fs::File::from_raw_handle(handle) };
+            if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+                return Err(Error::other("invalid worker pipe"));
+            }
+            Ok(file)
+        };
+        let rx = pipe(&handles[..8])?;
+        let tx = pipe(&handles[8..])?;
+        Ok((self.attach_process(Some(owner)), rx, tx))
     }
 }
 

@@ -4,9 +4,10 @@ use std::env;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -18,14 +19,20 @@ mod job;
 
 const SESSION_ENV: &str = "WSM_SESSION";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-// Only control data and inline messages go over the socket. Large OOL
+// Only control data and inline messages go over the pipes. Large OOL
 // descriptors refer to file mappings, independent of this frame limit.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
-fn write_frame(stream: &mut TcpStream, frame: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
+fn write_frame(
+    stream: &mut impl Write,
+    frame: &mut Vec<u8>,
+    value: &impl Serialize,
+) -> io::Result<()> {
     frame.clear();
     frame.resize(4, 0);
-    serde_json::to_writer(&mut *frame, value)?;
+    // Both ends of the private pipe run the same build. Compact enum tags
+    // and integers keep the frequent port/process scans in one pipe write.
+    postcard::to_io(value, &mut *frame).map_err(io::Error::other)?;
     let size = frame.len() - 4;
     if size > MAX_FRAME {
         return Err(io::Error::other("oversized session frame"));
@@ -43,13 +50,24 @@ fn read_frame<T: DeserializeOwned>(stream: &mut impl Read, frame: &mut Vec<u8>) 
     }
     frame.resize(size, 0);
     stream.read_exact(frame)?;
-    Ok(serde_json::from_slice(frame)?)
+    let (value, trailing) = postcard::take_from_bytes(frame)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if !trailing.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing session data"));
+    }
+    Ok(value)
+}
+
+struct Transport {
+    control: TcpStream,
+    requests: io::PipeWriter,
+    replies: BufReader<io::PipeReader>,
+    frame: Vec<u8>,
 }
 
 pub struct Connection {
-    stream: BufReader<TcpStream>,
+    transport: Option<Transport>,
     pub(crate) endpoint: String,
-    frame: Vec<u8>,
 }
 
 impl Connection {
@@ -69,30 +87,48 @@ impl Connection {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
             stream.set_nodelay(true)?;
             stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-            stream.write_all(&token.to_be_bytes())?;
+            // Keep both server ends alive until the authenticated daemon
+            // acknowledges duplicating them from this process.
+            let (rx, requests) = io::pipe()?;
+            let (replies, tx) = io::pipe()?;
+            let mut hello = [0u8; 32];
+            hello[..16].copy_from_slice(&token.to_be_bytes());
+            hello[16..24].copy_from_slice(&(rx.as_raw_handle() as u64).to_le_bytes());
+            hello[24..].copy_from_slice(&(tx.as_raw_handle() as u64).to_le_bytes());
+            stream.write_all(&hello)?;
             let mut ack = [0];
             stream.read_exact(&mut ack)?;
             if ack != [1] {
                 return Err(io::Error::other("session rejected worker"));
             }
-            stream.set_read_timeout(None)?;
             Ok(Self {
-                stream: BufReader::new(stream),
+                transport: Some(Transport {
+                    control: stream,
+                    requests,
+                    replies: BufReader::new(replies),
+                    frame: Vec::new(),
+                }),
                 endpoint: endpoint.into(),
-                frame: Vec::new(),
             })
         };
         handshake().map_err(|err| format!("connect to wsm-sessiond: {err}"))
     }
 
     pub(crate) fn call(&mut self, request: Request) -> Result<Reply, String> {
-        write_frame(self.stream.get_mut(), &mut self.frame, &request)
-            .and_then(|_| read_frame(&mut self.stream, &mut self.frame))
-            .map_err(|err| {
-                // The request may have moved rights. Never retry on another connection.
-                let _ = self.stream.get_ref().shutdown(Shutdown::Both);
-                format!("wsm-sessiond: {err}")
-            })
+        let io = self
+            .transport
+            .as_mut()
+            .ok_or("wsm-sessiond: disconnected")?;
+        let result = write_frame(&mut io.requests, &mut io.frame, &request)
+            .and_then(|_| read_frame(&mut io.replies, &mut io.frame));
+        result.map_err(|err| {
+            // Never retry a request that may have moved rights. Both the
+            // control monitor and an idle pipe reader need to see EOF now.
+            if let Some(io) = self.transport.take() {
+                let _ = io.control.shutdown(Shutdown::Both);
+            }
+            format!("wsm-sessiond: {err}")
+        })
     }
 }
 
@@ -103,35 +139,33 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
     if supplied != token {
         return Ok(());
     }
+    let mut handles = [0u8; 16];
+    reader.read_exact(&mut handles)?;
     reader.set_read_timeout(None)?;
     reader.set_nodelay(true)?;
-    let mut writer = reader.try_clone()?;
-    let (tx, rx) = mpsc::sync_channel::<Request>(1);
-    let task = kernel.attach_worker(&reader);
-    // Always keep a read in progress, even during an unbounded semaphore wait
-    // or Mach receive. Killing a worker then closes the socket, detaches the
-    // task and wakes the blocked dispatch. Each worker issues one RPC at a time.
+    let control = &reader;
+    let (task, rx, mut tx) = kernel.attach_worker(control, handles)?;
+    // The worker has only one RPC outstanding. Dispatch directly on the
+    // pipe reader, without a socket round trip or a thread handoff per
+    // request. Watch the control socket independently so a worker dying in
+    // an unbounded Mach wait still detaches its task and wakes the waiter.
     thread::scope(|scope| {
-        let dispatcher = thread::Builder::new().spawn_scoped(scope, || {
+        let dispatch = &kernel;
+        let dispatcher = thread::Builder::new().spawn_scoped(scope, move || {
             let mut frame = Vec::new();
-            for request in rx {
-                let reply = kernel.dispatch(task, request);
-                if write_frame(&mut writer, &mut frame, &reply).is_err() {
+            let mut rx = BufReader::new(rx);
+            while let Ok(request) = read_frame(&mut rx, &mut frame) {
+                let reply = dispatch.dispatch(task, request);
+                if write_frame(&mut tx, &mut frame, &reply).is_err() {
                     break;
                 }
             }
-            let _ = writer.shutdown(Shutdown::Both);
+            let _ = control.shutdown(Shutdown::Both);
         });
-        if dispatcher.is_ok() && reader.write_all(&[1]).is_ok() {
-            let mut reader = BufReader::new(&mut reader);
-            let mut frame = Vec::new();
-            while let Ok(request) = read_frame(&mut reader, &mut frame) {
-                if tx.try_send(request).is_err() {
-                    break;
-                }
-            }
+        let mut monitor = control;
+        if dispatcher.is_ok() && monitor.write_all(&[1]).is_ok() {
+            let _ = monitor.read_exact(&mut [0u8]);
         }
-        drop(tx);
         kernel.detach(task);
     });
     Ok(())
@@ -140,6 +174,9 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
 /// Keep the listener available to descendants after their parent exits.
 /// The accept loop itself must not keep a local session alive.
 pub(crate) fn listen_with(kernel: &Arc<Kernel>) -> io::Result<String> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, SOCKET_ERROR, WSAPOLLFD, WSAPoll};
+
     let kernel = Arc::downgrade(kernel);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
@@ -159,9 +196,31 @@ pub(crate) fn listen_with(kernel: &Arc<Kernel>) -> io::Result<String> {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
+                    // Wake on an incoming worker. The timeout only bounds
+                    // how long the listener can outlive the last kernel owner.
+                    let mut socket = WSAPOLLFD {
+                        fd: listener.as_raw_socket() as usize,
+                        events: POLLRDNORM,
+                        revents: 0,
+                    };
+                    // SAFETY: The listener owns the socket throughout this
+                    // synchronous poll, and the array has exactly one entry.
+                    let ready = unsafe { WSAPoll(&mut socket, 1, 10) };
+                    if ready == SOCKET_ERROR || (ready > 0 && socket.revents & POLLRDNORM == 0) {
+                        // Avoid spinning on a provider that cannot poll listeners.
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
                 Err(_) => break,
             }
         }
@@ -286,6 +345,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_wait_frames_preserve_fields_and_reject_trailing_bytes() {
+        use crate::ipc::WaitSource;
+        let request = Request::WaitForSources(vec![
+            WaitSource::Process { pid: 42, exec: Some(7), exit: true },
+            WaitSource::Send { name: 0xffff_0003, disposition: 19 },
+            WaitSource::FsEvents(5),
+        ], 50_000);
+        let mut bytes = Vec::new();
+        let mut scratch = Vec::new();
+        write_frame(&mut bytes, &mut scratch, &request).unwrap();
+        let Request::WaitForSources(sources, 50_000) =
+            read_frame(&mut &bytes[..], &mut scratch).unwrap() else { panic!() };
+        assert!(matches!(sources.as_slice(), [
+            WaitSource::Process { pid: 42, exec: Some(7), exit: true },
+            WaitSource::Send { name: 0xffff_0003, disposition: 19 },
+            WaitSource::FsEvents(5),
+        ]));
+        bytes.push(0);
+        let len = (bytes.len() - 4) as u32;
+        bytes[..4].copy_from_slice(&len.to_le_bytes());
+        assert!(matches!(read_frame::<Request>(&mut &bytes[..], &mut scratch),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[test]
     fn invalid_token_and_oversized_frame_leave_no_task() {
         let kernel = Arc::new(Kernel::default());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -300,9 +384,12 @@ mod tests {
             });
             if authenticated {
                 let mut client = Connection::connect(&endpoint).unwrap();
-                client.stream.get_mut().write_all(&u32::MAX.to_le_bytes()).unwrap();
-                client.stream.get_ref().set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
-                match client.stream.read(&mut [0]) {
+                let transport = client.transport.as_mut().unwrap();
+                transport
+                    .requests
+                    .write_all(&u32::MAX.to_le_bytes())
+                    .unwrap();
+                match transport.control.read(&mut [0]) {
                     Ok(0) => {}
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                     other => panic!("expected session disconnect, got {other:?}"),
@@ -318,5 +405,29 @@ mod tests {
             assert_eq!(stats.tasks, 1);
             kernel.detach(observer);
         }
+    }
+
+    #[test]
+    fn local_frame_error_releases_dispatcher_before_connection_drop() {
+        let kernel = Arc::new(Kernel::default());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = format!("{}:1", listener.local_addr().unwrap().port());
+        let (done, completion) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve_worker(stream, 1u128.to_be_bytes(), kernel).unwrap();
+            done.send(()).unwrap();
+        });
+        let mut client = Connection::connect(&endpoint).unwrap();
+        assert!(matches!(client.call(Request::Pid), Ok(Reply::Value(Ok(_)))));
+        // Encoding fails before writing a byte, with the dispatcher still
+        // waiting for the next request header.
+        assert!(matches!(
+            client.call(Request::Lookup("x".repeat(MAX_FRAME))),
+            Err(err) if err.contains("oversized session frame")
+        ));
+        completion.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
+        worker.join().unwrap();
+        assert!(client.call(Request::Pid).is_err());
     }
 }

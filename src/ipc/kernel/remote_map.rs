@@ -77,7 +77,7 @@ impl Kernel {
             request: Some(request),
             result: None,
         });
-        self.changed.notify_all();
+        state.tasks[&target].waiting.notify();
         // A target outside Mach receive may never cooperate. Bound the
         // wait and reject late acknowledgments so it rolls back its view.
         let until = Instant::now() + Duration::from_secs(10);

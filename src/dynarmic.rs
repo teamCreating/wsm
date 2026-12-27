@@ -1,5 +1,6 @@
 //! High-performance AArch64/arm64e CPU backend powered by `x86sim/dynarmic` (0BSD).
 
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use hmac::{Hmac, Mac};
@@ -34,6 +35,17 @@ pub(crate) struct GuestPointerKeys {
     instructions: [PointerMac; 2],
     data: [PointerMac; 2],
     generic: PointerMac,
+    signatures: Box<[Cell<Option<PointerSignature>>]>,
+}
+
+const SIGNATURE_BITS: u32 = 14;
+
+#[derive(Clone, Copy)]
+struct PointerSignature {
+    address: u64,
+    modifier: u64,
+    key: u32,
+    signed: u64,
 }
 
 impl GuestPointerKeys {
@@ -87,6 +99,7 @@ impl GuestPointerKeys {
             instructions: [new_key()?, new_key()?],
             data: [new_key()?, new_key()?],
             generic: new_key()?,
+            signatures: vec![Cell::new(None); 1 << SIGNATURE_BITS].into_boxed_slice(),
         })
     }
 
@@ -113,11 +126,32 @@ impl GuestPointerKeys {
             return None;
         }
 
-        // Arm allows an implementation-defined pointer MAC. WSM uses
-        // HMAC-SHA-256 with separate keys and binds it to the modifier.
-        let value = Self::digest(key, address, modifier);
-        let tag = (value % (PAC_MASK >> PAC_SHIFT) + 1) << PAC_SHIFT;
-        let signed = address ^ tag;
+        // Repeated calls at the same stack depth commonly sign the same
+        // return address. Cache the expected signature with the VM's keys,
+        // and always compare the supplied pointer on authentication.
+        let key_id = operation & !2;
+        let hash = (address ^ modifier.rotate_left(23) ^ u64::from(key_id))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let slot = &self.signatures[(hash >> (64 - SIGNATURE_BITS)) as usize];
+        let signed = match slot.get() {
+            Some(entry)
+                if entry.address == address && entry.modifier == modifier && entry.key == key_id =>
+            {
+                entry.signed
+            }
+            _ => {
+                let value = Self::digest(key, address, modifier);
+                let tag = (value % (PAC_MASK >> PAC_SHIFT) + 1) << PAC_SHIFT;
+                let signed = address ^ tag;
+                slot.set(Some(PointerSignature {
+                    address,
+                    modifier,
+                    key: key_id,
+                    signed,
+                }));
+                signed
+            }
+        };
         if authenticate {
             return bool::from(signed.ct_eq(&pointer)).then_some(address);
         }
@@ -237,10 +271,11 @@ impl DynarmicCpu {
             tpidrro_el0_ptr: &*tpidrro_el0 as *const u64,
             cntfrq_el0: APPLE_TIMEBASE_HZ,
             interpret_threshold,
-            // Leave room for the shared-cache frameworks reached during a
-            // graphical boot. Dynarmic commits Windows code pages on demand.
+            // AppKit and SwiftUI can fill 128 MiB several times during login.
+            // Dynarmic evicts the entire code cache on overflow. On Windows
+            // this reserves address space and commits pages on demand.
             code_cache_size: if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref()) {
-                128 * 1024 * 1024
+                384 * 1024 * 1024
             } else {
                 64 * 1024 * 1024
             },

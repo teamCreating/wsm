@@ -110,7 +110,7 @@ impl DarwinProcess {
                 } else {
                     // Keep the other guest threads, including the Mach server,
                     // runnable while the subscription waits for activity.
-                    self.yield_wait();
+                    self.wait_until(crate::ipc::WaitSource::FsEvents(id), None);
                 }
             }
             Ok(bytes) if self.vm.guest_write_bytes(addr, &bytes) => {

@@ -9,6 +9,10 @@ use std::sync::{Arc, Weak};
 use wsm_fwprep::fsmeta::{FsMetaEntry, FsMetaIndex, FsMetaView, normalize_guest_path};
 mod vault;
 pub(crate) use vault::{UF_DATAVAULT, vault_ancestor, vault_root};
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod fsmeta;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use fsmeta::InheritedIndex;
 
 // Reject Win32 path aliases, alternate streams and reserved devices.
 fn valid_host_segment(seg: &str) -> bool {
@@ -29,9 +33,64 @@ fn valid_host_segment(seg: &str) -> bool {
         || !matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
 }
 
+// A single lookup may need both a checked name and the leaf's attributes.
+// Never cache these across calls: the guest can change Data between lookups.
+struct CheckedChild {
+    path: PathBuf,
+    leaf: Leaf,
+}
+
+enum Leaf {
+    Missing,
+    Present(HostMetadata),
+    PathOnly,
+}
+
+struct HostMetadata {
+    is_dir: bool,
+    empty_file: bool,
+    size: u64,
+    birth_time: Option<std::time::SystemTime>,
+}
+
+impl HostMetadata {
+    fn from_std(md: &fs::Metadata) -> Result<Self, i32> {
+        #[cfg(windows)]
+        let link = std::os::windows::fs::MetadataExt::file_attributes(md) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let link = md.is_symlink();
+        if link {
+            return Err(13);
+        }
+        Ok(Self {
+            is_dir: md.is_dir(),
+            empty_file: md.is_file() && md.len() == 0,
+            size: md.len(),
+            birth_time: md.created().ok(),
+        })
+    }
+}
+
+impl CheckedChild {
+    fn existing(self) -> Option<(PathBuf, HostMetadata)> {
+        let md = match self.leaf {
+            Leaf::Missing => return None,
+            Leaf::Present(md) => md,
+            Leaf::PathOnly => {
+                HostMetadata::from_std(&fs::symlink_metadata(&self.path).ok()?).ok()?
+            }
+        };
+        Some((self.path, md))
+    }
+}
+
+fn checked_child(root: &Path, rel: &str) -> Result<PathBuf, i32> {
+    Ok(checked_child_info(root, rel)?.path)
+}
+
 // Firmware links are resolved in guest space. Never follow host links or
 // junctions when translating the resulting name into a Windows path.
-fn checked_child(root: &Path, rel: &str) -> Result<PathBuf, i32> {
+fn checked_child_info(root: &Path, rel: &str) -> Result<CheckedChild, i32> {
     let mut path = root.to_path_buf();
     let segments = rel.split('/').filter(|s| !s.is_empty());
     for seg in segments.clone() {
@@ -41,11 +100,12 @@ fn checked_child(root: &Path, rel: &str) -> Result<PathBuf, i32> {
         path.push(seg);
     }
     #[cfg(windows)]
-    if let Some(reparse) = guarded_reparse_attribute(&path) {
-        return if reparse { Err(13) } else { Ok(path) };
+    if let Some(leaf) = guarded_reparse_attribute(&path) {
+        return Ok(CheckedChild { path, leaf: leaf? });
     }
 
     let mut prefix = root.to_path_buf();
+    let mut leaf = Leaf::PathOnly;
     for seg in std::iter::once("").chain(segments) {
         if !seg.is_empty() {
             prefix.push(seg);
@@ -59,31 +119,32 @@ fn checked_child(root: &Path, rel: &str) -> Result<PathBuf, i32> {
         }
         match fs::symlink_metadata(&prefix) {
             Ok(meta) => {
-                #[cfg(windows)]
-                let link = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
-                #[cfg(not(windows))]
-                let link = meta.is_symlink();
-                if link {
-                    return Err(13);
+                let md = HostMetadata::from_std(&meta)?;
+                if prefix == path {
+                    leaf = Leaf::Present(md);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if prefix == path {
+                    leaf = Leaf::Missing;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Err(20),
             Err(_) => return Err(13),
         }
     }
-    Ok(path)
+    Ok(CheckedChild { path, leaf })
 }
 
 #[cfg(windows)]
-fn guarded_reparse_attribute(path: &Path) -> Option<bool> {
+fn guarded_reparse_attribute(path: &Path) -> Option<Result<Leaf, i32>> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
     use std::sync::OnceLock;
     use windows_sys::Win32::{
         Foundation::{STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING},
-        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO},
+        Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT},
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     };
 
@@ -96,16 +157,31 @@ fn guarded_reparse_attribute(path: &Path) -> Option<bool> {
         security_descriptor: *mut c_void,
         security_qos: *mut c_void,
     }
+    // FILE_NETWORK_OPEN_INFORMATION from ntifs.h, including the logical
+    // file size needed to recognize the guest's empty link placeholders.
+    #[repr(C)]
+    #[derive(Default)]
+    struct NetworkOpenInformation {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        allocation_size: i64,
+        end_of_file: i64,
+        attributes: u32,
+    }
     const OBJ_CASE_INSENSITIVE: u32 = 0x40;
     const OBJ_DONT_REPARSE: u32 = 0x1000;
     type QueryAttributes =
-        unsafe extern "system" fn(*const ObjectAttributes, *mut FILE_BASIC_INFO) -> i32;
+        unsafe extern "system" fn(*const ObjectAttributes, *mut NetworkOpenInformation) -> i32;
     static QUERY: OnceLock<Option<QueryAttributes>> = OnceLock::new();
 
     let mut components = path.components();
     if !matches!(components.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
         || components.any(|part| match part {
-            Component::Normal(name) => name.encode_wide().last().is_some_and(|ch| ch == 32 || ch == 46),
+            Component::Normal(name) => {
+                name.as_encoded_bytes().ends_with(b" ") || name.as_encoded_bytes().ends_with(b".")
+            }
             Component::ParentDir | Component::CurDir => true,
             _ => false,
         })
@@ -115,7 +191,7 @@ fn guarded_reparse_attribute(path: &Path) -> Option<bool> {
     }
     let query = (*QUERY.get_or_init(|| unsafe {
         let ntdll = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
-        GetProcAddress(ntdll, c"NtQueryAttributesFile".as_ptr().cast())
+        GetProcAddress(ntdll, c"NtQueryFullAttributesFile".as_ptr().cast())
             .map(|proc| std::mem::transmute::<_, QueryAttributes>(proc))
     }))?;
     let mut name = [0u16; 512];
@@ -141,13 +217,32 @@ fn guarded_reparse_attribute(path: &Path) -> Option<bool> {
         security_descriptor: std::ptr::null_mut(),
         security_qos: std::ptr::null_mut(),
     };
-    let mut info = FILE_BASIC_INFO::default();
+    let mut info = NetworkOpenInformation::default();
     // Query the full path in one call. Windows returns the leaf's own
     // attributes and rejects intermediate reparses. For other statuses
     // retain the component walk and its path/error semantics.
     match unsafe { query(&attrs, &mut info) } {
-        0 => Some(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0),
-        STATUS_OBJECT_NAME_NOT_FOUND => Some(false),
+        0 if info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Some(Err(13)),
+        0 => {
+            use std::time::{Duration, UNIX_EPOCH};
+            // NT timestamps are in 100 ns intervals since 1601-01-01.
+            let ticks = u64::try_from(info.creation_time).ok()?;
+            let birth_time = UNIX_EPOCH
+                .checked_sub(Duration::from_secs(11_644_473_600))?
+                .checked_add(Duration::new(
+                    ticks / 10_000_000,
+                    (ticks % 10_000_000) as u32 * 100,
+                ));
+            let is_dir = info.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let size = u64::try_from(info.end_of_file).ok()?;
+            Some(Ok(Leaf::Present(HostMetadata {
+                is_dir,
+                empty_file: !is_dir && size == 0,
+                size,
+                birth_time,
+            })))
+        }
+        STATUS_OBJECT_NAME_NOT_FOUND => Some(Ok(Leaf::Missing)),
         _ => None,
     }
 }
@@ -295,7 +390,7 @@ pub struct GuestVfs {
     pub cache_dir: PathBuf,
     plugin_root: Option<PathBuf>,
     pub(crate) storage_classes: Vec<String>,
-    index: Arc<FsMetaView<IndexData>>,
+    index: Arc<FirmwareIndex>,
     /// Read-only installed paths, numbered immediately after the firmware
     /// index so that both names have independent, stable inode identities.
     policy: Arc<[FsMetaEntry]>,
@@ -308,42 +403,49 @@ pub struct GuestVfs {
     next_dynamic_ino: u64,
 }
 
-enum IndexData {
-    #[cfg(windows)]
-    Mapping(std::sync::Arc<crate::vm::MappedFile>),
-    Bytes(Vec<u8>),
+type FirmwareIndex = FsMetaView<IndexData<u8>, IndexData<usize>>;
+
+enum IndexData<T> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    Mapping(fsmeta::Section<T>),
+    Local(Vec<T>),
 }
 
-impl AsRef<[u8]> for IndexData {
-    fn as_ref(&self) -> &[u8] {
+impl<T> AsRef<[T]> for IndexData<T> {
+    fn as_ref(&self) -> &[T] {
         match self {
-            #[cfg(windows)]
+            #[cfg(all(windows, target_arch = "x86_64"))]
             Self::Mapping(file) => file.as_slice(),
-            Self::Bytes(bytes) => bytes,
+            Self::Local(values) => values,
         }
     }
 }
 
-fn empty_index() -> IndexData {
-    IndexData::Bytes(
-        FsMetaIndex {
-            entries: Vec::new(),
-        }
-        .to_bytes(),
-    )
+fn local_index(bytes: Vec<u8>) -> Result<FirmwareIndex, String> {
+    let (data, offsets) = FsMetaView::new(IndexData::Local(bytes))
+        .map_err(|e| format!("read fsmeta.bin: {e}"))?
+        .into_parts();
+    FirmwareIndex::from_validated_parts(data, IndexData::Local(offsets))
+        .map_err(|e| format!("read fsmeta.bin: {e}"))
 }
 
-// Fresh Data volumes lack the installer's PAM files. Project only the policy
-// subtree and its parent, preserving the firmware metadata and file backing.
-fn pam_policy(index: &FsMetaView<IndexData>, rootfs: &Path) -> Vec<FsMetaEntry> {
+fn empty_index() -> FirmwareIndex {
+    local_index(FsMetaIndex { entries: vec![] }.to_bytes()).unwrap()
+}
+
+// Project just the installer's PAM policy and default timezone link for a
+// fresh system. Keep the original link so the guest can select its zoneinfo
+// database and ICU can read the timezone name without scanning every zone.
+fn etc_defaults(index: &FirmwareIndex, rootfs: &Path, data: &Path) -> Vec<FsMetaEntry> {
     const TEMPLATE: &str = "/System/Library/Templates/Data";
     const ETC: &str = "/System/Library/Templates/Data/private/etc";
     let Some(start) = index.find(ETC) else {
         return Vec::new();
     };
-    let missing =
-        |path: &str| checked_child(rootfs, path).is_ok_and(|p| matches!(p.try_exists(), Ok(false)));
-    let installed = !missing("private/etc");
+    let missing = |root: &Path, path: &str| {
+        checked_child(root, path).is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
+    };
+    let installed = !missing(rootfs, "private/etc");
     let mut policy = Vec::new();
     for i in start..index.len() {
         let path = index.path(i).unwrap();
@@ -351,14 +453,23 @@ fn pam_policy(index: &FsMetaView<IndexData>, rootfs: &Path) -> Vec<FsMetaEntry> 
             break;
         }
         let guest = &path[TEMPLATE.len()..];
-        if !(matches!(guest, "/private/etc" | "/private/etc/pam.d")
+        let timezone = guest == "/private/etc/localtime";
+        if !(timezone
+            || matches!(guest, "/private/etc" | "/private/etc/pam.d")
             || guest.starts_with("/private/etc/pam.d/"))
             || index.find(guest).is_some()
-            || (installed && !missing(&guest[1..]))
+            || (installed && !missing(rootfs, &guest[1..]))
         {
             continue;
         }
         let mut entry = index.get(i).unwrap().clone();
+        if timezone
+            && (!entry.is_symlink()
+                || entry.symlink_target.is_empty()
+                || !missing(data, &guest[1..]))
+        {
+            continue;
+        }
         entry.guest_path = guest.to_string();
         // Never let directory fallback expose unrelated template files.
         if entry.is_dir() {
@@ -373,6 +484,23 @@ impl GuestVfs {
     pub fn open(runtime_dir: impl AsRef<Path>) -> Result<Self, String> {
         let runtime_dir = std::path::absolute(runtime_dir.as_ref())
             .map_err(|err| format!("resolve runtime directory: {err}"))?;
+        let path = runtime_dir.join("fsmeta.bin");
+        let index = if path
+            .try_exists()
+            .map_err(|e| format!("stat fsmeta.bin: {e}"))?
+        {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let index = fsmeta::open(&path)?;
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            let index = local_index(fs::read(&path).map_err(|e| format!("read fsmeta.bin: {e}"))?)?;
+            index
+        } else {
+            empty_index()
+        };
+        Self::with_index(runtime_dir, index)
+    }
+
+    fn with_index(runtime_dir: PathBuf, index: FirmwareIndex) -> Result<Self, String> {
         let rootfs_dir = runtime_dir.join("rootfs");
         // Isolated boot tests can share the immutable firmware while using a
         // separate writable volume for each launchd session and its clients.
@@ -383,25 +511,7 @@ impl GuestVfs {
             .map_err(|err| format!("resolve Data directory: {err}"))?
             .unwrap_or_else(|| runtime_dir.join("Data"));
         let cache_dir = runtime_dir.join("cache");
-        let fsmeta_path = runtime_dir.join("fsmeta.bin");
-
-        let data = if fsmeta_path.exists() {
-            #[cfg(windows)]
-            {
-                IndexData::Mapping(crate::vm::MappedFile::open_readonly(&fsmeta_path)?)
-            }
-            #[cfg(not(windows))]
-            {
-                IndexData::Bytes(
-                    fs::read(&fsmeta_path).map_err(|e| format!("read fsmeta.bin: {e}"))?,
-                )
-            }
-        } else {
-            empty_index()
-        };
-
-        let index = FsMetaView::new(data).map_err(|e| format!("read fsmeta.bin: {e}"))?;
-        let policy = pam_policy(&index, &rootfs_dir);
+        let policy = etc_defaults(&index, &rootfs_dir, &data_dir);
         let next_dynamic_ino = (index.len() + policy.len()) as u64 + 1_000_000;
         let mut vfs = Self {
             runtime_dir,
@@ -439,7 +549,7 @@ impl GuestVfs {
             plugin_root: None,
             storage_classes: Vec::new(),
             runtime_dir,
-            index: Arc::new(FsMetaView::new(empty_index()).unwrap()),
+            index: Arc::new(empty_index()),
             policy: Arc::default(),
             dyld_views: HashMap::new(),
             localizations: HashMap::new(),
@@ -626,6 +736,16 @@ impl GuestVfs {
         raw_path: &str,
         follow_final_symlink: bool,
     ) -> Result<String, i32> {
+        self.resolve_path_checked(cwd, raw_path, follow_final_symlink, false)
+    }
+
+    pub(crate) fn resolve_path_checked(
+        &self,
+        cwd: &str,
+        raw_path: &str,
+        follow_final_symlink: bool,
+        nofollow_any: bool,
+    ) -> Result<String, i32> {
         if raw_path.is_empty() {
             return Err(2); // ENOENT
         }
@@ -660,6 +780,9 @@ impl GuestVfs {
                     continue;
                 }
                 if let Some(target) = self.read_symlink_direct(lookup) {
+                    if nofollow_any {
+                        return Err(62); // ELOOP
+                    }
                     hops += 1;
                     if hops > 32 {
                         return Err(62); // ELOOP
@@ -728,20 +851,21 @@ impl GuestVfs {
     }
 
     fn data_link(&self, canonical: &str) -> Option<String> {
-        let path = self.data_overlay_host_path(canonical)?;
-        let md = fs::metadata(&path).ok()?;
-        if !md.is_file() || md.len() != 0 {
+        let (path, md) = self.data_overlay_child(canonical)?.existing()?;
+        if !md.empty_file {
             return None;
         }
         Self::data_link_target(&path)
     }
 
     fn data_link_target(path: &Path) -> Option<String> {
-        let stream = Self::link_stream(path);
-        if fs::metadata(&stream).ok()?.len() > 1024 {
-            return None;
-        }
-        fs::read_to_string(stream).ok().filter(|s| !s.is_empty())
+        use std::io::Read;
+        let stream = fs::File::open(Self::link_stream(path)).ok()?;
+        let mut target = String::new();
+        // Read one byte past the limit to distinguish a long target from
+        // an exact 1024-byte one without a second lookup of the stream.
+        stream.take(1025).read_to_string(&mut target).ok()?;
+        (1..=1024).contains(&target.len()).then_some(target)
     }
 
     fn read_symlink_direct(&self, canonical_path: &str) -> Option<String> {
@@ -802,13 +926,20 @@ impl GuestVfs {
 
     /// Map writable guest paths (`/private/var/...`, `/private/tmp/...`, `/Users/...`, `/Library/Preferences/...`) to `Data/...`.
     pub fn data_overlay_host_path(&self, canonical_path: &str) -> Option<PathBuf> {
+        Some(self.data_overlay_child(canonical_path)?.path)
+    }
+
+    fn data_overlay_child(&self, canonical_path: &str) -> Option<CheckedChild> {
         let canonical_path = canonical_data_alias(canonical_path);
         if let Some(root) = vault_root(canonical_path) {
             self.check_storage(canonical_path).ok()?;
-            return self.vault_host(root, canonical_path).ok();
+            return Some(CheckedChild {
+                path: self.vault_host(root, canonical_path).ok()?,
+                leaf: Leaf::PathOnly,
+            });
         }
         data_firmlink(canonical_path)
-            .then(|| checked_child(&self.data_dir, &canonical_path[1..]).ok())
+            .then(|| checked_child_info(&self.data_dir, &canonical_path[1..]).ok())
             .flatten()
     }
 
@@ -968,11 +1099,12 @@ impl GuestVfs {
                 symlink_target: None,
             });
         }
-        if let Some(host_p) = self.data_overlay_host_path(&canonical)
-            && let Ok(md) = fs::metadata(&host_p)
+        if let Some((host_p, md)) = self
+            .data_overlay_child(&canonical)
+            .and_then(CheckedChild::existing)
         {
             let (dev, ino) = self.intern_ino(GUEST_DEV_DATA, &canonical);
-            let target = if md.is_file() && md.len() == 0 {
+            let target = if md.empty_file {
                 Self::data_link_target(&host_p)
             } else {
                 None
@@ -983,7 +1115,7 @@ impl GuestVfs {
             let (uid, gid) = (0, 0);
             let mode = if target.is_some() {
                 S_IFLNK | 0o777
-            } else if md.is_dir() {
+            } else if md.is_dir {
                 // Match the installed Data template for private containers
                 // and the shared parent of per-user trust databases.
                 S_IFDIR
@@ -1020,8 +1152,8 @@ impl GuestVfs {
                 mode,
                 uid,
                 gid,
-                size: target.as_ref().map_or(md.len(), |s| s.len() as u64),
-                birth_time: md.created().ok(),
+                size: target.as_ref().map_or(md.size, |s| s.len() as u64),
+                birth_time: md.birth_time,
                 bsd_flags,
                 symlink_target: target,
             });
@@ -1079,15 +1211,16 @@ impl GuestVfs {
         {
             // The host bridge and its guest Metal plugin are built together.
             // Keep the prepared System and writable Data volumes unchanged.
-            Some(checked_child(parent, canonical.trim_start_matches("/Library/"))?)
+            Some(checked_child_info(
+                parent,
+                canonical.trim_start_matches("/Library/"),
+            )?)
         } else {
-            Some(checked_child(&self.rootfs_dir, rel)?)
+            Some(checked_child_info(&self.rootfs_dir, rel)?)
         };
-        if let Some(direct) = direct
-            && let Ok(md) = fs::metadata(&direct)
-        {
+        if let Some((direct, md)) = direct.and_then(CheckedChild::existing) {
             let (dev, ino) = self.intern_ino(firmware_device(&canonical), &canonical);
-            let mode = if md.is_dir() {
+            let mode = if md.is_dir {
                 S_IFDIR | 0o755
             } else {
                 S_IFREG | 0o755
@@ -1100,7 +1233,7 @@ impl GuestVfs {
                 mode,
                 uid: 0,
                 gid: 0,
-                size: md.len(),
+                size: md.size,
                 birth_time: None,
                 bsd_flags: 0,
                 symlink_target: None,
@@ -1345,6 +1478,71 @@ mod tests {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
+    fn checked_data_lookups_observe_creation_and_link_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vfs = GuestVfs::empty_at(root.path());
+        let guest = "/private/tmp/link";
+        let path = vfs.data_overlay_host_path(guest).unwrap();
+        assert_eq!(vfs.stat("/", guest, true).unwrap_err(), 2);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(vfs.data_overlay_host_path(guest), Some(path.clone()));
+        assert_eq!(vfs.stat("/", guest, true).unwrap_err(), 2);
+        assert!(
+            vfs.data_overlay_host_path("/private/tmp/missing/../file")
+                .is_none()
+        );
+
+        let target = path.with_file_name("target");
+        fs::write(&target, b"hello").unwrap();
+        fs::write(&path, []).unwrap();
+        let stream = GuestVfs::link_stream(&path);
+        assert_eq!(vfs.stat("/", guest, false).unwrap().mode & S_IFMT, S_IFREG);
+        fs::write(&stream, "target").unwrap();
+        let link = vfs.stat("/", guest, false).unwrap();
+        assert_eq!(link.mode & S_IFMT, S_IFLNK);
+        assert_eq!(link.symlink_target.as_deref(), Some("target"));
+        assert_eq!(link.size, 6);
+        let followed = vfs.stat("/", guest, true).unwrap();
+        assert_eq!(followed.canonical_path, "/private/tmp/target");
+        assert_eq!(followed.size, 5);
+        assert_eq!(
+            followed.birth_time,
+            fs::metadata(&target).unwrap().created().ok()
+        );
+
+        for len in [0, 1024, 1025] {
+            fs::write(&stream, "x".repeat(len)).unwrap();
+            assert_eq!(vfs.data_link(guest).is_some(), len == 1024);
+        }
+        fs::write(&stream, "target").unwrap();
+        fs::write(&path, b"regular file").unwrap();
+        assert!(vfs.data_link(guest).is_none());
+        assert_eq!(vfs.stat("/", guest, true).unwrap().canonical_path, guest);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn checked_child_rejects_host_links_even_before_missing_descendants() {
+        use std::os::windows::fs::symlink_dir;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("file"), b"outside").unwrap();
+        let link = root.path().join("redirect");
+        // Some Windows test accounts lack SeCreateSymbolicLinkPrivilege.
+        if let Err(e) = symlink_dir(outside.path(), &link) {
+            if e.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("create test directory link: {e}");
+        }
+        for rel in ["redirect", "redirect/file", "redirect/missing"] {
+            assert_eq!(checked_child(root.path(), rel), Err(13));
+        }
+        assert_eq!(checked_child(&link, "missing"), Err(13));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
     fn data_home_uses_local_owner_only_with_an_exact_record() {
         use plist::{Dictionary, Value};
         let root = tempfile::tempdir().unwrap();
@@ -1467,7 +1665,7 @@ mod tests {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
-    fn pam_template_has_read_only_installed_names_and_distinct_inodes() {
+    fn etc_templates_have_read_only_installed_names_and_distinct_inodes() {
         let root = tempfile::tempdir().unwrap();
         let template = "/System/Library/Templates/Data/private/etc";
         let node = |path: &str, mode, target: &str| FsMetaEntry {
@@ -1485,6 +1683,8 @@ mod tests {
         let file = S_IFREG | 0o444;
         let source = format!("{template}/pam.d/other");
         let installed = "/private/etc/pam.d/other";
+        let timezone = format!("{template}/localtime");
+        let zone = "/var/db/timezone/zoneinfo/Europe/Paris";
         let rootfs = root.path().join("rootfs");
         let host = rootfs.join(&source[1..]);
         fs::create_dir_all(host.parent().unwrap()).unwrap();
@@ -1495,6 +1695,8 @@ mod tests {
             node("/etc", S_IFLNK | 0o755, "private/etc"),
             node(template, dir, ""),
             node(&format!("{template}/passwd"), file, ""),
+            node(&timezone, S_IFLNK | 0o755, zone),
+            node(&format!("{template}/localtime.bak"), file, ""),
             node(&format!("{template}/pam.d"), dir, ""),
             node(&format!("{template}/pam.d.bak"), file, ""),
             node(&source, file, ""),
@@ -1506,6 +1708,16 @@ mod tests {
             .write_to_file(root.path().join("fsmeta.bin"))
             .unwrap();
         let mut vfs = GuestVfs::open(root.path()).unwrap();
+        let link = vfs.stat("/", "/etc/localtime", false).unwrap();
+        assert_eq!(link.canonical_path, "/private/etc/localtime");
+        assert_eq!(link.symlink_target.as_deref(), Some(zone));
+        assert_eq!(link.mode & S_IFMT, S_IFLNK);
+        assert_ne!(link.ino, vfs.stat_canonical(&timezone).unwrap().ino);
+        assert_eq!(
+            vfs.resolve_path("/", "/etc/localtime", true).unwrap(),
+            vfs.resolve_path("/", zone, true).unwrap()
+        );
+        assert_eq!(vfs.stat("/", "/etc/localtime.bak", true).unwrap_err(), 2);
         let original = vfs.stat_canonical(&source).unwrap();
         let alias = vfs.stat("/", "/etc/pam.d/link", true).unwrap();
         assert_eq!(alias.canonical_path, installed);
@@ -1525,7 +1737,7 @@ mod tests {
         assert_eq!(vfs.stat("/", "/etc/pam.d.bak", true).unwrap_err(), 2);
         for (parent, expected) in [
             ("/private", &["etc"][..]),
-            ("/private/etc", &["pam.d"][..]),
+            ("/private/etc", &["localtime", "pam.d"][..]),
             ("/private/etc/pam.d", &["link", "login", "other"][..]),
         ] {
             let entries = vfs.read_dir(parent).unwrap();
@@ -1548,10 +1760,27 @@ mod tests {
         }
         let mut reopened = GuestVfs::open(root.path()).unwrap();
         assert_eq!(reopened.stat_canonical(installed).unwrap().ino, alias.ino);
+        assert_eq!(
+            reopened.stat("/", "/etc/localtime", false).unwrap().ino,
+            link.ino
+        );
+        let data = root.path().join("configured-data");
+        fs::create_dir_all(data.join("private/etc")).unwrap();
+        fs::write(data.join("private/etc/localtime"), b"existing timezone").unwrap();
+        assert!(
+            etc_defaults(&vfs.index, &rootfs, &data)
+                .iter()
+                .all(|entry| entry.guest_path != "/private/etc/localtime")
+        );
         let host = rootfs.join(&installed[1..]);
         fs::create_dir_all(host.parent().unwrap()).unwrap();
         fs::write(&host, b"installed").unwrap();
+        let localtime = rootfs.join("private/etc/localtime");
+        fs::write(&localtime, b"installed timezone").unwrap();
         let mut with_policy = GuestVfs::open(root.path()).unwrap();
+        let custom = with_policy.stat("/", "/etc/localtime", true).unwrap();
+        assert_eq!(custom.mode & S_IFMT, S_IFREG);
+        assert_eq!(custom.host_path, Some(localtime));
         assert_eq!(
             with_policy.stat_canonical(installed).unwrap().host_path,
             Some(host)

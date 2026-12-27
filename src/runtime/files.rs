@@ -16,6 +16,7 @@ const O_EXCL: u32 = 0x800;
 const O_DIRECTORY: u32 = 0x0010_0000;
 const O_CLOEXEC: u32 = 0x0100_0000;
 const ELOOP: i32 = 62;
+const RENAME_NOFOLLOW_ANY: u32 = 0x10;
 
 // The caller has already resolved this host path through Data (including
 // any vault policy). Never write through the guest path or change host ACLs.
@@ -694,9 +695,9 @@ impl DarwinProcess {
         buf
     }
 
-    fn data_path(&self, fd: i32, ptr: u64) -> Result<(String, std::path::PathBuf), i32> {
+    fn data_path(&self, fd: i32, ptr: u64, nofollow: bool) -> Result<(String, std::path::PathBuf), i32> {
         let (base, raw) = self.at_path(fd, ptr)?;
-        let path = self.vfs.resolve_path(&base, &raw, false)?;
+        let path = self.vfs.resolve_path_checked(&base, &raw, false, nofollow)?;
         if matches!(path.as_str(), "/private/tmp" | "/private/var" | "/Users") {
             return Err(16); // EBUSY, cannot remove a mount point
         }
@@ -704,15 +705,21 @@ impl DarwinProcess {
         Ok((path, host))
     }
 
-    fn mutate_data(&mut self, num: u32, a: [u64; 4]) -> Result<u64, i32> {
+    fn mutate_data(&mut self, num: u32, a: [u64; 4], flags: u32) -> Result<u64, i32> {
+        // dirhelper publishes its freshly permissioned directory with
+        // renameatx_np. Never downgrade an unsupported atomic operation.
+        if flags & !RENAME_NOFOLLOW_ANY != 0 {
+            return Err(45); // ENOTSUP
+        }
+        let nofollow = flags & RENAME_NOFOLLOW_ANY != 0;
         let [a0, a1, a2, a3] = a;
         let (dir, ptr) = match num {
             57 => (DARWIN_AT_FDCWD, a1),
             474 => (a1 as i32, a2),
-            465 | 472 | 475 => (a0 as i32, a1),
+            465 | 472 | 475 | 488 => (a0 as i32, a1),
             _ => (DARWIN_AT_FDCWD, a0),
         };
-        let (from, host) = self.data_path(dir, ptr)?;
+        let (from, host) = self.data_path(dir, ptr, nofollow)?;
         if !matches!(num, 136 | 292 | 475) && crate::vfs::vault_ancestor(&from) {
             return Err(16);
         }
@@ -761,11 +768,11 @@ impl DarwinProcess {
                     self.notify_fs_change(source, None);
                 }
             }
-            128 | 465 => {
+            128 | 465 | 488 => {
                 let (to, dst) = if num == 128 {
-                    self.data_path(DARWIN_AT_FDCWD, a1)?
+                    self.data_path(DARWIN_AT_FDCWD, a1, false)?
                 } else {
-                    self.data_path(a2 as i32, a3)?
+                    self.data_path(a2 as i32, a3, nofollow)?
                 };
                 if domain != vault_root(&to)
                     || domain == Some(&to)
@@ -815,7 +822,7 @@ impl DarwinProcess {
         Ok(0)
     }
 
-    fn file_io(&mut self, num: u32, a: [u64; 4]) -> Result<u64, i32> {
+    fn file_io(&mut self, num: u32, a: [u64; 4], flags: u32) -> Result<u64, i32> {
         let [a0, a1, a2, a3] = a;
         if num == 200 {
             let (cwd, raw) = self.at_path(DARWIN_AT_FDCWD, a0)?;
@@ -827,7 +834,7 @@ impl DarwinProcess {
             return Ok(0);
         }
         if !matches!(num, 95 | 154 | 201 | 408 | 415) {
-            return self.mutate_data(num, a);
+            return self.mutate_data(num, a, flags);
         }
         let entry = self.fds.get_mut(&(a0 as i32)).ok_or(EBADF)?;
         if num == 201
@@ -870,8 +877,8 @@ impl DarwinProcess {
         result.map(|n| n as u64).map_err(errno)
     }
 
-    pub(super) fn sys_file_io(&mut self, num: u32, args: [u64; 4]) {
-        match self.file_io(num, args) {
+    pub(super) fn sys_file_io(&mut self, num: u32, args: [u64; 4], flags: u32) {
+        match self.file_io(num, args, flags) {
             Ok(n) => self.set_bsd_ok(n),
             Err(e) => self.set_bsd_err(e),
         }

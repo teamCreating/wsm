@@ -282,10 +282,22 @@ pub(crate) struct ReceivePoll {
     options: u32,
 }
 
+// A launchd workqueue can watch hundreds of jobs. Cover the same batch
+// as a readiness scan so the tail does not force a 2 ms polling loop.
+pub(crate) const MAX_WAIT_SOURCES: usize = MAX_POLL;
+pub(crate) const MAX_SOURCE_WAIT_US: u32 = 50_000;
+
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) enum WaitSource {
     Receive(u32),
+    Send { name: u32, disposition: u8 },
+    FsEvents(u32),
     Semaphore(u32),
+    // A watched exec generation is optional. Exit-only registrations can
+    // sleep across an exec without scheduling another guest kevent scan.
+    Process { pid: u32, exec: Option<u32>, exit: bool },
+    // EVFILT_MACHPORT observes the queue without entering a receive trap.
+    MachPort(u32),
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -294,7 +306,6 @@ pub(crate) struct Packet {
     mappings: Vec<String>,
     // Concatenated OOL port names in descriptor order. These need the same
     // namespace translation as inline rights, never a shared byte mapping.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ports: Vec<u32>,
 }
 

@@ -284,13 +284,18 @@ fn read_entry(data: &[u8], pos: &mut usize, decode: bool) -> Result<(bool, Optio
     Ok((is_symlink, entry))
 }
 
-/// Retain only offsets and lazily materialized entries in each guest worker.
-/// The caller supplies immutable storage (normally a read-only file mapping).
-pub struct FsMetaView<T> {
+// Workers usually touch only a small fraction of the catalog. Allocate the
+// per-entry locks in chunks, keeping decoded strings and xattrs process-local.
+const ENTRY_CHUNK: usize = 128;
+type EntrySlot = std::sync::OnceLock<Box<FsMetaEntry>>;
+
+/// The first `count` words are file offsets. The remaining words are the
+/// indices of symlinks in catalog order. Both arrays can share one section.
+pub struct FsMetaView<T, I = Vec<usize>> {
     data: T,
-    offsets: Vec<usize>,
-    symlinks: Vec<usize>,
-    entries: Vec<std::sync::OnceLock<Box<FsMetaEntry>>>,
+    table: I,
+    count: usize,
+    chunks: Vec<std::sync::OnceLock<Box<[EntrySlot]>>>,
 }
 
 impl<T: AsRef<[u8]>> FsMetaView<T> {
@@ -306,20 +311,58 @@ impl<T: AsRef<[u8]>> FsMetaView<T> {
                 symlinks.push(index);
             }
         }
-        let entries = (0..count).map(|_| std::sync::OnceLock::new()).collect();
-        Ok(Self {
+        offsets.extend(symlinks);
+        Ok(Self::with_table(data, offsets, count))
+    }
+
+    /// Consume a fully validated view to move its table into read-only storage.
+    pub fn into_parts(self) -> (T, Vec<usize>) {
+        (self.data, self.table)
+    }
+}
+
+impl<T: AsRef<[u8]>, I: AsRef<[usize]>> FsMetaView<T, I> {
+    fn with_table(data: T, table: I, count: usize) -> Self {
+        Self {
             data,
-            offsets,
-            symlinks,
-            entries,
-        })
+            table,
+            count,
+            chunks: (0..count.div_ceil(ENTRY_CHUNK))
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        }
+    }
+
+    pub fn backing(&self) -> (&T, &I) {
+        (&self.data, &self.table)
+    }
+
+    /// Reattach the immutable pair returned by `new` / `into_parts` in the
+    /// same process tree. Only the original validator may publish this pair.
+    /// The shape checks here detect transfer errors. They do not validate an
+    /// arbitrary file or sidecar, which must always go through `new`.
+    pub fn from_validated_parts(data: T, table: I) -> Result<Self> {
+        let count = entry_count(data.as_ref())?;
+        let words = table.as_ref();
+        if words.len() < count
+            || words.len() - count > count
+            || (count != 0 && (words[0] != 16 || words[count - 1] > data.as_ref().len() - 44))
+            || words[count..].last().is_some_and(|&i| i >= count)
+        {
+            return Err(FwprepError::invalid("fsmeta", "inconsistent offset table"));
+        }
+        Ok(Self::with_table(data, table, count))
+    }
+
+    fn offsets(&self) -> &[usize] {
+        &self.table.as_ref()[..self.count]
     }
 
     pub fn len(&self) -> usize {
-        self.offsets.len()
+        self.count
     }
     pub fn is_empty(&self) -> bool {
-        self.offsets.is_empty()
+        self.count == 0
     }
 
     fn path_bytes_at(&self, offset: usize) -> &[u8] {
@@ -333,18 +376,19 @@ impl<T: AsRef<[u8]>> FsMetaView<T> {
     }
 
     pub fn path(&self, index: usize) -> Option<&str> {
-        Some(self.path_at(*self.offsets.get(index)?))
+        Some(self.path_at(*self.offsets().get(index)?))
     }
 
     pub fn find(&self, path: &str) -> Option<usize> {
-        self.offsets
+        self.offsets()
             .binary_search_by(|&off| self.path_bytes_at(off).cmp(path.as_bytes()))
             .ok()
     }
 
     pub fn symlink_target(&self, path: &str) -> Option<&str> {
-        self.symlinks
-            .binary_search_by(|&i| self.path_bytes_at(self.offsets[i]).cmp(path.as_bytes()))
+        let (offsets, symlinks) = self.table.as_ref().split_at(self.count);
+        symlinks
+            .binary_search_by(|&i| self.path_bytes_at(offsets[i]).cmp(path.as_bytes()))
             .ok()?;
         // Resolve positive matches with the same ordering as a normal lookup.
         let entry = self.get(self.find(path)?)?;
@@ -352,12 +396,14 @@ impl<T: AsRef<[u8]>> FsMetaView<T> {
     }
 
     pub fn partition_point(&self, from: usize, pred: impl Fn(&str) -> bool) -> usize {
-        from + self.offsets[from..].partition_point(|&off| pred(self.path_at(off)))
+        from + self.offsets()[from..].partition_point(|&off| pred(self.path_at(off)))
     }
 
     pub fn get(&self, index: usize) -> Option<&FsMetaEntry> {
-        Some(self.entries.get(index)?.get_or_init(|| {
-            let mut pos = self.offsets[index];
+        let mut pos = *self.offsets().get(index)?;
+        let chunk = self.chunks[index / ENTRY_CHUNK]
+            .get_or_init(|| (0..ENTRY_CHUNK).map(|_| EntrySlot::new()).collect());
+        Some(chunk[index % ENTRY_CHUNK].get_or_init(|| {
             Box::new(
                 read_entry(self.data.as_ref(), &mut pos, true)
                     .expect("validated entry")
@@ -376,6 +422,48 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     out.extend_from_slice(&(b.len() as u32).to_le_bytes());
     out.extend_from_slice(b);
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn shared_offsets_keep_sorted_links_and_allocate_only_touched_chunks() {
+        let entries = (0..=ENTRY_CHUNK * 2)
+            .map(|i| FsMetaEntry {
+                guest_path: format!("/{i:04}"),
+                host_rel_path: String::new(),
+                symlink_target: if i == ENTRY_CHUNK {
+                    "/0000".into()
+                } else {
+                    String::new()
+                },
+                mode: if i == ENTRY_CHUNK { S_IFLNK } else { S_IFREG },
+                uid: 0,
+                gid: 0,
+                bsd_flags: 0,
+                size: i as u64,
+                xattrs: BTreeMap::new(),
+            })
+            .collect();
+        let bytes = FsMetaIndex { entries }.to_bytes();
+        let (data, table) = FsMetaView::new(&bytes).unwrap().into_parts();
+        let view = FsMetaView::from_validated_parts(data, &table[..]).unwrap();
+        let link = format!("/{ENTRY_CHUNK:04}");
+        assert_eq!(view.find(&link), Some(ENTRY_CHUNK));
+        assert!(view.chunks.iter().all(|chunk| chunk.get().is_none()));
+        assert_eq!(view.symlink_target(&link), Some("/0000"));
+        assert!(view.chunks[0].get().is_none());
+        assert!(view.chunks[1].get().is_some());
+        assert!(view.chunks[2].get().is_none());
+        assert_eq!(
+            view.get(ENTRY_CHUNK * 2).unwrap().size,
+            (ENTRY_CHUNK * 2) as u64
+        );
+        assert!(view.get(view.len()).is_none());
+        assert!(FsMetaView::from_validated_parts(data, &table[..view.len() - 1]).is_err());
+    }
 }
 
 fn read_str<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a str> {

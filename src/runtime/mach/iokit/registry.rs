@@ -16,6 +16,7 @@ pub(super) fn conforms(i: usize, class: &str) -> bool {
         && (class == node_name(i)
             || matches!(class, "IORegistryEntry" | "OSObject")
             || (class == "IOService" && SERVICES.contains(&i))
+            || (class == "IOTimeSyncService" && matches!(i, CLOCK_MANAGER | GPTP_MANAGER | LOCAL_CLOCK))
             || matches!(
                 (i, class),
                 (1 | 2, "IOHIDEventService" | "IOHIDDevice")
@@ -47,6 +48,9 @@ fn snapshot(i: usize) -> Dictionary {
         ("IORegistryEntryID", (0x1_0000_0000u64 + i as u64).into()),
     ]);
     match i {
+        LOCAL_CLOCK => {
+            d.insert("ClockIdentifier".into(), 1u64.into());
+        }
         1 | 2 => {
             let (usage, product) = if i == 1 {
                 (2, "WSM Pointer")

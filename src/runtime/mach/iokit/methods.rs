@@ -267,6 +267,23 @@ impl DarwinProcess {
             )
         }
         match (node, selector) {
+            (TIME_SYNC, 0) if kind == 42 && data.is_empty() && cap == 0 => {
+                match input.as_slice() {
+                    &[0, pid] if n == 1 => {
+                        let pid = u32::try_from(pid).map_err(|_| BAD)?;
+                        self.ipc.image(pid).ok_or(NOT_FOUND)?;
+                        self.iokit.clock_clients.entry(connection).or_default().insert(pid);
+                        values[0] = u64::from(pid);
+                    }
+                    &[1, pid] if n == 0 => {
+                        let pid = u32::try_from(pid).map_err(|_| BAD)?;
+                        if !self.iokit.clock_clients.get_mut(&connection).is_some_and(|s| s.remove(&pid)) {
+                            return Err(NOT_FOUND);
+                        }
+                    }
+                    _ => return Err(UNSUPPORTED),
+                }
+            }
             (3, 0 | 4 | 34) => {
                 let surface = match selector {
                     0 => {

@@ -18,6 +18,8 @@ use crate::shared::SharedMapping;
 mod cache_fixups;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use cache_fixups::CacheFixups;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod zero_table;
 
 pub const GUEST_PAGE_SHIFT: usize = 14;
 pub const GUEST_PAGE_SIZE: u64 = 1 << GUEST_PAGE_SHIFT; // 16 KiB (0x4000)
@@ -566,58 +568,53 @@ impl PageEntry {
     }
 }
 
-// Dynarmic may index any slot before checking for a null page pointer.
-// Windows commits the table as demand-zero memory. Its full size counts
-// against the commit limit, while untouched pages need no private RAM.
+// Dynarmic may read any in-range slot before checking for a null pointer.
+// The full 39-bit table is a process-private view of a shared zero section.
 struct PageTable {
     base: *mut *mut c_void,
     address_bits: usize,
     read_only: BTreeSet<u64>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    template: Option<zero_table::ZeroTable>,
 }
 
 unsafe impl Send for PageTable {}
 
 impl PageTable {
-    #[cfg(windows)]
     fn new() -> Self {
-        // Current macOS malloc reserves its XZM arenas high in the guest VA
-        // space. Let Phase 5 workers access those arenas through the JIT.
-        let full = std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref());
-        full.then(|| Self::allocate(GUEST_VA_MAX.ilog2() as usize))
-            .flatten()
-            .or_else(|| Self::allocate(PAGE_TABLE_ADDR_BITS))
-            .expect("failed to allocate guest page table")
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref())
+            && let Some(table) = zero_table::ZeroTable::create()
+        {
+            return table;
+        }
+        Self::small()
     }
 
-    #[cfg(windows)]
-    fn allocate(address_bits: usize) -> Option<Self> {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
-        };
-
-        let bytes =
-            (1usize << (address_bits - GUEST_PAGE_SHIFT)) * std::mem::size_of::<*mut c_void>();
+    // High addresses use the checked VM callbacks with this smaller table.
+    // A null base disables inline lookups entirely if even this fails.
+    fn small() -> Self {
+        #[cfg(windows)]
         let base = unsafe {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
             VirtualAlloc(
                 std::ptr::null(),
-                bytes,
+                PAGE_TABLE_BYTES,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
             )
+            .cast()
         };
-        (!base.is_null()).then_some(Self {
-            base: base.cast(),
-            address_bits,
-            read_only: BTreeSet::new(),
-        })
-    }
-
-    #[cfg(not(windows))]
-    fn new() -> Self {
+        #[cfg(not(windows))]
+        let base = std::ptr::null_mut();
         Self {
-            base: std::ptr::null_mut(),
+            base,
             address_bits: PAGE_TABLE_ADDR_BITS,
             read_only: BTreeSet::new(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            template: None,
         }
     }
 
@@ -629,16 +626,28 @@ impl PageTable {
         Some(unsafe { self.base.add(vpn as usize) })
     }
 
-    fn set(&mut self, vpn: u64, host_ptr: *mut c_void) {
-        if let Some(slot) = self.slot(vpn) {
-            self.read_only.remove(&vpn);
-            let host_ptr = if host_ptr.addr() & 1 == 0 {
-                host_ptr
-            } else {
-                std::ptr::null_mut()
-            };
-            unsafe { *slot = host_ptr };
+    fn store(&mut self, vpn: u64, entry: *mut c_void) -> bool {
+        let Some(slot) = self.slot(vpn) else {
+            return false;
+        };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(template) = &mut self.template
+            && !template.writable(vpn as usize, slot, entry.is_null())
+        {
+            return false;
         }
+        unsafe { *slot = entry };
+        true
+    }
+
+    fn set(&mut self, vpn: u64, host_ptr: *mut c_void) {
+        self.read_only.remove(&vpn);
+        let host_ptr = if host_ptr.addr() & 1 == 0 {
+            host_ptr
+        } else {
+            std::ptr::null_mut()
+        };
+        self.store(vpn, host_ptr);
     }
 
     fn clear_read_only(&mut self, range: std::ops::Range<u64>) {
@@ -653,6 +662,18 @@ impl Drop for PageTable {
         #[cfg(windows)]
         if !self.base.is_null() {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            #[cfg(target_arch = "x86_64")]
+            if self.template.is_some() {
+                use windows_sys::Win32::System::Memory::{
+                    MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile,
+                };
+                unsafe {
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: self.base.cast(),
+                    })
+                };
+                return;
+            }
             unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
         }
     }
@@ -697,13 +718,17 @@ impl Default for VmSpace {
 
 impl VmSpace {
     pub fn new() -> Self {
+        Self::with_page_table(PageTable::new())
+    }
+
+    fn with_page_table(page_table: PageTable) -> Self {
         Self {
             pages: HashMap::new(),
             regions: RegionMap::default(),
             lazy_files: BTreeMap::new(),
             read_lookups: vec![Cell::new(None); READ_LOOKUP_SLOTS].into_boxed_slice(),
             guards: Vec::new(),
-            page_table: PageTable::new(),
+            page_table,
             pending_icache_invalidations: Vec::new(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             pointer_auth_keys: None,
@@ -1771,8 +1796,13 @@ impl VmSpace {
             } else {
                 backing
             };
-            self.page_table.read_only.insert(vpn);
-            unsafe { *slot = backing.cast_mut().cast::<c_void>().map_addr(|addr| addr | 1) };
+            let entry = backing
+                .cast_mut()
+                .cast::<c_void>()
+                .map_addr(|addr| addr | 1);
+            if self.page_table.store(vpn, entry) {
+                self.page_table.read_only.insert(vpn);
+            }
         }
         true
     }

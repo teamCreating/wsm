@@ -58,7 +58,7 @@
    - 剥离或重写指针认证（PAC）签名/验证指令（`PAC*` / `AUT*` / `BLRAA` / `RETAA`），使 arm64e 二进制可在无硬件 PAuth 密钥下按普通指针语义执行。
 3. **IOKit 设备注册表与 Data 卷生成（`fwprep registry` & `fwprep data`）**：
    - 从 IPSW 提取目标 Mac 机型（如 `MacBookAir10,1`）的 DeviceTree，编译生成二进制 `registry.bin`，注入虚拟显示帧缓冲与 HID 设备节点。
-   - 初始化可写的 `Data` 目录（`/private/var`），写入预置系统配置及 `disabled.plist`（屏蔽宿主机不具备的硬件服务，如生物识别、无线网卡固件服务等）。
+   - 初始化可写的 `Data` 目录（`/private/var`）。新卷的 `overrides.plist` 和 `disabled.plist` 均为空字典，服务按固件原有策略启动。再次初始化时保留已有的服务设置和 `WindowServer` 偏好。
 - **Phase 1 验收标准**：
   - 给定官方 macOS IPSW 文件，执行 `wsm-fwprep install` 能在无人工干预下生成完整的 `rootfs/`、`Data/` 与 `registry.bin`，并输出各子缓存的 UUID 与哈希校验报告。
 

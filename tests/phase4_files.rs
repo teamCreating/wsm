@@ -206,6 +206,95 @@ fn directory_creation_and_relative_open_persist_data_permissions() {
 }
 
 #[test]
+fn renameatx_np_publishes_a_permissioned_directory_between_dirfds() {
+    const RENAME_NOFOLLOW_ANY: u64 = 0x10;
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let from = p.loaded.initial_sp - 1024;
+    let to = from + 128;
+    assert!(p.vm.guest_write_bytes(from, b"/private/tmp\0"));
+    let tmp = call(&mut p, 5, &[from, 0, 0]).unwrap();
+    assert!(p.vm.guest_write_bytes(to, b"parent\0"));
+    assert_eq!(call(&mut p, 475, &[tmp, to, 0o755]), Ok(0));
+    let parent = call(&mut p, 463, &[tmp, to, 0, 0]).unwrap();
+    assert!(p.vm.guest_write_bytes(from, b".staging\0"));
+    assert_eq!(call(&mut p, 475, &[tmp, from, 0o700]), Ok(0));
+    let staged = call(&mut p, 463, &[tmp, from, 0, 0]).unwrap();
+    assert_eq!(call(&mut p, 124, &[staged, 0o750]), Ok(0));
+
+    assert!(p.vm.guest_write_bytes(to, b"published\0"));
+    assert_eq!(
+        call(&mut p, 488, &[tmp, from, parent, to, RENAME_NOFOLLOW_ANY]),
+        Ok(0)
+    );
+    assert_eq!(call(&mut p, 463, &[tmp, from, 0, 0]), Err(2));
+    // The open directory descriptor follows the move.
+    assert!(p.vm.guest_write_bytes(from, b"child\0"));
+    call(&mut p, 463, &[staged, from, 0x202, 0o600]).unwrap();
+    let mut after = fixture.spawn("/").unwrap();
+    for (path, mode) in [
+        ("/private/tmp/parent/published", 0o40750),
+        ("/private/tmp/parent/published/child", 0o100600),
+    ] {
+        assert_eq!(after.vfs.stat("/", path, true).unwrap().mode, mode);
+    }
+}
+
+#[test]
+fn renameatx_np_nofollow_any_rejects_intermediate_links_on_either_side() {
+    const RENAME_NOFOLLOW_ANY: u64 = 0x10;
+    let fixture = Fixture::new();
+    let tmp = fixture.0.join("Data/private/tmp");
+    fs::create_dir(tmp.join("real")).unwrap();
+    fs::write(tmp.join("real/old"), b"original").unwrap();
+    let mut p = fixture.spawn("/").unwrap();
+    let from = p.loaded.initial_sp - 1024;
+    let to = from + 128;
+    assert!(p.vm.guest_write_bytes(from, b"/private/tmp\0"));
+    let dir = call(&mut p, 5, &[from, 0, 0]).unwrap();
+    assert!(p.vm.guest_write_bytes(from, b"real\0"));
+    assert!(p.vm.guest_write_bytes(to, b"alias\0"));
+    assert_eq!(call(&mut p, 474, &[from, dir, to]), Ok(0)); // symlinkat
+
+    for (source, dest) in [("alias/old", "real/new"), ("real/old", "alias/new")] {
+        assert!(p.vm.guest_write_bytes(from, format!("{source}\0").as_bytes()));
+        assert!(p.vm.guest_write_bytes(to, format!("{dest}\0").as_bytes()));
+        assert_eq!(
+            call(&mut p, 488, &[dir, from, dir, to, RENAME_NOFOLLOW_ANY]),
+            Err(62) // ELOOP
+        );
+        assert_eq!(fs::read(tmp.join("real/old")).unwrap(), b"original");
+        assert!(!tmp.join("real/new").exists());
+    }
+    // Without the flag the same destination alias resolves normally.
+    assert_eq!(call(&mut p, 488, &[dir, from, dir, to, 0]), Ok(0));
+    assert_eq!(fs::read(tmp.join("real/new")).unwrap(), b"original");
+    assert!(!tmp.join("real/old").exists());
+}
+
+#[test]
+fn renameatx_np_unsupported_swap_leaves_both_files_intact() {
+    const RENAME_SWAP: u64 = 0x2;
+    let fixture = Fixture::new();
+    let tmp = fixture.0.join("Data/private/tmp");
+    fs::write(tmp.join("left"), b"left contents").unwrap();
+    fs::write(tmp.join("right"), b"right contents").unwrap();
+    let mut p = fixture.spawn("/").unwrap();
+    let from = p.loaded.initial_sp - 1024;
+    let to = from + 128;
+    assert!(p.vm.guest_write_bytes(from, b"/private/tmp\0"));
+    let dir = call(&mut p, 5, &[from, 0, 0]).unwrap();
+    assert!(p.vm.guest_write_bytes(from, b"left\0"));
+    assert!(p.vm.guest_write_bytes(to, b"right\0"));
+    assert_eq!(
+        call(&mut p, 488, &[dir, from, dir, to, RENAME_SWAP]),
+        Err(45) // ENOTSUP
+    );
+    assert_eq!(fs::read(tmp.join("left")).unwrap(), b"left contents");
+    assert_eq!(fs::read(tmp.join("right")).unwrap(), b"right contents");
+}
+
+#[test]
 fn fchmod_respects_the_data_boundary_and_guest_owner() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();

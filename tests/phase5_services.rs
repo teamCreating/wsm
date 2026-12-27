@@ -86,6 +86,35 @@ fn unlocked_file_reports_no_conflicting_lock() {
 }
 
 #[test]
+fn virtual_platform_and_system_volume_have_separate_stable_uuids() {
+    use support::{Fixture, trap};
+    let fixture = Fixture::new();
+    let read_ids = || {
+        let mut proc = fixture.spawn("/").unwrap();
+        let ptr = proc.ctx.sp - 160;
+        assert!(proc.vm.guest_write_bytes(ptr, &[0; 16]));
+        assert_eq!(trap(&mut proc, 142, &[ptr + 16, ptr]), 0);
+        let mut host = [0; 16];
+        assert!(proc.vm.read_bytes(ptr + 16, &mut host));
+        assert_eq!(host[8] >> 6, 2);
+        assert_eq!(trap(&mut proc, 142, &[0, ptr]), 14);
+        assert_eq!(trap(&mut proc, 142, &[ptr + 16, 0]), 14);
+
+        let name = b"kern.bootuuid\0";
+        assert!(proc.vm.guest_write_bytes(ptr, name));
+        let query = |out| [ptr, name.len() as u64, out, ptr + 48, 0, 0];
+        assert_eq!(trap(&mut proc, 274, &query(0)), 0);
+        assert_eq!(proc.vm.read_u64(ptr + 48), Some(37));
+        assert_eq!(trap(&mut proc, 274, &query(ptr + 64)), 0);
+        let volume = proc.vm.read_cstring(ptr + 64, 37).unwrap();
+        assert_eq!(volume.len(), 36);
+        assert_ne!(volume, wsm_fwprep::cache::dsc::format_uuid(&host));
+        (host, volume)
+    };
+    assert_eq!(read_ids(), read_ids());
+}
+
+#[test]
 fn boot_session_uuid_is_shared_by_clients_and_changes_on_restart() {
     use support::{Fixture, trap};
     let fixture = Fixture::new();
@@ -194,7 +223,7 @@ impl Guest {
         let runtime = PathBuf::from(
             std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into()),
         );
-        // Do not install fwprep's optional hardware-specific overrides.
+        // Keep the service inventory independent of the graphics boot profile.
         for dir in [
             "private/var/log",
             "private/var/run",
@@ -214,7 +243,8 @@ impl Guest {
         let mut init = session
             .configure(&mut Command::new(env!("CARGO_BIN_EXE_wsm")))
             .env("WSM_DATA_DIR", data.path())
-            .env_remove("WSM_GRAPHICS_PROBE")
+            .env_remove("WSM_REIMS_DLL")
+            .env_remove("WSM_LAUNCHSERVICES_PROBE")
             .args(["run", "--runtime"])
             .arg(&runtime)
             .args(["--trace-exec", "/sbin/launchd"])

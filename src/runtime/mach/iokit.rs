@@ -23,10 +23,18 @@ const NODES: &[&str] = &[
     "disp0",
     "chosen",
     "IOPMrootDomain",
+    "IOTimeSyncDaemonService",
+    "IOTimeSyncClockManager",
+    "IOTimeSyncgPTPManager",
+    "IOTimeSyncLocalClock",
 ];
 const POWER_ROOT: usize = 11;
+const TIME_SYNC: usize = 12;
+const CLOCK_MANAGER: usize = 13;
+const GPTP_MANAGER: usize = 14;
+const LOCAL_CLOCK: usize = 15;
 const POWER_PATH: &str = "IOPower:/IOPowerConnection/IOPMrootDomain";
-const SERVICES: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, POWER_ROOT];
+const SERVICES: [usize; 12] = [1, 2, 3, 4, 5, 6, 7, POWER_ROOT, TIME_SYNC, CLOCK_MANAGER, GPTP_MANAGER, LOCAL_CLOCK];
 
 #[derive(Clone)]
 enum Object {
@@ -85,6 +93,7 @@ pub(in crate::runtime) struct IoKit {
     completed_swaps: BTreeMap<u32, std::collections::VecDeque<u32>>,
 
     objects: BTreeMap<u32, Object>,
+    clock_clients: BTreeMap<u32, std::collections::BTreeSet<u32>>,
 }
 
 impl Default for IoKit {
@@ -99,6 +108,7 @@ impl Default for IoKit {
             pending_swaps: Default::default(),
             completed_swaps: Default::default(),
             objects: Default::default(),
+            clock_clients: Default::default(),
         }
     }
 }
@@ -416,7 +426,7 @@ impl DarwinProcess {
                         word(b, 64)
                     )
                 }
-                if !matches!(i, 1..=5 | 7) && !(i == POWER_ROOT && word(b, 64) == 0) {
+                if !matches!(i, 1..=5 | 7) && !(i == POWER_ROOT && word(b, 64) == 0) && !(i == TIME_SYNC && word(b, 64) == 42) {
                     return Err(UNSUPPORTED);
                 }
                 Ok(Reply::Open(self.io_object(Connection(i, word(b, 64)))?))
@@ -480,6 +490,7 @@ impl DarwinProcess {
                     self.vm.unmap(addr, len);
                 }
                 if id == 2816 {
+                    self.iokit.clock_clients.remove(&name);
                     self.iokit
                         .accelerator
                         .close(&mut self.vm, &mut self.ipc, name);

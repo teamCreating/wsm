@@ -6,7 +6,7 @@ use super::{EINVAL, GuestDirEntry, files::errno};
 use crate::vfs::{GuestVfs, user_folder};
 use plist::Value;
 use std::fs::{self, File};
-use std::io::{self, Seek};
+use std::io::{self, BufWriter, Cursor, Read, Seek, Write};
 
 const REGISTRY: &str = "/System/Library/xpc/launchd.plist";
 const NOTIFYD: &str = "com.apple.notifyd";
@@ -22,75 +22,6 @@ const LAUNCH_SERVICES: &[&str] = &[
     "com.apple.cfprefsd.xpc.daemon",
     "com.apple.distnoted.xpc.daemon",
 ];
-const GRAPHICS: &[&str] = &[
-    "com.apple.WindowServer",
-    // LoginUIKit resolves the desktop image's volume synchronously.
-    "com.apple.diskarbitrationd",
-    "com.apple.storagekitd",
-    "com.apple.logind",
-    "com.apple.secinitd",
-    "com.apple.trustd",
-    "com.apple.trustdFileHelper",
-    "com.apple.containermanagerd.system",
-    "com.apple.mobile.usermanagerd",
-    "com.apple.runningboardd",
-    "com.apple.security.agent.login",
-    "com.apple.security.authhost",
-    "com.apple.loginwindow",
-    "com.apple.softwareupdated",
-    "com.apple.suhelperd",
-    "com.apple.sessionlogoutd",
-    "com.apple.coreservices.appleevents",
-];
-
-// The merged registry also contains LaunchAgents, some of whose labels
-// differ from their filenames. Match filenames in both views. Limit only
-// the graphics probe: unrelated cloud, Siri and telephony agents otherwise
-// consume most of the host's memory when the Aqua domain is initialized.
-const GRAPHICS_AGENTS: &[&str] = &[
-    "com.apple.UserEventAgent-LoginWindow",
-    "com.apple.UserEventAgent-Aqua",
-    "com.apple.MenuBarAgent",
-    "com.apple.fontd.useragent", // Provides com.apple.fonts in Aqua.
-    "com.apple.controlcenter.PreloginSystemBannerRenderer",
-    "com.apple.accessibility.AXVisualSupportAgent",
-    "com.apple.universalaccessd",
-    "com.apple.imklaunchagent",
-    "com.apple.distnoted.xpc.agent",
-    "com.apple.cfprefsd.xpc.agent",
-    "com.apple.lsd",
-    "com.apple.pluginkit.pkd",
-    "com.apple.secinitd",
-    "com.apple.secd",
-    "com.apple.trustd.agent",
-    "com.apple.containermanagerd",
-    "com.apple.CoreAuthentication.agent",
-    "com.apple.pboard",
-    "com.apple.WindowManager",
-    "com.apple.SystemUIServer",
-    "com.apple.Dock",
-    "com.apple.Finder",
-    "com.apple.controlcenter",
-    "com.apple.TextInputMenuAgent",
-    "com.apple.talagent",
-    "com.apple.coreservices.sharedfilelistd",
-    "com.apple.coreservices.uiagent",
-    "com.apple.pbs",
-    "com.apple.uikitsystemapp",
-    "com.apple.iconservices.iconservicesagent",
-];
-
-// Mac Buddy belongs to a first-login flow and can hold a configured account
-// away from Finder. Admit it only for an explicit OOBE diagnostic.
-const FIRST_LOGIN_SERVICES: &[&str] = &["com.apple.mbusertrampoline", "com.apple.mbuseragent"];
-
-fn first_login_diagnostic() -> bool {
-    std::env::var_os("WSM_AQUA_FIRST_LOGIN").as_deref() == Some("1".as_ref())
-}
-
-fn first_login_service(label: &str, enabled: bool) -> bool {
-    enabled && FIRST_LOGIN_SERVICES.contains(&label)
-}
 
 pub(super) fn prepare_data(vfs: &GuestVfs) -> io::Result<()> {
     seed_directory(vfs)?;
@@ -222,7 +153,6 @@ fn seed_directory(vfs: &GuestVfs) -> io::Result<()> {
 pub(super) enum Profile {
     Core,
     LaunchServicesProbe,
-    GraphicsProbe,
     FullGraphics,
     Unfiltered,
 }
@@ -233,23 +163,18 @@ impl Profile {
             return Self::Unfiltered;
         }
         let enabled = |name| std::env::var_os(name).as_deref() == Some("1".as_ref());
-        let profile = Self::select(
+        Self::select(
             enabled("WSM_PHASE5"),
-            enabled("WSM_GRAPHICS_PROBE"),
+            std::env::var_os("WSM_REIMS_DLL").is_some(),
             enabled("WSM_LAUNCHSERVICES_PROBE"),
-        );
-        if profile == Self::Unfiltered && std::env::var_os("WSM_REIMS_DLL").is_some() {
-            Self::FullGraphics
-        } else {
-            profile
-        }
+        )
     }
 
     fn select(full: bool, graphics: bool, launch_services: bool) -> Self {
         if !full {
             Self::Core
         } else if graphics {
-            Self::GraphicsProbe
+            Self::FullGraphics
         } else if launch_services {
             Self::LaunchServicesProbe
         } else {
@@ -258,12 +183,7 @@ impl Profile {
     }
 
     pub(super) fn filter_directory(self, path: &str, entries: &mut Vec<GuestDirEntry>) {
-        if self == Self::GraphicsProbe && path.ends_with("/LaunchAgents") {
-            entries.retain(|e| {
-                matches!(e.name.as_str(), "." | "..")
-                    || graphics_agent(&e.name, first_login_diagnostic())
-            });
-        } else if !matches!(self, Self::Unfiltered | Self::FullGraphics)
+        if !matches!(self, Self::Unfiltered | Self::FullGraphics)
             && path.ends_with("/LaunchDaemons")
         {
             entries.retain(|e| {
@@ -277,15 +197,11 @@ impl Profile {
 
     fn include(self, label: &str) -> bool {
         CORE.contains(&label)
-            || (matches!(self, Self::LaunchServicesProbe | Self::GraphicsProbe)
-                && LAUNCH_SERVICES.contains(&label))
-            || (self == Self::GraphicsProbe
-                && (GRAPHICS.contains(&label)
-                    || first_login_service(label, first_login_diagnostic())))
+            || (self == Self::LaunchServicesProbe && LAUNCH_SERVICES.contains(&label))
     }
 
     pub(super) fn open(self, path: &str, file: File, size: &mut u64) -> Result<File, i32> {
-        let graphical = matches!(self, Self::GraphicsProbe | Self::FullGraphics);
+        let graphical = self == Self::FullGraphics;
         if self == Self::Unfiltered
             || (path != REGISTRY
                 && !(self == Self::Core && path == NOTIFYD_PLIST)
@@ -293,19 +209,20 @@ impl Profile {
         {
             return Ok(file);
         }
-        let mut plist = Value::from_reader(file).map_err(|_| EINVAL)?;
+        // The binary registry has thousands of offset-based objects. Seek
+        // through the bytes in memory instead of issuing a file I/O per field.
+        let mut bytes = Vec::new();
+        (&file).read_to_end(&mut bytes).map_err(errno)?;
+        let mut plist = Value::from_reader(Cursor::new(bytes)).map_err(|_| EINVAL)?;
         let root = plist.as_dictionary_mut().ok_or(EINVAL)?;
         if path == REGISTRY {
             let jobs = root
                 .get_mut("LaunchDaemons")
                 .and_then(Value::as_dictionary_mut)
                 .ok_or(EINVAL)?;
-            jobs.retain(|file, job| match self {
-                Self::GraphicsProbe if file.contains("/LaunchAgents/") => {
-                    graphics_agent(file, first_login_diagnostic())
-                }
+            jobs.retain(|_, job| match self {
                 Self::Core => job.as_dictionary_mut().is_some_and(core_job),
-                Self::LaunchServicesProbe | Self::GraphicsProbe => job
+                Self::LaunchServicesProbe => job
                     .as_dictionary()
                     .and_then(|dict| dict.get("Label"))
                     .and_then(Value::as_string)
@@ -327,7 +244,10 @@ impl Profile {
             return Err(EINVAL);
         }
         let mut view = tempfile::tempfile().map_err(errno)?;
-        plist.to_writer_binary(&mut view).map_err(|_| EINVAL)?;
+        let mut writer = BufWriter::new(&mut view);
+        plist.to_writer_binary(&mut writer).map_err(|_| EINVAL)?;
+        writer.flush().map_err(errno)?;
+        drop(writer);
         *size = view.stream_position().map_err(errno)?;
         view.rewind().map_err(errno)?;
         Ok(view)
@@ -347,15 +267,6 @@ fn eager_graphics_job(path: &str) -> bool {
                 | "com.apple.trustd.plist"
         )
     )
-}
-
-fn graphics_agent(path: &str, include_first_login: bool) -> bool {
-    path.rsplit('/')
-        .next()
-        .and_then(|s| s.strip_suffix(".plist"))
-        .is_some_and(|stem| {
-            GRAPHICS_AGENTS.contains(&stem) || first_login_service(stem, include_first_login)
-        })
 }
 
 fn core_job(job: &mut plist::Dictionary) -> bool {
@@ -671,7 +582,7 @@ mod tests {
         for ls in [false, true] {
             assert_eq!(Profile::select(false, false, ls), Profile::Core);
             assert_eq!(Profile::select(false, true, ls), Profile::Core);
-            assert_eq!(Profile::select(true, true, ls), Profile::GraphicsProbe);
+            assert_eq!(Profile::select(true, true, ls), Profile::FullGraphics);
         }
         assert_eq!(
             Profile::select(true, false, true),
@@ -686,69 +597,45 @@ mod tests {
     }
 
     #[test]
-    fn graphics_probe_keeps_aqua_font_service_by_its_filename() {
-        let name = "com.apple.fontd.useragent.plist";
-        let path = format!("/System/Library/LaunchAgents/{name}");
-        let mut fontd = Dictionary::new();
-        fontd.insert("Label".into(), "com.apple.xtyped".into());
+    fn full_graphics_preserves_all_daemons_and_agents_in_both_views() {
         let mut jobs = Dictionary::new();
-        jobs.insert(path.clone(), fontd.into());
+        for (dir, label) in [
+            ("LaunchAgents", "com.apple.unlisted"),
+            ("LaunchAgents", "com.apple.mbuseragent"),
+            ("LaunchDaemons", "com.apple.powerd"),
+            ("LaunchDaemons", "com.apple.mbusertrampoline"),
+        ] {
+            let name = format!("{label}.plist");
+            let path = format!("/System/Library/{dir}");
+            let mut job = Dictionary::new();
+            job.insert("Label".into(), label.into());
+            jobs.insert(format!("{path}/{name}"), job.into());
+            let mut entries = vec![GuestDirEntry {
+                name,
+                ino: 1,
+                d_type: crate::vfs::DT_REG,
+            }];
+            Profile::FullGraphics.filter_directory(&path, &mut entries);
+            assert_eq!(entries.len(), 1);
+        }
         let mut registry = Dictionary::new();
         registry.insert("LaunchDaemons".into(), jobs.into());
+        let registry = Value::Dictionary(registry);
         let original = tempfile::NamedTempFile::new().unwrap();
-        Value::Dictionary(registry)
-            .to_file_binary(original.path())
-            .unwrap();
-        let mut size = original.as_file().metadata().unwrap().len();
-        let file = Profile::GraphicsProbe
+        registry.to_file_binary(original.path()).unwrap();
+        let mut size = 0;
+        let file = Profile::FullGraphics
             .open(REGISTRY, original.reopen().unwrap(), &mut size)
             .unwrap();
-        let registry = Value::from_reader(file).unwrap();
-        let jobs = registry.as_dictionary().unwrap()["LaunchDaemons"]
-            .as_dictionary()
-            .unwrap();
-        assert_eq!(
-            jobs[&path].as_dictionary().unwrap()["Label"].as_string(),
-            Some("com.apple.xtyped")
-        );
-
-        let mut entries = vec![GuestDirEntry {
-            name: name.into(),
-            ino: 1,
-            d_type: crate::vfs::DT_REG,
-        }];
-        Profile::GraphicsProbe.filter_directory("/System/Library/LaunchAgents", &mut entries);
-        assert_eq!(entries.len(), 1);
-    }
-
-    #[test]
-    fn configured_graphics_probe_skips_mac_buddy_but_first_login_can_opt_in() {
-        for label in FIRST_LOGIN_SERVICES {
-            assert!(!first_login_service(label, false));
-            assert!(first_login_service(label, true));
-            assert!(graphics_agent(
-                &format!("/System/Library/LaunchAgents/{label}.plist"),
-                true
-            ));
-        }
-        assert!(GRAPHICS_AGENTS.contains(&"com.apple.Finder"));
-        assert!(!graphics_agent(
-            "/System/Library/LaunchAgents/com.apple.unlisted.plist",
-            true
-        ));
+        assert_eq!(file.metadata().unwrap().len(), size);
+        assert_eq!(Value::from_reader(file).unwrap(), registry);
     }
 
     #[test]
     fn only_graphical_boots_start_the_system_launchservices_job_early() {
         use std::io::Read;
         let mut jobs = Dictionary::new();
-        for label in CORE
-            .iter()
-            .chain(LAUNCH_SERVICES)
-            .chain(GRAPHICS)
-            .copied()
-            .chain(["other"])
-        {
+        for label in CORE.iter().chain(LAUNCH_SERVICES).copied().chain(["other"]) {
             let mut job = Dictionary::new();
             job.insert("Label".into(), label.into());
             jobs.insert(
@@ -769,7 +656,6 @@ mod tests {
             for profile in [
                 Profile::Unfiltered,
                 Profile::FullGraphics,
-                Profile::GraphicsProbe,
                 Profile::LaunchServicesProbe,
             ] {
                 let mut size = bytes.len() as u64;
@@ -779,7 +665,7 @@ mod tests {
                 let mut view = Vec::new();
                 file.read_to_end(&mut view).unwrap();
                 assert_eq!(size, view.len() as u64);
-                let eager_lsd = matches!(profile, Profile::FullGraphics | Profile::GraphicsProbe);
+                let eager_lsd = profile == Profile::FullGraphics;
                 if path == LSD_PLIST && eager_lsd {
                     let mut expected = jobs[LSD_PLIST].clone();
                     expected
@@ -804,19 +690,14 @@ mod tests {
                         })
                         .collect();
                     profile.filter_directory("/System/Library/LaunchDaemons", &mut entries);
-                    let graphics = if profile == Profile::GraphicsProbe {
-                        GRAPHICS
-                    } else {
-                        &[]
-                    };
                     let count = if profile == Profile::FullGraphics {
                         jobs.len()
                     } else {
-                        CORE.len() + LAUNCH_SERVICES.len() + graphics.len()
+                        CORE.len() + LAUNCH_SERVICES.len()
                     };
                     assert_eq!(kept.len(), count);
                     assert_eq!(entries.len(), kept.len());
-                    for label in CORE.iter().chain(LAUNCH_SERVICES).chain(graphics) {
+                    for label in CORE.iter().chain(LAUNCH_SERVICES) {
                         let filename = format!("{label}.plist");
                         assert!(
                             kept.contains_key(&format!("/System/Library/LaunchDaemons/{filename}"))

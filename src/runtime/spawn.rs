@@ -16,6 +16,8 @@ const ENOEXEC: i32 = 8;
 
 #[derive(Serialize, Deserialize)]
 struct Start {
+    firmware: Option<crate::vfs::InheritedIndex>,
+    zero_table: Option<usize>,
     nice: i32,
     umask: u32,
     io_policy: BTreeMap<u32, u32>,
@@ -39,7 +41,10 @@ pub fn run_child() -> Result<i32, String> {
     let start: Start =
         serde_json::from_reader(io::stdin().lock().take(8 << 20)).map_err(|e| e.to_string())?;
     let mut child = DarwinProcess::from_argv(
-        runtime.as_ref(),
+        // SAFETY: the private spawn pipe supplies a fresh read-only
+        // DuplicateHandle of the parent's untouched zero section.
+        unsafe { VmSpace::for_worker(start.zero_table) },
+        GuestVfs::open_worker(runtime.as_ref(), start.firmware)?,
         &start.cwd,
         &start.program,
         &start.argv,
@@ -352,7 +357,7 @@ impl DarwinProcess {
             eprintln!("[wsm] spawn {program:?} flags={flags:#x}");
         }
         if num == 59 || flags & SETEXEC != 0 {
-            let mut vm = VmSpace::new();
+            let mut vm = self.vm.for_exec();
             let mut vfs = self.vfs.for_exec();
             // Reserve inherited identities before the loader allocates new ones.
             for entry in fds.values() {
@@ -409,6 +414,8 @@ impl DarwinProcess {
             .stage_ports(Some(ticket), ports)
             .map_err(|_| EINVAL)?;
         let start = Start {
+            firmware: None,
+            zero_table: None,
             nice: self.nice,
             umask: self.umask,
             io_policy: self.io_policy.clone(),
@@ -456,6 +463,9 @@ impl DarwinProcess {
         if let Ok(image) = std::env::var("WSM_TRACE_IMAGE") {
             cmd.env("WSM_TRACE_IMAGE", image);
         }
+        if let Some(profile) = std::env::var_os("WSM_BOOT_DIAGNOSTICS_DIR") {
+            cmd.env("WSM_BOOT_DIAGNOSTICS_DIR", profile);
+        }
         let mut child = cmd
             .arg("--spawn-worker")
             .arg(&self.vfs.runtime_dir)
@@ -465,6 +475,7 @@ impl DarwinProcess {
             .map_err(|_| 35)?;
         let mut out = child.stdout.take().unwrap();
         let mut bytes = [0; 4];
+        start.zero_table = self.vm.duplicate_zero_table(child.as_raw_handle());
         // Share the file position even across rename/unlink. A partial transfer
         // is unwound by terminating the child before it starts guest code.
         let inherited = start.descriptors.iter_mut().all(|(fd, (_, raw))| {
@@ -489,7 +500,15 @@ impl DarwinProcess {
             ok != 0
         });
         if !inherited
-            || serde_json::to_writer(child.stdin.take().unwrap(), &start).is_err()
+            || self
+                .vfs
+                .duplicate_index(child.as_raw_handle())
+                .map(|index| start.firmware = index)
+                .is_err()
+            || serde_json::to_vec(&start)
+                .map_err(io::Error::other)
+                .and_then(|bytes| child.stdin.take().unwrap().write_all(&bytes))
+                .is_err()
             || out.read_exact(&mut bytes).is_err()
         {
             let _ = child.kill();
@@ -497,6 +516,9 @@ impl DarwinProcess {
             return Err(ENOEXEC);
         }
         let pid = u32::from_le_bytes(bytes);
+        if std::env::var_os("WSM_BOOT_DIAGNOSTICS_DIR").is_some() {
+            eprintln!("boot-child\t{pid}\t{}\t{}", child.id(), start.program);
+        }
         if pidp != 0 && !self.vm.write_u32(pidp, pid) {
             let _ = child.kill();
             let _ = child.wait();

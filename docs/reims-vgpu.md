@@ -28,7 +28,7 @@ $env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
 
 ## 真实固件验证
 
-使用本地 26C62 固件、可交互的 Windows 桌面和上文构建的 DLL。探测程序在临时可写卷上建立本地测试账户和安装完成标记，限制 launchd 的可见作业集，使用客体 launchctl 启动 WindowServer。固件按原始策略启动 logind，由它请求独立的 loginwindow 控制台实例。完整作业清单由[系统服务测试](phase5-services.md)另行核对。
+使用本地 26C62 固件、可交互的 Windows 桌面和上文构建的 DLL。探测程序在临时可写卷上建立本地测试账户和安装完成标记，向 launchd 提供完整的 LaunchDaemons 和 LaunchAgents 清单，使用客体 launchctl 启动 WindowServer。固件按原始策略启动 logind，由它请求独立的 loginwindow 控制台实例。图形启动会提前拉起 lsd、coreservicesd、cfprefsd 和 trustd。作业注册和按需启动由[系统服务测试](phase5-services.md)另行核对。
 
 ```powershell
 cargo test --locked --release --test phase5_iokit -- --include-ignored --nocapture --test-threads=1
@@ -55,7 +55,7 @@ try {
 
 ### 60 秒启动验收
 
-以下测试复用已初始化的 Data 卷和图形探测作业集，从启动宿主会话前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并观察 SecurityAgent 启动后本次会话实际呈现的画面。自动探测要求广域画面持续至少五秒，目视验收用 `WSM_CAPTURE_FRAMES_DIR` 留下的帧确认账户入口或登录控件已出现。目标是第一张可确认的登录界面帧早于 60 秒。流程无需键鼠输入，首次启动和 LaunchServices 首次建库不计入验收。
+以下测试使用已初始化的 Data 卷和完整固件作业集，从启动宿主会话前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并观察 SecurityAgent 启动后本次会话实际呈现的画面。自动探测要求广域画面持续至少五秒，目视验收用 `WSM_CAPTURE_FRAMES_DIR` 留下的帧确认账户入口或登录控件已出现。目标是第一张可确认的登录界面帧早于 60 秒。流程无需键鼠输入，首次启动和 LaunchServices 首次建库不计入验收。
 
 ```powershell
 $env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
@@ -69,7 +69,7 @@ try {
 }
 ```
 
-第一次准备持久测试卷时，创建空目录并同时设置 `WSM_STARTUP_INITIALIZE=1`。这次启动建立系统缓存并报告耗时。初始化完成后移除该变量，后续命令复用同一 `WSM_STARTUP_DATA_DIR`。设置 `WSM_STARTUP_OBSERVE_SECONDS` 可延长失败诊断的观测时间，验收时限仍为 60 秒。
+第一次准备持久测试卷时，创建空目录并同时设置 `WSM_STARTUP_INITIALIZE=1`。如果测试卷已有 `.AppleSetupDone`，初始化会保留原账户。出现登录画面后，初始化会继续等到 root 的 LaunchServices 正式主库带有当前固件的构建号，临时库不计。初始化完成后移除该变量。普通启动直接使用 `WSM_STARTUP_DATA_DIR`，不等待建库。做前后对照时，每次启动前从同一份已完成初始化的快照还原测试卷，并指定新的帧目录。设置 `WSM_STARTUP_OBSERVE_SECONDS` 可延长失败诊断的观测时间，验收时限仍为 60 秒。
 
 清除 `WSM_TEST_STARTUP` 和 `WSM_STARTUP_DATA_DIR` 后，可设置 `WSM_TEST_AQUA=1` 检查登录后的桌面。测试用一次性预配置本地账号（写入当前固件版本的 `loginwindow.plist` 版本戳与 `~/.skipbuddy` 以跳过首次登录设置向导）登录，要求同一 Finder 进程在 Aqua 审计会话内持续运行至少 5 秒。验收还要求顶部应用菜单栏可见，点击苹果菜单与 Finder 菜单均会展开下拉菜单、按 Esc 会关闭，并随后触发注销返回登录界面。探测从启动开始最多等待 780 秒。
 

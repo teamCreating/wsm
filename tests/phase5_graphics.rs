@@ -6,8 +6,8 @@
 //! WSM_TEST_LOGIN=1 exercises the full login/logout cycle. Set
 //! WSM_CAPTURE_FRAMES_DIR to retain evidence for visual inspection.
 //! WSM_TEST_STARTUP=1 requires a stable login frame within 60 seconds.
-//! WSM_STARTUP_INITIALIZE=1 prepares a persistent WSM_STARTUP_DATA_DIR; that
-//! first boot reports its time but is deliberately outside the startup limit.
+//! WSM_STARTUP_INITIALIZE=1 prepares or finishes a persistent WSM_STARTUP_DATA_DIR.
+//! This setup boot waits for lsd to commit the system account's database.
 //! WSM_TEST_AQUA=1 checks Finder, the menus, and logout with a single boot deadline.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
@@ -311,7 +311,10 @@ fn window_server_desktop() {
     let aqua = std::env::var("WSM_TEST_AQUA").as_deref() == Ok("1");
     assert!(usize::from(login) + usize::from(startup) + usize::from(aqua) <= 1);
     let observe_prompt = startup || aqua;
-    let restored_data = std::env::var_os("WSM_STARTUP_DATA_DIR").map(PathBuf::from);
+    let restored_data = std::env::var_os("WSM_STARTUP_DATA_DIR").map(|dir| {
+        assert!(!dir.is_empty(), "WSM_STARTUP_DATA_DIR must not be empty");
+        PathBuf::from(dir)
+    });
     assert!(restored_data.is_none() || startup);
     let initialize_startup = std::env::var("WSM_STARTUP_INITIALIZE").as_deref() == Ok("1");
     assert!(!initialize_startup || restored_data.is_some());
@@ -336,11 +339,7 @@ fn window_server_desktop() {
     // Model an installed system with an existing local account. Only the
     // isolated fixture has finished Setup Assistant.
     let setup_done = data.join("private/var/db/.AppleSetupDone");
-    if initialize_startup {
-        assert!(
-            !setup_done.exists(),
-            "startup Data volume is already initialized"
-        );
+    if initialize_startup && !setup_done.exists() {
         directory::local_user_at(data, &runtime);
         std::fs::create_dir_all(setup_done.parent().unwrap()).unwrap();
         std::fs::File::create_new(&setup_done).unwrap();
@@ -390,13 +389,14 @@ fn window_server_desktop() {
         session
             .configure(&mut cmd)
             .env("WSM_DATA_DIR", data)
-            .env("WSM_GRAPHICS_PROBE", "1")
+            .env_remove("WSM_LAUNCHSERVICES_PROBE")
             .args(["run", "--runtime"])
             .arg(&runtime)
             .stdin(Stdio::null());
         cmd
     };
     let session = start_session();
+    let startup_frames = startup.then(|| StartupFrames::new(capture.unwrap(), session.id()));
     let worker = || configure_worker(&session);
     let mut init = worker()
         .args((!observe_prompt).then_some("--trace-exec"))
@@ -449,7 +449,14 @@ fn window_server_desktop() {
             .max(STARTUP_LIMIT);
         rx.recv_timeout(observation_limit.saturating_sub(boot_start.elapsed()))
             .expect("launchd produced no startup output before the deadline");
-        let elapsed = login_frame(&session, &worker, &mut init, boot_start, observation_limit);
+        let elapsed = login_frame(
+            &session,
+            &worker,
+            &mut init,
+            boot_start,
+            observation_limit,
+            startup_frames,
+        );
         if aqua {
             aqua_desktop(
                 &session,
@@ -460,15 +467,22 @@ fn window_server_desktop() {
                 boot_start + AQUA_LIMIT,
                 &domain_events,
             );
+        } else if initialize_startup {
+            wait_for_launchservices_store(
+                data,
+                Path::new(&runtime),
+                &mut init,
+                boot_start + observation_limit,
+            );
+            eprintln!(
+                "startup: initialized persistent Data volume in {:?} (login frame at {elapsed:?})",
+                boot_start.elapsed()
+            );
         } else {
-            if initialize_startup {
-                eprintln!("startup: initialized persistent Data volume in {elapsed:?}");
-            } else {
-                assert!(
-                    elapsed < STARTUP_LIMIT,
-                    "login frame appeared after {elapsed:?}"
-                );
-            }
+            assert!(
+                elapsed < STARTUP_LIMIT,
+                "login frame appeared after {elapsed:?}"
+            );
         }
         return;
     }
@@ -831,12 +845,210 @@ fn kickstart_window_server(worker: &impl Fn() -> Command) -> std::process::Child
         .unwrap()
 }
 
+#[derive(Debug)]
+struct StartupFrames<'a> {
+    dir: &'a Path,
+    session: u32,
+    owner: Option<(u32, u32)>,
+    confirmed: bool,
+    next_capture: Duration,
+}
+
+impl<'a> StartupFrames<'a> {
+    fn new(dir: &'a Path, session: u32) -> Self {
+        // Check before launchd starts. A daemon PID can be reused, and the
+        // presenter deliberately refuses to overwrite an old capture.
+        let prefix = format!("wsm-{session}-frame-");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(&prefix),
+                "stale startup frame {name:?} in {}",
+                dir.display()
+            );
+        }
+        Self {
+            dir,
+            session,
+            owner: None,
+            confirmed: false,
+            next_capture: Duration::ZERO,
+        }
+    }
+
+    fn check(
+        &mut self,
+        ipc: &mut Client,
+        agent: Option<u32>,
+        content: &mut Content,
+        current: &Presentation,
+        start: Instant,
+    ) -> bool {
+        let owner = agent.map(|pid| (pid, current.producer_pid));
+        if self.owner != owner {
+            // The latest swap may predate the process observation. Only a
+            // subsequent swap can qualify, including after a process restart.
+            self.owner = owner;
+            self.confirmed = false;
+            content.restart(current);
+        }
+        if owner.is_none() || current.serial == content.last_serial {
+            return self.confirmed;
+        }
+        let mut after = content.last_serial;
+        if current.serial - current.widespread_count != content.interruptions {
+            // A solid or cursor-only swap broke the previous stable interval.
+            self.confirmed = false;
+            after = current.serial - 1;
+        }
+        if !current.widespread || self.confirmed {
+            return self.confirmed;
+        }
+        if let Some(path) = self.account_after(after, current) {
+            eprintln!(
+                "startup: account visible at {:?} in {}",
+                start.elapsed(),
+                path.display()
+            );
+            self.confirmed = true;
+        } else if start.elapsed() >= self.next_capture {
+            // Automatic milestones may all fall on the Apple progress bar.
+            // Arm at most one additional capture per two seconds of swaps.
+            ipc.capture_next_frame().unwrap();
+            self.next_capture = start.elapsed() + Duration::from_secs(2);
+        }
+        self.confirmed
+    }
+
+    fn account_after(&self, after: u64, current: &Presentation) -> Option<PathBuf> {
+        // sessiond publishes each serial only after finishing its WebP.
+        for serial in after + 1..=current.serial {
+            let path = self
+                .dir
+                .join(format!("wsm-{}-frame-{serial:06}.webp", self.session));
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("open {}: {e}", path.display()),
+            };
+            let pixels = desktop_rgba(file, current);
+            if account_visible(&pixels, current.width as usize, current.height as usize) {
+                return Some(path);
+            }
+        }
+        None
+    }
+}
+
+// The fixture's white account label occupies rows 861–882 at 1080p, or
+// 933–954 before the password field opens. Look for several high-contrast
+// strokes on both sides of center in consecutive rows. A single progress
+// bar has only one leading edge, and the clock is outside this region.
+fn account_visible(pixels: &[u8], width: usize, height: usize) -> bool {
+    let mut consecutive = 0;
+    for row in pixels
+        .chunks_exact(width * 4)
+        .take(height * 92 / 100)
+        .skip(height * 77 / 100)
+    {
+        let mut strokes = [0; 2];
+        for x in (width * 45 / 100).max(2)..width * 55 / 100 {
+            let i = 4 * x;
+            if row[i..i + 3].iter().all(|&c| c >= 224)
+                && row[i - 4..i - 1].iter().any(|&c| c < 224)
+                && row[i - 8..i - 5].iter().all(|&c| c < 192)
+            {
+                strokes[usize::from(x >= width / 2)] += 1;
+            }
+        }
+        if strokes[0] >= 3 && strokes[1] >= 3 && strokes[0] + strokes[1] >= 8 {
+            consecutive += 1;
+            if consecutive >= 6 {
+                return true;
+            }
+        } else {
+            consecutive = 0;
+        }
+    }
+    false
+}
+
+#[test]
+fn startup_requires_the_lower_account_label_with_or_without_the_password_field() {
+    let (w, h) = (1920, 1080);
+    let mut wallpaper = vec![0; w * h * 4];
+    for (y, row) in wallpaper.chunks_exact_mut(w * 4).enumerate() {
+        row.fill((y / 8) as u8);
+    }
+    assert!(!account_visible(&wallpaper, w, h));
+    for row in wallpaper.chunks_exact_mut(w * 4).skip(100).take(120) {
+        for x in (890..1030).step_by(12) {
+            row[x * 4..(x + 5) * 4].fill(255);
+        }
+    }
+    // Clock above, progress bar below, even at the label's height.
+    for row in wallpaper.chunks_exact_mut(w * 4).skip(865).take(10) {
+        row[840 * 4..1080 * 4].fill(255);
+    }
+    assert!(!account_visible(&wallpaper, w, h));
+    for y in [861, 933] {
+        let mut image = wallpaper.clone();
+        for row in image.chunks_exact_mut(w * 4).skip(y).take(22) {
+            row.fill(80);
+            for x in (890..1030).step_by(12) {
+                row[x * 4..(x + 5) * 4].fill(255);
+            }
+        }
+        assert!(account_visible(&image, w, h));
+    }
+}
+
+#[test]
+fn startup_uses_only_new_completed_frames_for_this_agent_and_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut frames = StartupFrames::new(dir.path(), 42);
+    let (w, h) = (480, 270);
+    let mut image = vec![0; w * h * 4];
+    for row in image.chunks_exact_mut(w * 4).skip(215).take(10) {
+        for x in (220..260).step_by(5) {
+            row[x * 4..(x + 2) * 4].fill(255);
+        }
+    }
+    let mut encoded = Vec::new();
+    image_webp::WebPEncoder::new(&mut encoded)
+        .encode(&image, w as u32, h as u32, image_webp::ColorType::Rgba8)
+        .unwrap();
+    for (session, serial) in [(42, 10), (99, 11), (42, 13)] {
+        let file = format!("wsm-{session}-frame-{serial:06}.webp");
+        std::fs::write(dir.path().join(file), &encoded).unwrap();
+    }
+    let mut ipc = Client::default();
+    let mut content = Content::default();
+    let start = Instant::now();
+    let mut observe = |agent, serial| {
+        let current = Presentation {
+            width: w as u32,
+            height: h as u32,
+            ..desktop(serial, serial, true)
+        };
+        let ready = frames.check(&mut ipc, Some(agent), &mut content, &current, start);
+        content.observe(&current, start.elapsed());
+        ready
+    };
+    assert!(!observe(100, 10)); // Already present when the agent appeared.
+    assert!(!observe(100, 11)); // A different daemon's capture.
+    assert!(!observe(100, 12)); // No matching completed WebP yet.
+    assert!(observe(100, 14)); // Includes the intervening swap at 13.
+    assert!(!observe(101, 14)); // A new agent cannot reuse that evidence.
+}
+
 fn login_frame(
     session: &Session,
     worker: &impl Fn() -> Command,
     init: &mut std::process::Child,
     start: Instant,
     observation_limit: Duration,
+    mut startup_frames: Option<StartupFrames<'_>>,
 ) -> Duration {
     let deadline = start + observation_limit;
     let mut ipc = Client::connect(session.connect().unwrap()).unwrap();
@@ -848,12 +1060,16 @@ fn login_frame(
     while Instant::now() < deadline {
         assert!(init.try_wait().unwrap().is_none(), "launchd exited");
         let processes = ipc.processes().unwrap();
-        let has_process = |name: &[u8]| {
+        let process = |name: &[u8]| {
             processes
                 .iter()
-                .any(|p| p.comm.starts_with(name) && p.comm.get(name.len()).is_none_or(|&b| b == 0))
+                .find(|p| {
+                    p.comm.starts_with(name) && p.comm.get(name.len()).is_none_or(|&b| b == 0)
+                })
+                .map(|p| p.pid)
         };
-        if kickstart.is_none() && has_process(b"logind") {
+        let agent = process(b"SecurityAgent");
+        if kickstart.is_none() && process(b"logind").is_some() {
             kickstart = Some(kickstart_window_server(worker));
         }
         if let Some(child) = &mut kickstart
@@ -861,7 +1077,7 @@ fn login_frame(
         {
             assert!(status.success(), "kickstart WindowServer returned {status}");
         }
-        if has_process(b"SecurityAgent") && security_agent.is_none() {
+        if agent.is_some() && security_agent.is_none() {
             security_agent = Some(start.elapsed());
             eprintln!("startup: SecurityAgent running at {:?}", start.elapsed());
             if let Some(previous) = &frame {
@@ -883,10 +1099,14 @@ fn login_frame(
                 );
                 first_frame = true;
             }
+            let account_ready = startup_frames
+                .as_mut()
+                .is_none_or(|frames| frames.check(&mut ipc, agent, &mut content, current, start));
             content.observe(current, start.elapsed());
-            if content.stable(start.elapsed())
-                && has_process(b"SecurityAgent")
-                && has_process(b"loginwindow")
+            if account_ready
+                && content.stable(start.elapsed())
+                && agent.is_some()
+                && process(b"loginwindow").is_some()
                 && processes.iter().any(|p| p.pid == current.producer_pid)
             {
                 let elapsed = start.elapsed();
@@ -897,7 +1117,7 @@ fn login_frame(
         thread::sleep(Duration::from_millis(100));
     }
     panic!(
-        "login prompt still unready after {observation_limit:?} (SecurityAgent {security_agent:?}; {frame:?}; {content:?})"
+        "login prompt still unready after {observation_limit:?} (SecurityAgent {security_agent:?}; {frame:?}; {content:?}; {startup_frames:?})"
     );
 }
 
@@ -939,12 +1159,15 @@ fn encode_build_version(build: &str) -> i64 {
     i64::from((train << 21) | (letter << 16) | (seq << 5) | sub)
 }
 
+fn system_version(runtime: &Path) -> plist::Dictionary {
+    plist::Value::from_file(runtime.join("rootfs/System/Library/CoreServices/SystemVersion.plist"))
+        .unwrap()
+        .into_dictionary()
+        .unwrap()
+}
+
 fn seed_configured_aqua_account(data: &Path, runtime: &Path) {
-    let version = plist::Value::from_file(
-        runtime.join("rootfs/System/Library/CoreServices/SystemVersion.plist"),
-    )
-    .unwrap();
-    let version = version.as_dictionary().unwrap();
+    let version = system_version(runtime);
     let product = version["ProductVersion"].as_string().unwrap();
     let build = version["ProductBuildVersion"].as_string().unwrap();
     let home = data.join("Users/wsmtest");
@@ -1027,6 +1250,95 @@ fn seed_configured_aqua_account(data: &Path, runtime: &Path) {
             std::fs::File::create_new(prefs.join("com.apple.SetupAssistant.plist")).unwrap(),
         )
         .unwrap();
+}
+
+fn committed_launchservices_store(vault: &Path, build: &str) -> std::io::Result<Option<PathBuf>> {
+    // The SystemDataOnly snapshot precedes application registration. lsd
+    // replaces the main file atomically, using "(...~)" names while writing.
+    let stamp = format!("\0{build}\0");
+    for entry in std::fs::read_dir(vault)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let schema = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("com.apple.LaunchServices-"))
+            .and_then(|name| name.strip_suffix("-v2.csstore"));
+        if schema.and_then(|s| s.parse::<u32>().ok()).is_none() || !entry.file_type()?.is_file() {
+            continue;
+        }
+        // Even the final name can hold an unseeded database after a short
+        // first boot. Check for the firmware build carried by a seeded store.
+        let bytes = std::fs::read(entry.path())?;
+        if bytes.starts_with(b"bdsl") && bytes.windows(stamp.len()).any(|s| s == stamp.as_bytes()) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+fn wait_for_launchservices_store(
+    data: &Path,
+    runtime: &Path,
+    init: &mut std::process::Child,
+    deadline: Instant,
+) {
+    use sha2::{Digest, Sha256};
+
+    // Match GuestVfs::vault_host for the root lsd, even on a Data volume
+    // with other users' LaunchServices stores.
+    let root =
+        "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0/com.apple.LaunchServices.dv";
+    let vault = data
+        .join(".wsm-vaults")
+        .join(format!("{:x}", Sha256::digest(root)));
+    let version = system_version(runtime);
+    let build = version["ProductBuildVersion"].as_string().unwrap();
+    eprintln!("startup: waiting for lsd to commit the {build} LaunchServices database");
+    while Instant::now() < deadline {
+        assert!(init.try_wait().unwrap().is_none(), "launchd exited");
+        match committed_launchservices_store(&vault, build) {
+            Ok(Some(path)) => {
+                eprintln!(
+                    "startup: found committed LaunchServices store {}",
+                    path.display()
+                );
+                return;
+            }
+            Ok(None) => {}
+            // The vault or main file can appear or be replaced between polls.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("checking {}: {error}", vault.display()),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_secs(2)));
+    }
+    panic!(
+        "lsd did not commit a LaunchServices database for {build} in {}",
+        vault.display()
+    );
+}
+
+#[test]
+fn startup_needs_a_committed_main_store_for_the_current_build() {
+    let vault = tempfile::tempdir().unwrap();
+    let store = "com.apple.LaunchServices-35651616-v2.csstore";
+    let main = vault.path().join(store);
+    let seeded = b"bdsl\0example\x0026C62\0";
+    let check = || committed_launchservices_store(vault.path(), "26C62").unwrap();
+    std::fs::write(vault.path().join(format!("SystemDataOnly-{store}")), seeded).unwrap();
+    let pending = "com.apple.LaunchServices-35651616-v2(abcd~).csstore";
+    std::fs::write(vault.path().join(pending), seeded).unwrap();
+    assert_eq!(check(), None);
+    for stale in [
+        b"bdsl\0\0".as_slice(),
+        b"bdsl\x0026C620\0",
+        b"bdsl\x0026C61\0",
+    ] {
+        std::fs::write(&main, stale).unwrap();
+        assert_eq!(check(), None);
+    }
+    std::fs::write(&main, seeded).unwrap();
+    assert_eq!(check(), Some(main));
 }
 
 fn restore_aqua_launchservices_cache(data: &Path) {
@@ -1470,6 +1782,15 @@ fn snapshot(ipc: &mut Client, dir: &Path, session: u32, stage: &str) -> Option<S
     )
 }
 
+fn desktop_rgba(file: std::fs::File, current: &Presentation) -> Vec<u8> {
+    let mut decoder = image_webp::WebPDecoder::new(BufReader::new(file)).unwrap();
+    assert_eq!(decoder.dimensions(), (current.width, current.height));
+    assert!(decoder.has_alpha(), "desktop capture must use RGBA");
+    let mut image = vec![0; 4 * current.width as usize * current.height as usize];
+    decoder.read_image(&mut image).unwrap();
+    image
+}
+
 fn snapshot_until(
     ipc: &mut Client,
     dir: &Path,
@@ -1490,13 +1811,8 @@ fn snapshot_until(
                 continue;
             }
             eprintln!("login: {stage} captured at {}", path.display());
-            let reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
-            let mut decoder = image_webp::WebPDecoder::new(reader).unwrap();
-            assert_eq!(decoder.dimensions(), (current.width, current.height));
-            assert!(decoder.has_alpha(), "desktop capture must use RGBA");
+            let image = desktop_rgba(std::fs::File::open(path).unwrap(), &current);
             let (w, h) = (current.width as usize, current.height as usize);
-            let mut image = vec![0; 4 * w * h];
-            decoder.read_image(&mut image).unwrap();
             return Some(Snapshot::from_rgba(&image, w, h));
         }
         if Instant::now() >= deadline {

@@ -2,6 +2,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 
 type Id = u64;
 mod display;
@@ -16,7 +17,58 @@ pub(crate) struct Kernel {
     presenter: Mutex<display::Presenter>,
     capture_next: std::sync::atomic::AtomicBool,
     changed: Condvar,
+    _timer_period: TimerPeriod,
 }
+
+// All registrations and readiness changes are serialized by State. An
+// object can have several observers (and one wait can name it repeatedly).
+#[derive(Default)]
+struct Watchers(Vec<Arc<Condvar>>);
+
+impl Watchers {
+    fn add(&mut self, wake: &Arc<Condvar>) {
+        self.0.push(Arc::clone(wake));
+    }
+
+    fn remove(&mut self, wake: &Arc<Condvar>) {
+        self.0.retain(|w| !Arc::ptr_eq(w, wake));
+    }
+
+    fn notify(&self) {
+        for wake in &self.0 {
+            wake.notify_one();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SourceWait {
+    ports: Vec<Id>,
+    processes: Vec<Id>,
+    wake: Arc<Condvar>,
+}
+
+// Windows can round the scheduler's 1–4 ms Condvar timeouts up to a
+// 15.6 ms tick. Request millisecond resolution for the kernel's lifetime
+// so notifications can still wake waits before their absolute deadline.
+struct TimerPeriod(bool);
+
+impl Default for TimerPeriod {
+    fn default() -> Self {
+        // SAFETY: A successful request is paired with timeEndPeriod in Drop.
+        Self(unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR)
+    }
+}
+
+impl Drop for TimerPeriod {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Release exactly the period requested by this instance.
+            unsafe { timeEndPeriod(1) };
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     next_asid: u32,
@@ -32,6 +84,9 @@ struct State {
     termination_epoch: Option<SharedMapping>,
     exit_status: BTreeMap<u32, u32>,
     timers: BTreeMap<Id, Option<(Instant, u64)>>,
+    // Lower bound on the earliest armed timer. Cancel, rearm and destroy
+    // may leave an earlier value, which costs at most one extra scan.
+    next_timer: Option<Instant>,
     fileports: BTreeMap<Id, fileport::Fileport>,
     memory_entries: BTreeMap<Id, (SharedMapping, u32, u64)>,
     shm: BTreeMap<String, std::fs::File>,
@@ -45,6 +100,10 @@ struct State {
 }
 #[derive(Default)]
 struct Task {
+    // Local namespace changes, termination and remote mapping requests.
+    waiting: Watchers,
+    // Other tasks waiting for NOTE_EXEC or NOTE_EXIT on this task.
+    observers: Watchers,
     deny_attach: bool,
     terminated: Option<u32>,
     remote_map: Option<remote_map::Pending>,
@@ -99,6 +158,9 @@ impl Task {
 struct Space {
     next: u32,
     names: BTreeMap<u32, Right>,
+    // One coalesced send/receive name and possibly many send-once
+    // names per object. Port death must visit all of them, in name order.
+    by_object: BTreeSet<(Id, u32)>,
     notifications: BTreeMap<u32, Notification>,
     reserved: BTreeMap<u32, Id>,
 }
@@ -130,6 +192,9 @@ enum NotificationKind {
 
 #[derive(Default)]
 struct Port {
+    watchers: Watchers,
+    // Send rights held in other ports' queues still pin this object.
+    queued_sends: usize,
     // A port-destroyed notification restores the service manager's strict
     // guard. The running service installs its own context in the meantime.
     backup: Option<(Id, Option<u64>)>,
@@ -229,15 +294,33 @@ impl Space {
         self.names.get(&n).ok_or(INVALID_NAME)
     }
     fn remove(&mut self, n: u32) {
-        self.names.remove(&n);
+        if let Some(id) = self.names.remove(&n).and_then(|r| r.object()) {
+            self.by_object.remove(&(id, n));
+        }
         self.notifications.remove(&n);
+    }
+    fn object_names(&self, id: Id) -> impl Iterator<Item = u32> + '_ {
+        self.by_object.range((id, 0)..=(id, u32::MAX)).map(|&(_, n)| n)
+    }
+    fn first_object_name(&self, id: Id) -> Option<u32> {
+        self.object_names(id).next()
+    }
+    fn port_name(&self, id: Id) -> Option<u32> {
+        self.object_names(id).find(|n| matches!(self.names[n], Right::Port { .. }))
+    }
+    fn install(&mut self, name: u32, right: Right) {
+        if let Some(id) = right.object() {
+            self.by_object.insert((id, name));
+        }
+        debug_assert!(!self.names.contains_key(&name));
+        self.names.insert(name, right);
     }
     fn add(&mut self, r: Right) -> u32 {
         loop {
             let n = self.next;
             self.next = self.next.wrapping_add(0x100);
-            if let std::collections::btree_map::Entry::Vacant(e) = self.names.entry(n) {
-                e.insert(r);
+            if !self.names.contains_key(&n) {
+                self.install(n, r);
                 return n;
             }
         }
@@ -246,22 +329,16 @@ impl Space {
         if t.kind == 18 {
             return self.add(Right::Once(t.id));
         }
-        for (&n, r) in &mut self.names {
-            if let Right::Port {
-                object,
-                receive,
-                sends,
-                ..
-            } = r
-                && *object == t.id
-            {
-                if t.kind == 16 {
-                    *receive = true
-                } else {
-                    *sends = sends.saturating_add(1)
-                }
-                return n;
+        if let Some(n) = self.port_name(t.id) {
+            let Right::Port { receive, sends, .. } = self.names.get_mut(&n).unwrap() else {
+                unreachable!();
+            };
+            if t.kind == 16 {
+                *receive = true
+            } else {
+                *sends = sends.saturating_add(1)
             }
+            return n;
         }
         let right = Right::Port {
             object: t.id,
@@ -270,7 +347,7 @@ impl Space {
             sets: Default::default(),
         };
         if let Some((&name, _)) = self.reserved.iter().find(|(_, id)| **id == t.id) {
-            self.names.insert(name, right);
+            self.install(name, right);
             name
         } else {
             self.add(right)
@@ -334,6 +411,14 @@ impl Space {
         if n == 0 || n == u32::MAX {
             return Err(INVALID_NAME);
         }
+        // The common MAKE_SEND / COPY_SEND into the same name cannot
+        // collide and has no move to roll back if validation fails.
+        if n == source && matches!(d, 19 | 20) {
+            let transfer = self.take(source, d)?;
+            let name = self.grant(transfer);
+            debug_assert_eq!(name, n);
+            return Ok(0);
+        }
         let mut space = self.clone();
         let t = space.take(source, d)?;
         if space.reserved.contains_key(&n) && space.reserved[&n] != t.id
@@ -342,10 +427,7 @@ impl Space {
             return Err(13);
         }
         if t.kind != 18
-            && let Some((&other, _)) = space
-                .names
-                .iter()
-                .find(|(_, r)| matches!(r,Right::Port{object,..} if *object==t.id))
+            && let Some(other) = space.port_name(t.id)
         {
             if other != n {
                 return Err(13);
@@ -367,7 +449,7 @@ impl Space {
                     sets: Default::default(),
                 }
             };
-            space.names.insert(n, r);
+            space.install(n, r);
         }
         *self = space;
         Ok(0)
@@ -466,6 +548,10 @@ impl State {
     fn kill(&mut self, ids: impl IntoIterator<Item = Id>) {
         let mut todo: Vec<_> = ids.into_iter().collect();
         while let Some(id) = todo.pop() {
+            if let Some(port) = self.ports.get(&id) {
+                // Both destruction and transfer to a backup invalidate a receive.
+                port.watchers.notify();
+            }
             if let Some((target, guard)) = self.ports.get_mut(&id).and_then(|p| p.backup.take()) {
                 // A backup participates in the same cycle check as MOVE_RECEIVE.
                 // A dead target or a cycle leaves no reachable receiver.
@@ -486,8 +572,7 @@ impl State {
                     self.ports
                         .get_mut(&target)
                         .unwrap()
-                        .queue
-                        .push_back(Message::port_destroyed(seq, id));
+                        .enqueue(Message::port_destroyed(seq, id));
                     continue;
                 }
             }
@@ -504,33 +589,34 @@ impl State {
             };
             self.services.retain(|_, v| *v != id);
             for msg in p.queue {
-                self.discard_replies(&msg);
+                self.discard_transfers(&msg);
                 todo.extend(msg.receivers())
             }
             let mut notices = Vec::new();
             for task in self.tasks.values_mut() {
                 let s = &mut task.space;
                 s.notifications.retain(|_, request| request.target != id);
-                s.names.retain(|&n, r| {
-                    if r.object() != Some(id) {
-                        return true;
-                    }
-                    let mut refs = match r {
-                        Right::Port { sends, .. } => *sends,
+                while let Some(n) = s.first_object_name(id) {
+                    s.by_object.remove(&(id, n));
+                    let mut refs = match s.names[&n] {
+                        Right::Port { sends, .. } => sends,
                         _ => 1,
                     };
                     if let Some(request) = s.notifications.remove(&n) {
                         notices.push((request.target, n));
                         refs = refs.saturating_add(1);
                     }
-                    *r = Right::Dead(refs);
-                    refs != 0
-                });
+                    if refs == 0 {
+                        s.names.remove(&n);
+                    } else {
+                        s.names.insert(n, Right::Dead(refs));
+                    }
+                }
             }
             for (target, n) in notices {
                 let sequence = self.serial();
                 if let Some(dest) = self.ports.get_mut(&target) {
-                    dest.queue.push_back(Message::dead_name(sequence, n));
+                    dest.enqueue(Message::dead_name(sequence, n));
                 }
             }
         }
@@ -632,6 +718,7 @@ impl State {
                 }
             }
             task.exec_generation = task.exec_generation.wrapping_add(1);
+            task.observers.notify();
         }
         Ok(0)
     }
@@ -639,12 +726,21 @@ impl State {
     // The kernel emits at most one outstanding mk_timer_expire_msg_t per
     // timer. Delivery uses the ordinary receive queue, including port sets.
     fn expire_timers(&mut self) {
+        let Some(next) = self.next_timer else { return };
         let now = Instant::now();
+        if next > now {
+            return;
+        }
+        self.next_timer = None;
         for (&id, arm) in &mut self.timers {
-            if arm.is_some_and(|(when, _)| when <= now) {
+            if let Some((when, _)) = *arm {
+                if when > now {
+                    self.next_timer = Some(self.next_timer.map_or(when, |at| at.min(when)));
+                    continue;
+                }
                 *arm = None;
-                let queue = &mut self.ports.get_mut(&id).unwrap().queue;
-                if queue
+                let port = self.ports.get_mut(&id).unwrap();
+                if port.queue
                     .iter()
                     .any(|msg| msg.sender_pid == 0 && msg.packet.bytes.len() == 48)
                 {
@@ -654,7 +750,7 @@ impl State {
                 message::put(&mut bytes, 0, 17 << 8);
                 message::put(&mut bytes, 4, 48);
                 self.next_id += 1;
-                queue.push_back(Message {
+                port.enqueue(Message {
                     sender_pid: 0,
                     credentials: Credentials::default(),
                     packet: Packet {
@@ -854,7 +950,9 @@ impl State {
             return Err(1); // EPERM
         }
         if signal != 0 {
-            self.tasks.get_mut(&target_id).unwrap().terminated = Some(signal);
+            let target = self.tasks.get_mut(&target_id).unwrap();
+            target.terminated = Some(signal);
+            target.waiting.notify();
             self.exit_status.insert(pid, signal & 0x7f);
             self.bump_termination_epoch();
         }
@@ -1148,7 +1246,9 @@ impl State {
                     ((ticks % APPLE_TIMEBASE_HZ) * 1_000_000_000).div_ceil(APPLE_TIMEBASE_HZ)
                         as u32,
                 );
-                *timer = Some((Instant::now().checked_add(delay).ok_or(4u32)?, deadline));
+                let when = Instant::now().checked_add(delay).ok_or(4u32)?;
+                *timer = Some((when, deadline));
+                self.next_timer = Some(self.next_timer.map_or(when, |at| at.min(when)));
                 Ok(0)
             }
             Request::Allocate(1) => {
@@ -1253,8 +1353,7 @@ impl State {
                     self.ports
                         .get_mut(&id)
                         .unwrap()
-                        .queue
-                        .push_back(Message::dead_name(seq, n));
+                        .enqueue(Message::dead_name(seq, n));
                     return Ok(0);
                 }
                 let kind = if possible {
@@ -1413,6 +1512,8 @@ impl Kernel {
     pub(crate) fn detach(&self, t: Id) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {
+            task.waiting.notify();
+            task.observers.notify();
             let pid = if state.init == Some(t) { 1 } else { t as u32 };
             if let Some(sig) = task.terminated {
                 state.exit_status.insert(pid, sig & 0x7f);
@@ -1501,8 +1602,7 @@ impl Kernel {
             | Request::FsUnwatch(..)
             | Request::FsRead(..)
             | Request::FsNotify(..) => {
-                // These queues are polled by the guest's scheduler. No Mach
-                // rights change and sleeping Mach receivers need not wake up.
+                // A record wakes only the subscriber's local waiters.
                 return state
                     .fs_request(t, req)
                     .unwrap_or_else(|e| Reply::Value(Err(e)));
@@ -1558,10 +1658,18 @@ impl Kernel {
                     .get(name)
                     .and_then(Right::receiver)
                     .and_then(|id| state.timers.get_mut(&id).ok_or(4u32));
-                match deadline {
+                return match deadline {
                     Ok(timer) => Reply::TimerDeadline(timer.take().map_or(0, |(_, ticks)| ticks)),
                     Err(kr) => Reply::Value(Err(kr)),
+                };
+            }
+            Request::TimerArm(name, ..) => {
+                let result = state.simple(t, req);
+                if result.is_ok() {
+                    let id = state.tasks[&t].space.names[&name].receiver().unwrap();
+                    state.ports[&id].watchers.notify();
                 }
+                return Reply::Value(result);
             }
             Request::Extract(name, disposition) => {
                 if !(16..=21).contains(&disposition) {
@@ -1617,9 +1725,11 @@ impl Kernel {
                 drop(state);
                 return Reply::Value(self.present(t, id, true, destination).map(|_| 0));
             }
-            Request::Display(req) => self
-                .display(state, t, req)
-                .unwrap_or_else(|e| Reply::Value(Err(e))),
+            Request::Display(req) => {
+                let result = self.display(state, t, req);
+                self.changed.notify_all();
+                return result.unwrap_or_else(|e| Reply::Value(Err(e)));
+            }
             Request::HidGlobals(connection, enabled) => state
                 .hid_globals(t, connection, enabled)
                 .unwrap_or_else(|e| Reply::Value(Err(e))),
@@ -1749,14 +1859,7 @@ impl Kernel {
                     words[9] |= 0x08; // MACH_PORT_STATUS_FLAG_IMP_DONATION
                 }
                 words[6] = (state.hid.notifies(*object)
-                    || state.tasks.values().any(|task| {
-                        task.stashed().any(|id| id == object)
-                            || task
-                                .space
-                                .names
-                                .values()
-                                .any(|r| r.object() == Some(*object) && r.counts()[0] > 0)
-                    })) as u32;
+                    || state.has_senders(*object)) as u32;
                 return Reply::Status(words);
             }
             // Signals notify before a combined signal/wait can block.
@@ -1764,7 +1867,9 @@ impl Kernel {
                 return Reply::Value(self.semaphore(state, t, trap, args));
             }
             Request::Send(packet, timeout, notify) => {
-                Reply::Value(self.send(state, t, packet, timeout, notify))
+                // Send notifies only after committing the staged rights and
+                // enqueueing the message. An armed SEND_POSSIBLE is deferred.
+                return Reply::Value(self.send(state, t, packet, timeout, notify));
             }
             Request::Receive(n, size, timeout, options) => {
                 return self
@@ -1774,28 +1879,96 @@ impl Kernel {
             Request::WaitForSources(sources, micros) => {
                 return Reply::Value(self.wait_for_sources(state, t, &sources, micros));
             }
-            // These operations can add rights or change queue readiness,
-            // but cannot orphan an object or drop the last send right.
+            // Releasing one send reference is common in XPC and IOKit. It
+            // cannot affect another task unless it was the last reference
+            // to a tracked object, a watched send right or a semaphore.
+            Request::Deallocate(name) | Request::Modify(name, 0, -1) => {
+                let object = match state.tasks[&t].space.get(name) {
+                    Ok(Right::Port { object, sends: 1, .. }) => Some(*object),
+                    Ok(Right::Once(_)) => {
+                        return Reply::Value(state.simple(t, req));
+                    }
+                    _ => None,
+                };
+                let result = state.simple(t, req);
+                if let Some(id) = object.filter(|_| result.is_ok()) {
+                    state.notify_if_last_sender(id);
+                    state.tasks[&t].waiting.notify();
+                    if (state.io_ports.contains(&id)
+                        || state.fileports.contains_key(&id)
+                        || state.audit_ports.contains_key(&id)
+                        || state.memory_entries.contains_key(&id)
+                        || state.display.is_surface_port(id))
+                        && !state.has_senders(id)
+                    {
+                        state.kill([id]);
+                    }
+                }
+                return Reply::Value(result);
+            }
+            // These requests cannot make an existing receive or semaphore
+            // wait ready. In particular, creating a new port should not
+            // awaken every idle guest process.
+            Request::StagePorts(Some(_), _) if state.tasks[&t].staged.is_none() => {
+                // The initial snapshot can only acquire references. Replacing a
+                // pending one still goes through the normal cleanup below.
+                return Reply::Value(state.simple(t, req));
+            }
             Request::AuditPort(_)
+            | Request::Credentials(_)
+            | Request::Registered(_)
+            | Request::Backup(..)
+            | Request::Insert(_, _, 19 | 20 | 21)
             | Request::ThreadPort(_)
             | Request::SelfPort(_)
             | Request::Allocate(_)
-            | Request::Member(..)
+            | Request::IoPort
+            | Request::MakeFileport(..)
+            | Request::MakeMemoryEntry(..)
             | Request::SetContext(..)
             | Request::Guard(..)
             | Request::Unguard(..)
             | Request::AssertGuard(..)
             | Request::EnableDonation(_)
-            | Request::Limit(..)
             | Request::TimerCreate
-            | Request::TimerArm(..)
             | Request::TaskName(_)
             | Request::CreateIdentity
             | Request::ResolveIdentity(_)
             | Request::BindService(..)
             | Request::CreateSemaphore(..)
             | Request::Lookup(_)
-            | Request::Special(_) => Reply::Value(state.simple(t, req)),
+            | Request::Special(_) => return Reply::Value(state.simple(t, req)),
+            Request::NoSenders(name, ..) => {
+                let result = state.simple(t, req);
+                if result.is_ok() {
+                    let id = state.tasks[&t].space.names[&name].receiver().unwrap();
+                    state.notify_if_last_sender(id);
+                }
+                return Reply::Value(result);
+            }
+            // An empty, unbacked receive port cannot release any queued
+            // transfers. Its own no-senders registration dies with the port.
+            Request::Destroy(name) | Request::Modify(name, 1, -1)
+                if state.tasks[&t].space.get(name).and_then(Right::receiver)
+                    .is_ok_and(|id| {
+                        let port = &state.ports[&id];
+                        port.queue.is_empty() && port.backup.is_none()
+                    }) => {
+                let result = state.simple(t, req);
+                // A blocked sender may be waiting for space on this port.
+                self.changed.notify_all();
+                return Reply::Value(result);
+            }
+            Request::Notify(..) | Request::NotifySendPossible(..) => {
+                return Reply::Value(state.simple(t, req));
+            }
+            Request::Limit(..) => {
+                let result = state.simple(t, req);
+                self.changed.notify_all();
+                return Reply::Value(result);
+            }
+            Request::RetireThread(_) | Request::DestroySemaphore(_)
+            | Request::Member(..) => Reply::Value(state.simple(t, req)),
             _ => {
                 let reply = state.simple(t, req);
                 state.notify_no_senders();
@@ -1803,6 +1976,9 @@ impl Kernel {
                 Reply::Value(reply)
             }
         };
+        // Membership or a local name may have changed, even for an
+        // empty port set which had no member to register with.
+        state.tasks[&t].waiting.notify();
         self.changed.notify_all();
         result
     }
@@ -1811,23 +1987,65 @@ impl Kernel {
         state: MutexGuard<'a, State>,
         deadline: Option<Instant>,
     ) -> MutexGuard<'a, State> {
-        let deadline = state
-            .timers
-            .values()
-            .flatten()
-            .map(|&(at, _)| at)
-            .chain(deadline)
-            .min();
+        // Only port receivers depend on timer messages. They wait on
+        // their own ports' deadlines in wait_on_ports below.
+        Self::wait_on(&self.changed, state, deadline)
+    }
+
+    fn wait_on<'a>(
+        changed: &Condvar,
+        state: MutexGuard<'a, State>,
+        deadline: Option<Instant>,
+    ) -> MutexGuard<'a, State> {
         let mut state = match deadline {
-            None => self.changed.wait(state).unwrap(),
+            None => changed.wait(state).unwrap(),
             Some(d) => {
-                self.changed
+                changed
                     .wait_timeout(state, d.saturating_duration_since(Instant::now()))
                     .unwrap()
                     .0
             }
         };
         state.expire_timers();
+        state
+    }
+
+    // A blocking receive and a scheduler poll observe the same Mach ports.
+    // Register under State so a sender cannot race the transition to sleep.
+    // Only the timers among these ports can make this receive ready.
+    fn wait_on_ports<'a>(
+        &self,
+        mut state: MutexGuard<'a, State>,
+        owner: Id,
+        waiter: &mut SourceWait,
+        deadline: Option<Instant>,
+    ) -> MutexGuard<'a, State> {
+        let until = waiter.ports.iter()
+            .filter_map(|id| state.timers.get(id).copied().flatten().map(|(when, _)| when))
+            .chain(deadline)
+            .min();
+        state.tasks.get_mut(&owner).unwrap().waiting.add(&waiter.wake);
+        for id in &waiter.ports {
+            state.ports.get_mut(id).unwrap().watchers.add(&waiter.wake);
+        }
+        for id in &waiter.processes {
+            state.tasks.get_mut(id).unwrap().observers.add(&waiter.wake);
+        }
+        let mut state = Self::wait_on(&waiter.wake, state, until);
+        // Object IDs are never reused. Deletion already dropped that list.
+        if let Some(task) = state.tasks.get_mut(&owner) {
+            task.waiting.remove(&waiter.wake);
+        }
+        for id in waiter.ports.drain(..) {
+            if let Some(port) = state.ports.get_mut(&id) {
+                port.watchers.remove(&waiter.wake);
+            }
+        }
+        for id in waiter.processes.drain(..) {
+            if let Some(task) = state.tasks.get_mut(&id) {
+                task.observers.remove(&waiter.wake);
+            }
+        }
         state
     }
 
@@ -1838,23 +2056,54 @@ impl Kernel {
         sources: &[WaitSource],
         micros: u32,
     ) -> Kr<u32> {
-        if sources.is_empty() || sources.len() > 129 || micros > 4000 {
+        if sources.is_empty() || sources.len() > MAX_WAIT_SOURCES || micros > MAX_SOURCE_WAIT_US {
             return Err(INVALID_VALUE);
         }
         let deadline = Instant::now() + Duration::from_micros(u64::from(micros));
+        let mut waiter = SourceWait::default();
         loop {
             let entry = state.tasks.get(&task).ok_or(INVALID_NAME)?;
             if entry.terminated.is_some() {
                 return Ok(0);
             }
-            let map_ready = entry.remote_map.as_ref().is_some_and(remote_map::Pending::is_ready);
+            let map_ready = entry
+                .remote_map
+                .as_ref()
+                .is_some_and(remote_map::Pending::is_ready);
             for (index, source) in sources.iter().enumerate() {
                 // An invalid name is ready to return its error from the trap.
                 let ready = match *source {
-                    WaitSource::Receive(name) => {
-                        map_ready || !matches!(state.ready(task, name), Ok(None))
+                    WaitSource::Process { pid, exec, exit } => {
+                        match state.task_id_for_pid(pid).and_then(|id| state.tasks.get_key_value(&id)) {
+                            None => exit,
+                            Some((&id, process)) => {
+                                waiter.processes.push(id);
+                                exec.is_some_and(|old| old != process.exec_generation)
+                            }
+                        }
+                    }
+                    WaitSource::Receive(_) if map_ready => true,
+                    WaitSource::FsEvents(name) => state.fs_events.ready(task, name),
+                    WaitSource::Send { name, disposition } => {
+                        // Probe without consuming a right. Only ordinary sends
+                        // can block on a full queue. Retry invalid names too,
+                        // letting the original trap return its precise error.
+                        let id = match disposition {
+                            17 | 19 => entry.space.copy_send(name),
+                            20 => entry.space.get(name).and_then(Right::receiver),
+                            _ => Err(INVALID_RIGHT),
+                        };
+                        id.ok().and_then(|id| state.ports.get(&id).map(|p| (id, p))).is_none_or(|(id, port)| {
+                            waiter.ports.push(id);
+                            !port.full()
+                        })
+                    }
+                    WaitSource::Receive(name) | WaitSource::MachPort(name) => {
+                        let result = state.ready_tracking(task, name, |id| waiter.ports.push(id));
+                        !matches!(result, Ok(None))
                     }
                     WaitSource::Semaphore(name) => state.sem_id(task, name).map_or(true, |id| {
+                        waiter.ports.push(id);
                         let sem = state.ports[&id].semaphore.as_ref().unwrap();
                         sem.count != 0 || sem.ready.contains(&task)
                     }),
@@ -1866,7 +2115,7 @@ impl Kernel {
             if Instant::now() >= deadline {
                 return Ok(0);
             }
-            state = self.wait(state, Some(deadline));
+            state = self.wait_on_ports(state, task, &mut waiter, Some(deadline));
         }
     }
     fn semaphore(&self, mut state: MutexGuard<State>, t: Id, trap: i32, a: [u32; 4]) -> Kr<u32> {
@@ -1934,7 +2183,11 @@ impl Kernel {
             } else {
                 sem.count = sem.count.saturating_add(1)
             }
-            self.changed.notify_all();
+            state.ports[&id].watchers.notify();
+            // Blocking semaphore traps use the general condition variable.
+            if !state.ports[&id].semaphore.as_ref().unwrap().ready.is_empty() {
+                self.changed.notify_all();
+            }
         }
         let Some(id) = wait else { return Ok(0) };
         if acquired {

@@ -1,6 +1,7 @@
 //! macOS Darwin worker. CPU and private mappings stay local, Mach objects live in the session.
 
 mod boot;
+mod boot_diagnostics;
 mod mach;
 mod mktimer;
 mod signature;
@@ -156,6 +157,20 @@ pub struct DarwinProcess {
 }
 
 impl DarwinProcess {
+    // The virtual platform and system volume have independent identities.
+    // Derive them from the installed paths, never the Windows host ID or
+    // the per-boot random session UUID. No worker has to create a state file.
+    fn installation_uuid(domain: &[u8], root: &std::path::Path) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(domain);
+        hash.update(root.as_os_str().as_encoded_bytes());
+        let mut id: [u8; 16] = hash.finalize()[..16].try_into().unwrap();
+        id[6] = (id[6] & 15) | 0x80;
+        id[8] = (id[8] & 63) | 0x80;
+        id
+    }
+
     /// Emit narrowly scoped VM diagnostics when a target image is selected.
     /// `WSM_TRACE_IMAGE=Finder` is intentionally independent from the broad
     /// syscall tracer so mmap lifetime events can be inspected without
@@ -197,7 +212,8 @@ impl DarwinProcess {
         argv.push(guest_prog.to_string());
         argv.extend_from_slice(args);
         Self::from_argv(
-            runtime_dir,
+            VmSpace::new(),
+            GuestVfs::open(runtime_dir)?,
             cwd,
             guest_prog,
             &argv,
@@ -208,7 +224,8 @@ impl DarwinProcess {
     }
 
     fn from_argv(
-        runtime_dir: &std::path::Path,
+        mut vm: VmSpace,
+        mut vfs: GuestVfs,
         cwd: &str,
         guest_prog: &str,
         argv: &[String],
@@ -216,8 +233,6 @@ impl DarwinProcess {
         capture_stdio: bool,
         trace_syscalls: bool,
     ) -> Result<Self, String> {
-        let mut vm = VmSpace::new();
-        let mut vfs = GuestVfs::open(runtime_dir)?;
         let stat = vfs
             .stat("/", cwd, true)
             .map_err(|errno| format!("invalid guest cwd {cwd:?} (errno {errno})"))?;
@@ -320,6 +335,7 @@ impl DarwinProcess {
 
     /// Execute the loaded macOS binary on `x86sim/dynarmic` until it exits or faults.
     pub fn run(&mut self) -> Result<i32, String> {
+        let mut diagnostics = boot_diagnostics::Sampler::start(self);
         let mut cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
         loop {
             if let Some(sig) = self.ipc.pending_termination() {
@@ -327,26 +343,49 @@ impl DarwinProcess {
                 self.exit_code = Some(code);
                 return Ok(code);
             }
-            let step = cpu.run_slice(&mut self.vm, &self.clock, &mut self.ctx);
+            let step = boot_diagnostics::measure(&mut diagnostics, "jit", || {
+                cpu.run_slice(&mut self.vm, &self.clock, &mut self.ctx)
+            });
+            if let Some(sampler) = diagnostics.as_mut() {
+                sampler.sample(self, &step);
+            }
             match step {
                 StepExit::Svc(imm) => {
                     self.begin_syscall();
                     self.update_commpage_on_svc();
                     let num = self.ctx.x[16] as i32;
-                    let exit = self.handle_svc(&mut cpu, imm)?;
+                    let exit = if let Some(sampler) = diagnostics.as_mut() {
+                        let detail = match num {
+                            -47 if self.ctx.x[1] & 1 != 0 => self.ctx.x[4] >> 32,
+                            -47 => 0,
+                            197 => self.ctx.x[4],
+                            3 => self.ctx.x[0],
+                            _ => 0,
+                        };
+                        sampler.syscall(num, detail, || self.handle_svc(&mut cpu, imm))?
+                    } else {
+                        self.handle_svc(&mut cpu, imm)?
+                    };
                     if let Some(code) = exit {
                         self.exit_code = Some(code);
                         return Ok(code);
                     }
                     if std::mem::take(&mut self.exec_pending) {
+                        diagnostics = boot_diagnostics::Sampler::start(self);
                         cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
                         continue;
                     }
                     if !self.can_continue_io(num) {
-                        self.schedule_threads(&mut cpu);
+                        boot_diagnostics::measure(&mut diagnostics, "sched", || {
+                            self.schedule_threads(&mut cpu);
+                        });
                     }
                 }
-                StepExit::Halted { reason: 0 } => self.schedule_threads(&mut cpu),
+                StepExit::Halted { reason: 0 } => {
+                    boot_diagnostics::measure(&mut diagnostics, "sched", || {
+                        self.schedule_threads(&mut cpu);
+                    });
+                }
                 StepExit::MemFault { pc, fault } => {
                     let word = self.vm.read_u32(pc).unwrap_or(0);
                     let mut regs = String::new();
@@ -789,6 +828,18 @@ impl DarwinProcess {
             284 => self.sys_access_extended(a0, a1 as usize, a2),
             59 | 244 => self.sys_spawn(num, [a0, a1, a2, a3, a4]),
             7 | 400 => self.sys_wait4(a0 as i32, a1, a2 as u32, a3),
+            // gethostuuid(uuid_t, const struct timespec *). The platform
+            // identity is available immediately, even for a zero timeout.
+            142 => {
+                let uuid = Self::installation_uuid(b"WSM platform UUID\0", &self.vfs.data_dir);
+                if !self.vm.read_bytes(a1, &mut [0; 16])
+                    || !self.vm.guest_write_bytes(a0, &uuid)
+                {
+                    self.set_bsd_err(EFAULT);
+                } else {
+                    self.set_bsd_ok(0);
+                }
+            }
             // exit(status)
             1 => return Ok(Some(a0 as i32)),
             // read(fd, buf, count) / read_nocancel
@@ -1118,7 +1169,8 @@ impl DarwinProcess {
             476 => self.sys_attributes(num, [a0, a1, a2, a3, a4, a5]),
             // unlink, fsync, rename, mkdir, rmdir, pwrite, truncate and their variants
             10 | 57 | 474 | 95 | 128 | 136 | 137 | 154 | 200 | 201 | 292 | 408 | 415 | 465
-            | 472 | 475 => self.sys_file_io(num, [a0, a1, a2, a3]),
+            | 472 | 475 => self.sys_file_io(num, [a0, a1, a2, a3], 0),
+            488 => self.sys_file_io(num, [a0, a1, a2, a3], a4 as u32),
             // getxattr / listxattr
             // fsctl: APFS root device status (read-only system volume).
             242 if a1 as u32 == 0x40084a6a => {
@@ -1326,7 +1378,7 @@ impl DarwinProcess {
             // guarded_write_np / guarded_pwrite_np / guarded_writev_np.
             // As with guarded_open_np, guard IDs aren't enforced yet.
             485 => self.sys_write(a0 as i32, a2, a3 as usize),
-            486 => self.sys_file_io(154, [a0, a2, a3, a4]),
+            486 => self.sys_file_io(154, [a0, a2, a3, a4], 0),
             487 => self.sys_writev(a0 as i32, a2, a3 as usize),
             // change_fdguard_np
             444 => self.set_bsd_ok(0),
@@ -2336,6 +2388,11 @@ impl DarwinProcess {
                 .ipc
                 .boot_uuid()
                 .map(|uuid| format!("{uuid}\0").into_bytes()),
+            [99, 10] => {
+                let id = Self::installation_uuid(b"WSM system UUID\0", &self.vfs.rootfs_dir);
+                let uuid = wsm_fwprep::cache::dsc::format_uuid(&id);
+                Some(format!("{uuid}\0").into_bytes())
+            }
             [1, 6] => Some(2048u32.to_le_bytes().to_vec()),
             [1, 7] => Some(10240u32.to_le_bytes().to_vec()),
             [6, 4] => Some(1234u32.to_le_bytes().to_vec()),
@@ -2621,6 +2678,7 @@ fn sysctl_name_to_oid(name: &str) -> Option<Vec<i32>> {
         "hw.mempath" => Some(vec![99, 7]),
         "kern.bootargs" => Some(vec![1, 38]),
         "kern.bootsessionuuid" => Some(vec![99, 9]),
+        "kern.bootuuid" => Some(vec![99, 10]),
         "kern.maxproc" => Some(vec![1, 6]),
         "kern.maxfiles" => Some(vec![1, 7]),
         "kern.osproductversion" => Some(vec![99, 4]),

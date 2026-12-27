@@ -1,6 +1,6 @@
 //! Darwin event queues. Duplicated descriptors share the registration list.
 use super::*;
-use crate::ipc::{MAX_POLL, Poll, Readiness};
+use crate::ipc::{MAX_POLL, MAX_WAIT_SOURCES, Poll, Readiness, WaitSource};
 use std::cell::RefCell;
 use std::io::Seek;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -251,6 +251,39 @@ impl Queue {
     pub(super) fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+
+    pub(super) fn append_wait_sources(&self, sources: &mut Vec<WaitSource>, deadline: &mut Instant) {
+        // While every thread is parked, Mach delivery wakes us directly.
+        // Respect local timers and keep the short poll for external events
+        // and any port which could not fit into the session request.
+        let mut needs_poll = false;
+        for note in self.0.borrow().values().filter(|n| !n.disabled) {
+            match note.event.filter {
+                MACHPORT if sources.len() < MAX_WAIT_SOURCES => {
+                    sources.push(WaitSource::MachPort(note.event.id as u32));
+                }
+                PROC if sources.len() < MAX_WAIT_SOURCES => {
+                    sources.push(WaitSource::Process {
+                        pid: note.event.id as u32,
+                        exec: (note.event.fflags & NOTE_EXEC != 0).then_some(note.exec_generation),
+                        exit: note.event.fflags & NOTE_EXIT != 0,
+                    });
+                }
+                TIMER => {
+                    if let Some(timer) = &note.timer {
+                        *deadline = (*deadline).min(timer.due);
+                    } else {
+                        needs_poll = true;
+                    }
+                }
+                USER | WORKLOOP_FILTER if !note.triggered => {}
+                _ => needs_poll = true,
+            }
+        }
+        if needs_poll {
+            *deadline = (*deadline).min(Instant::now() + Duration::from_millis(2));
+        }
+    }
 }
 
 fn active_workloop(workloops: &BTreeMap<u64, Queue>, id: u64, queue: &Queue) -> bool {
@@ -296,17 +329,26 @@ impl Queues {
 }
 
 impl DarwinProcess {
-    pub(super) fn has_workq_watch(&self) -> bool {
+    fn idle_workqs(&self) -> impl Iterator<Item = (u64, &Queue)> {
         std::iter::once((0, &self.events.workq))
             .chain(self.events.workloops.iter().map(|(&id, q)| (id, q)))
-            .any(|(id, q)| {
-                !self.events.owners.contains_key(&id)
-                    && !self.workq_busy(q)
-                    && q.0
-                        .borrow()
-                        .values()
-                        .any(|n| !n.disabled && (n.event.filter != WORKLOOP_FILTER || n.triggered))
-            })
+            .filter(move |(id, q)| !self.events.owners.contains_key(id) && !self.workq_busy(q))
+    }
+
+    pub(super) fn has_workq_watch(&self) -> bool {
+        self.idle_workqs().any(|(_, q)| {
+            q.0.borrow()
+                .values()
+                .any(|n| !n.disabled && (n.event.filter != WORKLOOP_FILTER || n.triggered))
+        })
+    }
+
+    pub(super) fn append_workq_ports(&self, sources: &mut Vec<WaitSource>, deadline: &mut Instant) {
+        // Explicit thread waits take priority. A normal workqueue scan still
+        // checks all registrations, including any beyond the IPC batch limit.
+        for (_, queue) in self.idle_workqs() {
+            queue.append_wait_sources(sources, deadline);
+        }
     }
 
     pub(super) fn return_workq_events(
@@ -346,9 +388,9 @@ impl DarwinProcess {
         data: u64,
         size: u64,
     ) -> Option<(u64, Queue, u32)> {
-        let queues = std::iter::once((0, self.events.workq.clone()))
-            .chain(self.events.workloops.iter().map(|(&id, q)| (id, q.clone())))
-            .filter(|(id, q)| !self.events.owners.contains_key(id) && !self.workq_busy(q))
+        let queues = self
+            .idle_workqs()
+            .map(|(id, q)| (id, q.clone()))
             .collect::<Vec<_>>();
         let mut scan = Scan::default();
         for (_, queue) in &queues {
@@ -614,7 +656,7 @@ impl DarwinProcess {
                 }
                 sleep = sleep.min(remaining);
             }
-            if self.defer_event_wait() {
+            if self.defer_event_wait(&queue, timeout.and_then(|d| started.checked_add(d))) {
                 self.events.pending.insert(tid, (started, timeout));
                 return Ok(None);
             }
@@ -968,6 +1010,50 @@ struct DataBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workq_wait_tracks_enabled_mach_ports_without_consuming_messages() {
+        let mut ipc = Client::default();
+        let queue = Queue::default();
+        let timer = ipc.timer_create();
+        let set = ipc.allocate(3).unwrap();
+        assert_eq!(ipc.member(timer, set, -22), 0);
+        for (id, filter, disabled) in [
+            (0, MACHPORT, true),
+            (1, USER, false),
+            (set, MACHPORT, false),
+        ] {
+            let event = Event {
+                id: id.into(),
+                filter,
+                ..Event::default()
+            };
+            queue.0.borrow_mut().insert(
+                (event.id, filter, None),
+                Registration {
+                    event,
+                    disabled,
+                    ..Registration::default()
+                },
+            );
+        }
+        let recv = ipc.allocate(1).unwrap();
+        let mut sources = vec![WaitSource::Receive(recv); MAX_WAIT_SOURCES - 1];
+        let initial = Instant::now() + Duration::from_millis(50);
+        let mut deadline = initial;
+        queue.append_wait_sources(&mut sources, &mut deadline);
+        assert_eq!(deadline, initial);
+        queue.append_wait_sources(&mut sources, &mut deadline);
+        assert!(deadline < initial);
+        assert_eq!(sources.len(), MAX_WAIT_SOURCES);
+        assert!(matches!(sources.last(), Some(WaitSource::MachPort(name)) if *name == set));
+        assert_eq!(ipc.timer_arm(timer, 0, 0), 0);
+        assert_eq!(
+            ipc.wait_for_sources(sources, 4000),
+            Some(MAX_WAIT_SOURCES - 1)
+        );
+        assert_eq!(ipc.ready_port(set), Ok(timer));
+    }
 
     #[test]
     fn retired_workloop_return_cannot_target_a_reused_id() {

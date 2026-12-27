@@ -60,6 +60,43 @@ string(REPLACE "${pagetable_lookup}" [=[
             code.shr(tmp, int(page_bits));
         }
 ]=] memory_header "${memory_header}")
+# In boundary-only mode an access crosses pages exactly when its starting
+# offset exceeds the last legal offset. Reuse the offset needed by the load
+# or store and avoid generating a separate alignment stub for every access.
+set(a64_alignment [=[
+    EmitDetectMisalignedVAddr(code, ctx, bitsize, abort, vaddr, tmp);
+
+    if (unused_top_bits == 0) {
+]=])
+set(a64_offset [=[
+    code.mov(tmp, vaddr);
+    code.and_(tmp, static_cast<u32>(page_mask));
+    return page + tmp;
+]=])
+string(FIND "${memory_header}" "${a64_alignment}" alignment_offset)
+string(FIND "${memory_header}" "${a64_offset}" offset_lookup)
+if (alignment_offset EQUAL -1 OR offset_lookup EQUAL -1)
+    message(FATAL_ERROR "Update WSM's A64 page boundary check for this Dynarmic version")
+endif()
+string(REPLACE "${a64_alignment}" [=[
+    const bool check_boundary = !ctx.conf.absolute_offset_page_table &&
+        ctx.conf.only_detect_misalignment_via_page_table_on_page_boundary &&
+        bitsize != 8 && (ctx.conf.detect_misaligned_access_via_page_table & bitsize) != 0;
+    if (!check_boundary) {
+        EmitDetectMisalignedVAddr(code, ctx, bitsize, abort, vaddr, tmp);
+    }
+
+    if (unused_top_bits == 0) {
+]=] memory_header "${memory_header}")
+string(REPLACE "${a64_offset}" [=[
+    code.mov(tmp.cvt32(), vaddr.cvt32());
+    code.and_(tmp.cvt32(), static_cast<u32>(page_mask));
+    if (check_boundary) {
+        code.cmp(tmp.cvt32(), static_cast<u32>(page_size - bitsize / 8));
+        code.ja(abort, code.T_NEAR);
+    }
+    return page + tmp;
+]=] memory_header "${memory_header}")
 # WSM uses bit 0 of an aligned page pointer to mark a read-only entry.
 # Reject stores and 128-bit ordered loads, which use a locked write cycle.
 string(REPLACE
@@ -95,11 +132,47 @@ string(REPLACE
     "const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr, !ordered || bitsize != 128);"
     memory_impl "${memory_impl}")
 file(GENERATE OUTPUT "${WSM_DYNARMIC_OVERLAY}/${WSM_DYNARMIC_MEMORY_IMPL}" CONTENT "${memory_impl}")
+
+# Only shared emitters have concurrent readers of the lock-free block map.
+# Private emitters already have the complete block_descriptors table. Keep
+# the static image lookup ahead of this map, including for the interpreter.
+set(WSM_DYNARMIC_EMIT_HEADER "dynarmic/backend/x64/emit_x64.h")
+set(WSM_DYNARMIC_A64_EMIT "${DYNARMIC_ROOT}/src/dynarmic/backend/x64/a64_emit_x64.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${WSM_DYNARMIC_A64_EMIT}")
+file(STRINGS "${WSM_DYNARMIC_A64_EMIT}" shared_assignment REGEX "atomic_patch_sites = conf[.]shared_translations;")
+configure_file(
+    "${DYNARMIC_ROOT}/src/${WSM_DYNARMIC_EMIT_HEADER}"
+    "${WSM_DYNARMIC_OVERLAY}/${WSM_DYNARMIC_EMIT_HEADER}.orig"
+    COPYONLY
+)
+file(READ "${WSM_DYNARMIC_OVERLAY}/${WSM_DYNARMIC_EMIT_HEADER}.orig" emit_header)
+string(FIND "${emit_header}" "    } lf_map;" lf_map_offset)
+if (NOT shared_assignment OR lf_map_offset EQUAL -1)
+    message(FATAL_ERROR "Update WSM's shared block map check for this Dynarmic version")
+endif()
+string(REPLACE "    } lf_map;" [=[    };
+    struct DispatchBlockMap {
+        const EmitX64& owner;
+        LockFreeBlockMap mirror;
+        void Set(u64 k, CodePtr c) {
+            if (owner.atomic_patch_sites) mirror.Set(k, c);
+        }
+        CodePtr Lookup(u64 k) const {
+            if (owner.atomic_patch_sites) return mirror.Lookup(k);
+            if (!k) return nullptr;
+            const auto& blocks = owner.block_descriptors;
+            const auto it = blocks.find(IR::LocationDescriptor{k});
+            return it == blocks.end() ? nullptr : it->second.entrypoint;
+        }
+        void Clear() { if (owner.atomic_patch_sites) mirror.Clear(); }
+        size_t MemoryBytes() const { return mirror.MemoryBytes(); }
+    } lf_map{*this, {}};]=] emit_header "${emit_header}")
+file(GENERATE OUTPUT "${WSM_DYNARMIC_OVERLAY}/${WSM_DYNARMIC_EMIT_HEADER}" CONTENT "${emit_header}")
 target_include_directories(dynarmic BEFORE PRIVATE "${WSM_DYNARMIC_OVERLAY}")
 # Rebuild when the overlay changes even on MSVC installations where Ninja
 # cannot decode the localized /showIncludes output.
-string(SHA256 memory_overlay_hash "${memory_header}${memory_impl}")
-target_compile_definitions(dynarmic PRIVATE "WSM_DYNARMIC_MEMORY_OVERLAY=${memory_overlay_hash}")
+string(SHA256 overlay_hash "${memory_header}${memory_impl}${emit_header}")
+target_compile_definitions(dynarmic PRIVATE "WSM_DYNARMIC_OVERLAY=${overlay_hash}")
 
 add_library(wsm_dynarmic_bridge STATIC
     cpp/wsm_dynarmic.cpp

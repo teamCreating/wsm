@@ -82,6 +82,13 @@ impl Client {
 }
 
 impl Subscriptions {
+    pub(super) fn ready(&self, owner: Id, name: u32) -> bool {
+        // A stale descriptor must resume the read so it can report EBADF.
+        self.watches.get(&name).is_none_or(|w| {
+            w.owner != owner || w.dropped || !w.queue.is_empty()
+        })
+    }
+
     fn update_interest(&self) {
         if let Some(mapping) = &self.interest {
             let mask = self.watches.values().fold(0, |mask, w| mask | w.mask);
@@ -145,7 +152,7 @@ impl Subscriptions {
 
 impl Watch {
     fn read(&mut self, max: u32) -> Kr<Vec<u8>> {
-        // A short read is legal. Keep the encoded JSON below MAX_FRAME and
+        // A short read is legal. Keep the encoded reply below MAX_FRAME and
         // never split an event across two reads.
         let max = (max as usize).min(LIMIT);
         let mut out = Vec::new();
@@ -201,6 +208,7 @@ impl State {
                 fs.owned(t, name)?;
                 fs.watches.remove(&name);
                 fs.update_interest();
+                self.tasks[&t].waiting.notify();
             }
             Request::FsRead(name, max) => {
                 return fs.owned(t, name)?.read(max).map(Reply::FsRecords);
@@ -226,6 +234,7 @@ impl State {
                         w.bytes += record.len();
                         w.queue.push_back(record.clone());
                     }
+                    self.tasks[&w.owner].waiting.notify();
                 }
             }
             _ => return Err(EINVAL),
@@ -243,6 +252,25 @@ mod tests {
         bytes.extend_from_slice(&sender.pid().to_le_bytes());
         bytes.extend_from_slice(&[2, 0, 3, 0, b'/', b'a', 0, 0x3f, 0xb3]);
         bytes
+    }
+
+    #[test]
+    fn subscription_wait_observes_accepted_records_without_draining() {
+        let k = Arc::new(Kernel::default());
+        let mut sender = Client::local(k.clone());
+        let mut receiver = Client::local(k);
+        let id = receiver.fs_watch(vec![0, 1], 1).unwrap();
+        let source = WaitSource::FsEvents(id);
+        receiver.fs_filter(id, vec![7]).unwrap();
+        let event = record(&sender, 1);
+        sender.fs_notify(1, 7, event.clone()).unwrap();
+        assert_eq!(receiver.wait_for_sources(vec![source], 0), None);
+        sender.fs_notify(1, 8, event.clone()).unwrap();
+        assert_eq!(receiver.wait_for_sources(vec![source], 0), Some(0));
+        assert_eq!(receiver.fs_read(id, 2048).unwrap(), event);
+        assert_eq!(receiver.wait_for_sources(vec![source], 0), None);
+        receiver.fs_unwatch(id).unwrap();
+        assert_eq!(receiver.wait_for_sources(vec![source], 0), Some(0));
     }
 
     #[test]

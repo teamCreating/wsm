@@ -199,6 +199,13 @@ extern "C" {
 
 WsmDynarmicJit* wsm_dynarmic_create(const WsmDynarmicConfig* config) {
     if (!config) return nullptr;
+    // This direct-mapped table is only a dispatch accelerator. A miss
+    // still looks up the complete block map. Keep the eagerly zeroed
+    // footprint to 512 KiB per worker, including short-lived daemons.
+    static const bool dispatch_configured = [] {
+        Dynarmic::A64::Jit::SetFastDispatchEntries(32768);
+        return true;
+    }();
     auto wrapper = std::make_unique<WsmDynarmicJit>();
     wrapper->monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
     wrapper->callbacks = std::make_unique<BridgeCallbacks>(*config);

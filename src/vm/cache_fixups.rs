@@ -6,7 +6,12 @@ use wsm_fwprep::error::FwprepError;
 use super::{AlignedPage16K, GUEST_PAGE_SIZE, MappedFile};
 use crate::dynarmic::GuestPointerKeys;
 
-type FixedPage = Result<Option<Arc<AlignedPage16K>>, FwprepError>;
+type FixedPage = Result<Option<Arc<AlignedPage16K>>, Box<FwprepError>>;
+// Most workers touch only a fraction of the dyld data mappings. Allocate
+// the result slots one MiB of guest address space at a time, and keep the
+// uncommon error payload out of every slot.
+const PAGES_PER_GROUP: usize = 64;
+type PageGroup = Box<[OnceLock<FixedPage>]>;
 
 /// Per-address-space overlays for original arm64e slide chains. This backing is
 /// immutable after publication and kept alive across COW and remapping.
@@ -16,7 +21,8 @@ pub(crate) struct CacheFixups {
     mapping_file_offset: usize,
     slide: Arm64eSlide,
     prepared: bool,
-    pages: Box<[OnceLock<FixedPage>]>,
+    page_count: usize,
+    groups: Box<[OnceLock<PageGroup>]>,
 }
 
 impl CacheFixups {
@@ -33,7 +39,10 @@ impl CacheFixups {
             mapping_file_offset: mapping.file_offset as usize,
             slide,
             prepared,
-            pages: (0..count).map(|_| OnceLock::new()).collect(),
+            page_count: count,
+            groups: (0..count.div_ceil(PAGES_PER_GROUP))
+                .map(|_| OnceLock::new())
+                .collect(),
         }
     }
 
@@ -44,11 +53,14 @@ impl CacheFixups {
         keys: &GuestPointerKeys,
     ) -> Result<Option<&Arc<AlignedPage16K>>, &FwprepError> {
         let relative = (address - self.mapping_base) as usize;
-        let Some(page) = self.pages.get(relative / GUEST_PAGE_SIZE as usize) else {
+        let index = relative / GUEST_PAGE_SIZE as usize;
+        if index >= self.page_count {
             return Ok(None);
-        };
-        page.get_or_init(|| {
-            let result = self.relocate_page(address, relative, backing, keys);
+        }
+        let group = self.groups[index / PAGES_PER_GROUP]
+            .get_or_init(|| (0..PAGES_PER_GROUP).map(|_| OnceLock::new()).collect());
+        group[index % PAGES_PER_GROUP].get_or_init(|| {
+            let result = self.relocate_page(address, relative, backing, keys).map_err(Box::new);
             if let Err(error) = &result {
                 eprintln!("dyld cache page {address:#x}: {error}");
             }
@@ -56,6 +68,7 @@ impl CacheFixups {
         })
         .as_ref()
         .map(Option::as_ref)
+        .map_err(Box::as_ref)
     }
 
     fn relocate_page(
@@ -64,7 +77,7 @@ impl CacheFixups {
         relative: usize,
         backing: &MappedFile,
         keys: &GuestPointerKeys,
-    ) -> FixedPage {
+    ) -> Result<Option<Arc<AlignedPage16K>>, FwprepError> {
         let file_offset = self.mapping_file_offset + relative;
         let slide_page = relative / self.slide.page_size;
         let page_size = GUEST_PAGE_SIZE as usize;

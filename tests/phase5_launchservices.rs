@@ -72,7 +72,6 @@ fn launchservices_database_dump() {
         session
             .configure(&mut cmd)
             .env("WSM_DATA_DIR", data.path())
-            .env_remove("WSM_GRAPHICS_PROBE")
             .env("WSM_LAUNCHSERVICES_PROBE", "1")
             .env_remove("WSM_REIMS_DLL")
             .args(["run", "--runtime"])

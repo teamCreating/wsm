@@ -240,12 +240,17 @@ impl DarwinProcess {
         };
         // A user message may have the very same ID as a kernel RPC. Only
         // dispatch requests addressed to a live kernel send right here.
+        let mut send_source = None;
         if options & 1 != 0 && send_size >= 24 {
             let mut header = [0; 24];
             if !self.vm.guest_read_bytes(send, &mut header) {
                 return MACH_SEND_INVALID_DATA as u32;
             }
             let port = word(&header, 8);
+            send_source = Some(crate::ipc::WaitSource::Send {
+                name: port,
+                disposition: header[0],
+            });
             let id = word(&header, 20);
             if matches!(
                 port,
@@ -303,6 +308,8 @@ impl DarwinProcess {
                 if timeout_flag == 0x100 {
                     self.ctx.x[1] &= !1;
                     self.retry_on_source(crate::ipc::WaitSource::Receive(recv_name), deadline);
+                } else if let Some(source) = send_source {
+                    self.retry_on_source(source, deadline);
                 } else {
                     self.yield_wait();
                 }

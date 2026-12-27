@@ -58,6 +58,13 @@ impl Message {
     }
 }
 impl Port {
+    // Ordinary messages, kernel notifications and timers all publish
+    // readiness here, including notifications produced during teardown.
+    pub(super) fn enqueue(&mut self, message: Message) {
+        self.queue.push_back(message);
+        self.watchers.notify();
+    }
+
     pub(super) fn full(&self) -> bool {
         self.queue.len() >= self.limit.unwrap_or(5) as usize
     }
@@ -72,7 +79,7 @@ impl State {
             put(&mut bytes, 0, 18 << 8);
             put(&mut bytes, 4, 24);
             put(&mut bytes, 20, 71);
-            port.queue.push_back(Message {
+            port.enqueue(Message {
                 sender_pid: 0,
                 credentials: Credentials::default(),
                 packet: Packet {
@@ -85,18 +92,43 @@ impl State {
             });
         }
     }
-    pub(super) fn discard_replies(&mut self, msg: &Message) {
+    pub(super) fn discard_transfers(&mut self, msg: &Message) {
         for (_, right) in &msg.transfers {
             if right.kind == 18 {
                 self.abandoned_reply(right.id);
+            } else if right.kind == 17 && let Some(port) = self.ports.get_mut(&right.id) {
+                port.queued_sends -= 1;
             }
+        }
+    }
+
+    pub(super) fn has_senders(&self, id: Id) -> bool {
+        self.ports[&id].queued_sends != 0 || self.tasks.values().any(|task| {
+            task.stashed().any(|&held| held == id)
+                || task.space.port_name(id).is_some_and(|name| {
+                    matches!(task.space.names[&name], Right::Port { sends: 1.., .. })
+                })
+        })
+    }
+
+    pub(super) fn notify_if_last_sender(&mut self, id: Id) {
+        let Some(&(target, sync)) = self.no_senders.get(&id) else { return };
+        let count = self.ports[&id].make_send_count;
+        if count < sync || self.has_senders(id) {
+            return;
+        }
+        self.no_senders.remove(&id);
+        let seq = self.serial();
+        if let Some(port) = self.ports.get_mut(&target) {
+            port.enqueue(Message::name_notification(seq, count, 70));
         }
     }
 
     pub(super) fn notify_no_senders(&mut self) {
         let mut due = BTreeSet::new();
         for (&id, &(_, sync)) in &self.no_senders {
-            if self.ports[&id].make_send_count >= sync {
+            let port = &self.ports[&id];
+            if port.make_send_count >= sync && port.queued_sends == 0 {
                 due.insert(id);
             }
         }
@@ -119,31 +151,19 @@ impl State {
                 return;
             }
         }
-        for msg in self.ports.values().flat_map(|p| &p.queue) {
-            for (_, right) in &msg.transfers {
-                if right.kind == 17 {
-                    due.remove(&right.id);
-                }
-            }
-            if due.is_empty() {
-                return;
-            }
-        }
         for id in due {
             let (target, _) = self.no_senders.remove(&id).unwrap();
             let count = self.ports[&id].make_send_count;
             let seq = self.serial();
             if let Some(port) = self.ports.get_mut(&target) {
-                port.queue
-                    .push_back(Message::name_notification(seq, count, 70));
+                port.enqueue(Message::name_notification(seq, count, 70));
             }
         }
     }
     pub(super) fn send_possible(&mut self, target: Id, name: u32) {
         let seq = self.serial();
         if let Some(dest) = self.ports.get_mut(&target) {
-            dest.queue
-                .push_back(Message::name_notification(seq, name, 66));
+            dest.enqueue(Message::name_notification(seq, name, 66));
         }
     }
 
@@ -151,6 +171,7 @@ impl State {
         if self.ports[&id].full() {
             return;
         }
+        self.ports[&id].watchers.notify();
         let mut notices = Vec::new();
         for task in self.tasks.values_mut() {
             let s = &mut task.space;
@@ -170,6 +191,15 @@ impl State {
     }
 
     pub(super) fn ready(&self, t: Id, n: u32) -> Kr<Option<(u32, Id)>> {
+        self.ready_tracking(t, n, |_| {})
+    }
+
+    pub(super) fn ready_tracking(
+        &self,
+        t: Id,
+        n: u32,
+        mut observe: impl FnMut(Id),
+    ) -> Kr<Option<(u32, Id)>> {
         let task = self.tasks.get(&t).ok_or(BAD_RECEIVER)?;
         let names = &task.space.names;
         match names.get(&n) {
@@ -188,6 +218,7 @@ impl State {
                     if !sets.contains(&n) {
                         return None;
                     }
+                    observe(*object);
                     Some((member, *object, self.ports[object].queue.front()?.sequence))
                 })
                 .min_by_key(|x| x.2)
@@ -196,7 +227,10 @@ impl State {
                 receive: true,
                 object,
                 ..
-            }) => Ok((!self.ports[object].queue.is_empty()).then_some((n, *object))),
+            }) => {
+                observe(*object);
+                Ok((!self.ports[object].queue.is_empty()).then_some((n, *object)))
+            }
             _ => Err(BAD_RECEIVER),
         }
     }
@@ -315,14 +349,22 @@ impl Kernel {
                 state = self.wait(state, until);
                 continue;
             }
+            // A send right moved or made for the reply or body stays live
+            // in the queued transfers. Only a consumed destination or voucher
+            // can drop the last send or reach a no-senders sync count here.
+            let mut moved_voucher = None;
             // Consume the voucher's send disposition transactionally. WSM
             // currently carries no voucher attributes into the receiver.
             if voucher != 0 {
-                rights
+                let right = rights
                     .take(original, voucher, voucher_disp, false)
                     .map_err(|_| 0x10000005u32)?;
+                moved_voucher = (voucher_disp == 17).then_some(right.id);
                 put(b, 16, 0);
             }
+            // A moved receive right or semaphore send can invalidate another
+            // wait in the sender. Kernel-owned semaphores cannot be destinations.
+            let mut sender_changed = moved_voucher.is_some() || remote == 17;
             let mut transfers = Vec::new();
             let mut made_sends = Vec::new();
             if remote == 20 {
@@ -336,6 +378,7 @@ impl Kernel {
                 if local == 20 {
                     made_sends.push(right.id);
                 }
+                sender_changed |= local == 17;
                 new_bits |= right.kind as u32;
                 transfers.push((TransferSlot::Inline(8), right));
             }
@@ -346,6 +389,7 @@ impl Kernel {
                     continue;
                 }
                 let user_disposition = b[off + 10] as u32;
+                sender_changed |= user_disposition == 16;
                 // Even null and dead names must carry a receive disposition.
                 b[off + 10] = match user_disposition {
                     16..=18 => user_disposition as u8,
@@ -355,9 +399,10 @@ impl Kernel {
                 };
                 let mut stage = |slot, source| -> Kr<()> {
                     if source != 0 && source != u32::MAX {
-                    let right = rights
-                        .take(original, source, user_disposition, true)
+                        let right = rights
+                            .take(original, source, user_disposition, true)
                             .map_err(|_| SEND_INVALID_RIGHT)?;
+                        sender_changed |= user_disposition == 17;
                         if user_disposition == 20 {
                             made_sends.push(right.id);
                         }
@@ -410,11 +455,23 @@ impl Kernel {
                 let port = state.ports.get_mut(&id).unwrap();
                 port.make_send_count = port.make_send_count.wrapping_add(1);
             }
+            for (_, right) in &msg.transfers {
+                if right.kind == 17 && let Some(port) = state.ports.get_mut(&right.id) {
+                    port.queued_sends += 1;
+                }
+            }
             rights.commit(state.space(t));
-            state.ports.get_mut(&dest.id).unwrap().queue.push_back(msg);
-            state.notify_no_senders();
-            if voucher_disp == 17 {
+            state.ports.get_mut(&dest.id).unwrap().enqueue(msg);
+            if matches!(remote, 17 | 20) {
+                state.notify_if_last_sender(dest.id);
+            }
+            if let Some(id) = moved_voucher {
+                state.notify_if_last_sender(id);
                 state.collect_fileports();
+            }
+            if sender_changed {
+                state.tasks[&t].waiting.notify();
+                self.changed.notify_all();
             }
             return Ok(0);
         }
@@ -430,6 +487,7 @@ impl Kernel {
         options: u32,
     ) -> Kr<Reply> {
         let until = deadline(timeout);
+        let mut waiter = (timeout != Some(0)).then(SourceWait::default);
         let (member, id) = loop {
             if state
                 .tasks
@@ -443,13 +501,17 @@ impl Kernel {
             {
                 return Ok(request);
             }
-            if let Some(found) = state.ready(t, n)? {
+            let ready = match &mut waiter {
+                Some(w) => state.ready_tracking(t, n, |id| w.ports.push(id)),
+                None => state.ready(t, n),
+            };
+            if let Some(found) = ready? {
                 break found;
             }
             if until.is_some_and(|d| Instant::now() >= d) {
                 return Err(0x10004003);
             }
-            state = self.wait(state, until)
+            state = self.wait_on_ports(state, t, waiter.as_mut().unwrap(), until);
         };
         let port = state.ports.get_mut(&id).unwrap();
         let q = &mut port.queue;
@@ -472,7 +534,7 @@ impl Kernel {
             self.changed.notify_all();
         }
         if too_large {
-            state.discard_replies(&msg);
+            state.discard_transfers(&msg);
             state.kill(msg.receivers());
             state.notify_no_senders();
             state.collect_fileports();
@@ -501,6 +563,8 @@ impl Kernel {
             let name = if let Some(p) = state.ports.get_mut(&right.id) {
                 if right.kind == 16 {
                     p.transit = None
+                } else if right.kind == 17 {
+                    p.queued_sends -= 1;
                 }
                 let task = state.tasks.get_mut(&t).unwrap();
                 let name = task.space.grant(right);
@@ -528,6 +592,205 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn send_header(client: &mut Client, bits: u32, dest: u32, reply: u32, voucher: u32) {
+        let packet = Packet {
+            bytes: [bits, 24, dest, reply, voucher, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(client.value(Request::Send(packet, Some(0), false)), Ok(0));
+    }
+
+    #[test]
+    fn no_senders_fires_for_consumed_destinations_and_vouchers() {
+        for bits in [17, 20, 19 | (17 << 16)] {
+            let mut client = Client::default();
+            let watched = client.allocate(1).unwrap();
+            let target = client.allocate(1).unwrap();
+            if bits != 20 {
+                assert_eq!(client.insert(watched, watched, 20), 0);
+            }
+            assert_eq!(client.notify_no_senders(watched, target, 21, 1), Ok(0));
+            assert_eq!(client.ready_port(target), Ok(0));
+            if bits > 255 {
+                let dest = client.allocate(1).unwrap();
+                assert_eq!(client.insert(dest, dest, 20), 0);
+                send_header(&mut client, bits, dest, 0, watched);
+            } else {
+                send_header(&mut client, bits, watched, 0, 0);
+            }
+            let Reply::Message(packet, _) = client.call(Request::Receive(target, 128, Some(0), 0))
+            else {
+                panic!("missing no-senders notification");
+            };
+            assert_eq!(word(&packet.bytes, 20), 70);
+            assert_eq!(word(&packet.bytes, 32), 1);
+        }
+    }
+
+    #[test]
+    fn port_death_retires_coalesced_and_all_send_once_names() {
+        let mut state = State::default();
+        let id = state.port(Port::default());
+        let other = state.port(Port::default());
+        state.tasks.insert(1, Task::default());
+        let space = state.space(1);
+        space.next = 0x1003;
+        let first = space.grant(Transfer { id, kind: 18 });
+        let send = space.grant(Transfer { id, kind: 17 });
+        let second = space.grant(Transfer { id, kind: 18 });
+        let keep = space.grant(Transfer { id: other, kind: 17 });
+        assert_eq!(space.grant(Transfer { id, kind: 17 }), send);
+        assert_eq!(space.object_names(id).collect::<Vec<_>>(), [first, send, second]);
+        state.kill([id]);
+        let space = state.space(1);
+        assert_eq!(space.first_object_name(id), None);
+        assert_eq!(space.port_name(other), Some(keep));
+        for (name, count) in [(first, 1), (second, 1), (send, 2)] {
+            assert_eq!(space.get(name).unwrap().counts()[4], count);
+        }
+    }
+
+    #[test]
+    fn queued_reply_holds_the_last_send_until_discarded() {
+        let mut client = Client::default();
+        let watched = client.allocate(1).unwrap();
+        let target = client.allocate(1).unwrap();
+        let dest = client.allocate(1).unwrap();
+        assert_eq!(client.insert(dest, dest, 20), 0);
+        assert_eq!(client.insert(watched, watched, 20), 0);
+        assert_eq!(client.notify_no_senders(watched, target, 21, 1), Ok(0));
+        send_header(&mut client, 19 | (17 << 8), dest, watched, 0);
+        assert_eq!(client.ready_port(target), Ok(0));
+        assert_eq!(client.destroy(dest), 0);
+        assert_eq!(client.ready_port(target), Ok(target));
+    }
+
+    #[test]
+    fn queued_copy_and_received_right_each_hold_the_last_sender() {
+        let mut client = Client::default();
+        let watched = client.allocate(1).unwrap();
+        let target = client.allocate(1).unwrap();
+        let dest = client.allocate(1).unwrap();
+        assert_eq!(client.insert(watched, watched, 20), 0);
+        assert_eq!(client.notify_no_senders(watched, target, 21, 1), Ok(0));
+        send_header(&mut client, 20 | (19 << 8), dest, watched, 0);
+        assert_eq!(client.deallocate(watched), 0);
+        assert_eq!(client.status(watched).unwrap()[6], 1);
+        assert_eq!(client.ready_port(target), Ok(0));
+        let Reply::Message(packet, _) = client.call(Request::Receive(dest, 128, Some(0), 0))
+        else {
+            panic!("missing queued message");
+        };
+        assert_eq!(word(&packet.bytes, 8), watched);
+        assert_eq!(client.value(Request::FinishReceive(true)), Ok(0));
+        assert_eq!(client.ready_port(target), Ok(0));
+        assert_eq!(client.deallocate(watched), 0);
+        assert_eq!(client.status(watched).unwrap()[6], 0);
+        assert_eq!(client.ready_port(target), Ok(target));
+    }
+
+    #[test]
+    fn send_wait_observes_capacity_and_right_loss_without_sending() {
+        let mut client = Client::default();
+        let name = client.allocate(1).unwrap();
+        assert_eq!(client.insert(name, name, 20), 0);
+        assert_eq!(client.set_qlimit(name, 1), 0);
+        let source = WaitSource::Send { name, disposition: 17 };
+        send_header(&mut client, 19, name, 0, 0);
+        assert_eq!(client.wait_for_sources(vec![source], 0), None);
+        assert_eq!(client.set_qlimit(name, 2), 0);
+        assert_eq!(client.wait_for_sources(vec![source], 0), Some(0));
+        assert_eq!(client.set_qlimit(name, 1), 0);
+        assert!(matches!(client.call(Request::Receive(name, 128, Some(0), 0)), Reply::Message(..)));
+        assert_eq!(client.wait_for_sources(vec![source], 0), Some(0));
+        assert_eq!(client.refs(name, 0), Ok(1));
+        send_header(&mut client, 19, name, 0, 0);
+        assert_eq!(client.deallocate(name), 0);
+        assert_eq!(client.wait_for_sources(vec![source], 0), Some(0));
+        let make = WaitSource::Send { name, disposition: 20 };
+        assert_eq!(client.wait_for_sources(vec![make], 0), None);
+        assert_eq!(client.destroy(name), 0);
+        assert_eq!(client.wait_for_sources(vec![make], 0), Some(0));
+    }
+
+    #[test]
+    fn process_waits_distinguish_exec_from_exit() {
+        let kernel = Arc::new(Kernel::default());
+        let mut observer = Client::local(kernel.clone());
+        let mut worker = Client::local(kernel);
+        let pid = worker.pid();
+        let generation = observer.process_generation(pid).unwrap();
+        let exit = WaitSource::Process { pid, exec: None, exit: true };
+        let exec = WaitSource::Process { pid, exec: Some(generation), exit: false };
+        assert_eq!(observer.wait_for_sources(vec![exit, exec], 0), None);
+        worker.stage_ports(None, PortActions::default()).unwrap();
+        assert_eq!(observer.wait_for_sources(vec![exit, exec], 0), Some(1));
+        drop(worker);
+        assert_eq!(observer.wait_for_sources(vec![exec, exit], 0), Some(1));
+    }
+
+    #[test]
+    fn source_wait_tracks_empty_member_queues_by_object() {
+        let mut client = Client::default();
+        let set = client.allocate(3).unwrap();
+        let first = client.allocate(1).unwrap();
+        let second = client.allocate(1).unwrap();
+        let other = client.allocate(1).unwrap();
+        for name in [first, second] {
+            assert_eq!(client.member(name, set, -22), 0);
+        }
+        {
+            let Service::Local(kernel, task) = &client.service else {
+                unreachable!();
+            };
+            let state = kernel.state.lock().unwrap();
+            let mut ports = Vec::new();
+            assert_eq!(
+                state.ready_tracking(*task, set, |id| ports.push(id)),
+                Ok(None)
+            );
+            let names = &state.tasks[task].space.names;
+            assert_eq!(
+                ports,
+                [first, second].map(|n| names[&n].receiver().unwrap())
+            );
+            assert!(!ports.contains(&names[&other].receiver().unwrap()));
+        }
+        send_header(&mut client, 20, second, 0, 0);
+        assert_eq!(
+            client.wait_for_sources(vec![WaitSource::MachPort(set)], 0),
+            Some(0)
+        );
+        assert_eq!(client.ready_port(set), Ok(second));
+    }
+
+    #[test]
+    #[ignore = "wall-clock check for short Mach waits on an idle Windows host"]
+    fn short_source_waits_respect_the_scheduler_deadline() {
+        let mut client = Client::default();
+        let receiver = client.allocate(1).unwrap();
+        for micros in [1000, 4000] {
+            let requested = Duration::from_micros(micros.into());
+            let mut samples = [Duration::ZERO; 31];
+            for sample in &mut samples {
+                let start = Instant::now();
+                assert_eq!(
+                    client.wait_for_sources(vec![WaitSource::Receive(receiver)], micros),
+                    None
+                );
+                *sample = start.elapsed();
+                assert!(*sample >= requested);
+            }
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            eprintln!("Mach wait {requested:?}: median {median:?}");
+            assert!(median < requested + Duration::from_millis(3));
+        }
+    }
 
     #[test]
     fn waiting_for_multiple_sources_leaves_the_signaled_source_available() {

@@ -66,17 +66,37 @@ fn im4p_devicetree_registry_and_data_init() {
     // Data volume initialization
     let data_dir = tmp.path().join("Data");
     let rep = init_data_volume(&data_dir, "j313ap").unwrap();
-    assert!(rep.disabled_services >= 5);
-    let overrides_val = Value::from_file(
-        data_dir.join("private/var/db/launchd.db/com.apple.launchd/overrides.plist"),
-    )
-    .expect("valid overrides.plist");
-    assert!(
-        overrides_val
-            .as_dictionary()
-            .unwrap()
-            .contains_key("com.apple.biometrickitd")
-    );
+    assert_eq!(rep.disabled_services, 0);
+    let launchd_db = data_dir.join("private/var/db/launchd.db/com.apple.launchd");
+    for name in ["overrides.plist", "disabled.plist"] {
+        let plist = Value::from_file(launchd_db.join(name)).unwrap();
+        assert!(plist.as_dictionary().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn reinitializing_data_preserves_guest_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    init_data_volume(data, "j313ap").unwrap();
+    let launchd_db = data.join("private/var/db/launchd.db/com.apple.launchd");
+    let overrides = launchd_db.join("overrides.plist");
+    let disabled = launchd_db.join("disabled.plist");
+    let display = data.join("Library/Preferences/com.apple.windowserver.plist");
+    let mut settings = Dictionary::new();
+    settings.insert("Disabled".into(), Value::Boolean(false));
+    let mut overrides_dict = Dictionary::new();
+    overrides_dict.insert("com.apple.powerd".into(), Value::Dictionary(settings));
+    plist::to_file_binary(&overrides, &Value::Dictionary(overrides_dict)).unwrap();
+    let mut disabled_dict = Dictionary::new();
+    disabled_dict.insert("org.example.worker".into(), Value::Boolean(true));
+    plist::to_file_binary(&disabled, &Value::Dictionary(disabled_dict)).unwrap();
+    let paths = [&overrides, &disabled, &display];
+    let before = paths.map(|path| fs::read(path).unwrap());
+
+    let report = init_data_volume(data, "another-board").unwrap();
+    assert_eq!(report.disabled_services, 0);
+    assert_eq!(paths.map(|path| fs::read(path).unwrap()), before);
 }
 
 #[test]
