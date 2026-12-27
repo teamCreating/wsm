@@ -1,9 +1,12 @@
 /// Provision one disposable record in the same binary plist format consumed
 /// by the Local node. Only the test runner knows the random plaintext.
 pub fn local_user(data: &tempfile::TempDir, runtime: impl AsRef<std::path::Path>) -> String {
+    local_user_at(data.path(), runtime)
+}
+
+pub fn local_user_at(data: &std::path::Path, runtime: impl AsRef<std::path::Path>) -> String {
     // Boot deliberately leaves populated nodes alone. Preserve all firmware
     // users and groups before adding the fixture, including staff and wheel.
-    let data = data.path();
     let template = runtime
         .as_ref()
         .join("rootfs/System/Library/DirectoryServices/DefaultLocalDB/Default");

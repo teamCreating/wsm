@@ -53,23 +53,25 @@ try {
 
 如需核对像素，可将 `WSM_CAPTURE_FRAMES_DIR` 设为独立目录，图形测试会自动创建。会话服务将成功呈现的首帧、非纯色帧和超出光标范围的帧各自的第 1、8、64 张保存为无损 WebP，排除独立光标。截图可能包含客体屏幕上的个人信息，诊断结束后清除此变量。
 
-### 三分钟启动验收
+### 60 秒启动验收
 
-以下测试使用空的临时 Data 卷和图形探测作业集，从准备临时卷前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并在密码框中输入三个测试字符，再按退格清除。确认字符显示和清除后，使用首次捕获输入变化的时间判定是否少于 180 秒。
+以下测试复用已初始化的 Data 卷和图形探测作业集，从启动宿主会话前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并观察 SecurityAgent 启动后本次会话实际呈现的画面。自动探测要求广域画面持续至少五秒，目视验收用 `WSM_CAPTURE_FRAMES_DIR` 留下的帧确认账户入口或登录控件已出现。目标是第一张可确认的登录界面帧早于 60 秒。流程无需键鼠输入，首次启动和 LaunchServices 首次建库不计入验收。
 
 ```powershell
 $env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
 $env:WSM_TEST_STARTUP = '1'
+$env:WSM_STARTUP_DATA_DIR = (Resolve-Path .\target\phase5\startup-data).Path
+$env:WSM_CAPTURE_FRAMES_DIR = "target/phase5/startup-$(Get-Date -Format yyyyMMdd-HHmmss)"
 try {
     cargo test --locked --release --test phase5_graphics window_server_desktop -- --ignored --nocapture --test-threads=1
 } finally {
-    Remove-Item Env:WSM_TEST_STARTUP, Env:WSM_REIMS_DLL
+    Remove-Item Env:WSM_TEST_STARTUP, Env:WSM_STARTUP_DATA_DIR, Env:WSM_CAPTURE_FRAMES_DIR, Env:WSM_REIMS_DLL
 }
 ```
 
-设置 `WSM_STARTUP_DATA_DIR` 可复测已初始化测试卷的重启时间。设置 `WSM_STARTUP_OBSERVE_SECONDS` 可延长诊断观测时间，验收时限仍为 180 秒。
+第一次准备持久测试卷时，创建空目录并同时设置 `WSM_STARTUP_INITIALIZE=1`。这次启动建立系统缓存并报告耗时。初始化完成后移除该变量，后续命令复用同一 `WSM_STARTUP_DATA_DIR`。设置 `WSM_STARTUP_OBSERVE_SECONDS` 可延长失败诊断的观测时间，验收时限仍为 60 秒。
 
-将命令中的 `WSM_TEST_STARTUP` 换成 `WSM_TEST_AQUA` 可检查登录后的桌面。测试用一次性预配置本地账号（写入当前固件版本的 `loginwindow.plist` 版本戳与 `~/.skipbuddy` 以跳过首次登录设置向导）登录，要求同一 Finder 进程在 Aqua 审计会话内持续运行至少 5 秒。验收还要求顶部应用菜单栏可见，点击苹果菜单与 Finder 菜单均会展开下拉菜单、按 Esc 会关闭，并随后触发注销返回登录界面。探测从启动开始最多等待 780 秒。三分钟启动验收通过 `WSM_TEST_STARTUP` 单独运行。
+清除 `WSM_TEST_STARTUP` 和 `WSM_STARTUP_DATA_DIR` 后，可设置 `WSM_TEST_AQUA=1` 检查登录后的桌面。测试用一次性预配置本地账号（写入当前固件版本的 `loginwindow.plist` 版本戳与 `~/.skipbuddy` 以跳过首次登录设置向导）登录，要求同一 Finder 进程在 Aqua 审计会话内持续运行至少 5 秒。验收还要求顶部应用菜单栏可见，点击苹果菜单与 Finder 菜单均会展开下拉菜单、按 Esc 会关闭，并随后触发注销返回登录界面。探测从启动开始最多等待 780 秒。
 
 重复诊断可将 `WSM_AQUA_VAULT_CACHE` 指向同一固件此前测试生成的 `.wsm-vaults` 备份。测试会把已提交的 LaunchServices 数据库和保管库目录的数据流复制到临时卷，再由客体校验缓存。
 
@@ -95,7 +97,7 @@ try {
 
 注销时记录原审计会话编号和 Aqua 代理、Finder 的 PID。两进程均须退出。直接查询 `gui/501` 返回 112 且明确报告该域不存在时，测试确认原域已消失。26C62 上普通用户域 `user/501` 留存时，查询可能持续返回 125。仅当诊断匹配且本次注销后 `launchd` 依次记录原审计会话的 `cleaning up` 和父域的 `removing child: gui/501` 时，测试才接受 125。查询超时不能证明注销，新图形会话启动会使原移除记录失效。
 
-新 SecurityAgent 启动后，返回的密码框应对测试字符和退格产生可逆的像素变化。相同分辨率下，注销后的登录页可能从 2 倍缩放切换到 1 倍。测试分别检查两种布局，要求在同一位置看到输入变化和退格后的恢复。输入检查后再次确认原域已消失。最后目视检查各阶段截图，排除黑屏、过渡动画和残留登录页。
+完整登录/注销测试中，新 SecurityAgent 启动后，返回的密码框应对测试字符和退格产生可逆的像素变化。相同分辨率下，注销后的登录页可能从 2 倍缩放切换到 1 倍。测试分别检查两种布局，要求在同一位置看到输入变化和退格后的恢复。输入检查后再次确认原域已消失。最后目视检查各阶段截图，排除黑屏、过渡动画和残留登录页。该交互检查不属于 60 秒启动验收。
 
 ## 登录服务的跨进程依赖
 

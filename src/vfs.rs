@@ -251,6 +251,7 @@ pub struct GuestStat {
     pub uid: u32,
     pub gid: u32,
     pub size: u64,
+    pub birth_time: Option<std::time::SystemTime>,
     pub bsd_flags: u32,
     pub symlink_target: Option<String>,
 }
@@ -914,6 +915,7 @@ impl GuestVfs {
                 uid: 0,
                 gid: 0,
                 size: 0,
+                birth_time: None,
                 bsd_flags: 0,
                 symlink_target: None,
             });
@@ -943,6 +945,7 @@ impl GuestVfs {
                 uid: 0,
                 gid: 0,
                 size: 0,
+                birth_time: None,
                 bsd_flags: 0,
                 symlink_target: None,
             });
@@ -960,6 +963,7 @@ impl GuestVfs {
                 uid: 0,
                 gid: 0,
                 size: 0,
+                birth_time: None,
                 bsd_flags: 0,
                 symlink_target: None,
             });
@@ -1017,6 +1021,7 @@ impl GuestVfs {
                 uid,
                 gid,
                 size: target.as_ref().map_or(md.len(), |s| s.len() as u64),
+                birth_time: md.created().ok(),
                 bsd_flags,
                 symlink_target: target,
             });
@@ -1053,6 +1058,7 @@ impl GuestVfs {
                 uid: entry.uid,
                 gid: entry.gid,
                 size: entry.size,
+                birth_time: None,
                 bsd_flags: entry.bsd_flags as u32,
                 symlink_target: if entry.is_symlink() {
                     Some(entry.symlink_target.clone())
@@ -1095,6 +1101,7 @@ impl GuestVfs {
                 uid: 0,
                 gid: 0,
                 size: md.len(),
+                birth_time: None,
                 bsd_flags: 0,
                 symlink_target: None,
             });

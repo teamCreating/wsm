@@ -786,6 +786,7 @@ impl DarwinProcess {
 
         match num {
             35 => self.sys_vault_flags(a0 as i32, a1 as u32),
+            284 => self.sys_access_extended(a0, a1 as usize, a2),
             59 | 244 => self.sys_spawn(num, [a0, a1, a2, a3, a4]),
             7 | 400 => self.sys_wait4(a0 as i32, a1, a2 as u32, a3),
             // exit(status)
@@ -1183,7 +1184,8 @@ impl DarwinProcess {
                     self.set_bsd_err(EFAULT)
                 }
             }
-            234 | 235 | 240 => self.set_bsd_err(ENOATTR),
+            234 | 235 => self.set_bsd_err(ENOATTR),
+            240 | 241 => self.sys_listxattr(num == 241, a0, a3 as u32),
             // removexattr: no guest extended attributes exist on the overlay.
             // Never interpret a guest attribute name as an NTFS stream name.
             238 => {
@@ -2017,6 +2019,7 @@ impl DarwinProcess {
                     uid: 0,
                     gid: 0,
                     size: 0,
+                    birth_time: None,
                     bsd_flags: 0,
                     symlink_target: None,
                 },
@@ -2587,13 +2590,28 @@ fn encode_stat64(st: &GuestStat, real_dev: bool) -> [u8; 144] {
     b[16..20].copy_from_slice(&st.uid.to_le_bytes()); // st_uid
     b[20..24].copy_from_slice(&st.gid.to_le_bytes()); // st_gid
     b[24..28].copy_from_slice(&0u32.to_le_bytes()); // st_rdev
-    // timestamps (atimespec, mtimespec, ctimespec, birthtimespec): 32..96
+    b[80..96].copy_from_slice(&encode_birth_time(st));
     b[96..104].copy_from_slice(&st.size.to_le_bytes()); // st_size
     let blocks = st.size.div_ceil(512);
     b[104..112].copy_from_slice(&blocks.to_le_bytes()); // st_blocks
     b[112..116].copy_from_slice(&(GUEST_PAGE_SIZE as u32).to_le_bytes()); // st_blksize
     b[116..120].copy_from_slice(&st.bsd_flags.to_le_bytes()); // st_flags
     b
+}
+
+fn encode_birth_time(st: &GuestStat) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    if let Some(time) = st.birth_time {
+        let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(delta) => delta.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        let seconds = nanos.div_euclid(1_000_000_000) as i64;
+        let remainder = nanos.rem_euclid(1_000_000_000) as i64;
+        bytes[..8].copy_from_slice(&seconds.to_le_bytes());
+        bytes[8..].copy_from_slice(&remainder.to_le_bytes());
+    }
+    bytes
 }
 
 fn sysctl_name_to_oid(name: &str) -> Option<Vec<i32>> {

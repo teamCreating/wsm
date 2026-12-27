@@ -9,6 +9,9 @@ const PACK_INVALID: u64 = 8;
 const REPORT_FULLSIZE: u64 = 4;
 const COMMON_EXTENDED: u64 = 0x20;
 const RETURN_REALDEV: u64 = 0x200;
+const ATTR_MAX_BUFFER: usize = 8192;
+const CRTIME: u32 = 0x200;
+const ACCESSMASK: u32 = 0x2_0000;
 const VALID: [u32; 5] = [0xfe27_ffff, 0xc01a_f081, 0x3f, 0x36af, 0];
 const VOL_CAP_FMT_PERSISTENTOBJECTIDS: u32 = 0x0000_0001;
 const VOL_CAP_FMT_PATH_FROM_ID: u32 = 0x0000_4000;
@@ -142,11 +145,12 @@ impl Attributes {
                     (0, 0x20 | 0x40 | 0x0200_0000) => bytes.extend(st.ino.to_le_bytes()),
                     (0, 0x80 | 0x0400_0000) => bytes.extend(parent_id.to_le_bytes()),
                     (0, 0x100) => bytes.extend(0u32.to_le_bytes()),
-                    (0, 0x200..=0x2000 | 0x1000_0000) => bytes.extend([0; 16]), // timespec
+                    (0, CRTIME) => bytes.extend(encode_birth_time(st)),
+                    (0, 0x400..=0x2000 | 0x1000_0000) => bytes.extend([0; 16]), // timespec
                     (0, 0x4000) => bytes.extend([0; 32]),                       // Finder info
                     (0, 0x8000) => bytes.extend(st.uid.to_le_bytes()),
                     (0, 0x1_0000) => bytes.extend(st.gid.to_le_bytes()),
-                    (0, 0x2_0000) => bytes.extend((st.mode as u32).to_le_bytes()),
+                    (0, ACCESSMASK) => bytes.extend((st.mode as u32).to_le_bytes()),
                     (0, 0x4_0000) => bytes.extend(st.bsd_flags.to_le_bytes()),
                     (0, 0x20_0000) => {
                         bytes.extend((if writable { 7u32 } else { 5u32 }).to_le_bytes())
@@ -292,16 +296,35 @@ impl DarwinProcess {
             }
         };
         if num == 221 {
-            // setattrlist(ATTR_CMN_ACCESSMASK), including FSOPT_NOFOLLOW
-            // on the links the container manager creates in a new home.
-            if opts & !1 != 0 || attrs.0 != [0x2_0000, 0, 0, 0, 0] {
+            let [common, volume, dir, file, fork] = attrs.0;
+            if opts & !1 != 0
+                || common & !(CRTIME | ACCESSMASK) != 0
+                || volume | dir | file | fork != 0
+            {
                 return Err(ENOTSUP);
             }
-            if size != 4 {
+            let has_birth_time = common & CRTIME != 0;
+            let has_mode = common & ACCESSMASK != 0;
+            let time_size = if has_birth_time { 16 } else { 0 };
+            // Foundation passes the capacity of its shared attribute buffer.
+            if size < time_size + if has_mode { 4 } else { 0 } {
                 return Err(EINVAL);
             }
-            let mode = self.vm.read_u32(buf).ok_or(EFAULT)?;
-            self.set_data_mode(&st, mode)?;
+            if size > ATTR_MAX_BUFFER {
+                return Err(ENOMEM);
+            }
+            let mut data = vec![0; size];
+            if !self.vm.guest_read_bytes(buf, &mut data) {
+                return Err(EFAULT);
+            }
+            let birth_time = has_birth_time
+                .then(|| decode_birth_time(&data[..16]))
+                .transpose()?;
+            let mode = has_mode
+                .then(|| u32::from_le_bytes(data[time_size..time_size + 4].try_into().unwrap()));
+            if common != 0 {
+                self.set_data_attributes(&st, mode, birth_time)?;
+            }
             return Ok(0);
         }
         let mut record = attrs.encode(&mut self.vfs, &st, opts, false)?;
@@ -321,4 +344,22 @@ impl DarwinProcess {
             Err(e) => self.set_bsd_err(e),
         }
     }
+}
+
+fn decode_birth_time(bytes: &[u8]) -> Result<SystemTime, i32> {
+    let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let nanos = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if !(0..1_000_000_000).contains(&nanos) {
+        return Err(EINVAL);
+    }
+    let magnitude = std::time::Duration::from_secs(seconds.unsigned_abs());
+    let epoch = std::time::UNIX_EPOCH;
+    let rounded = if seconds < 0 {
+        epoch.checked_sub(magnitude)
+    } else {
+        epoch.checked_add(magnitude)
+    };
+    rounded
+        .and_then(|time| time.checked_add(std::time::Duration::from_nanos(nanos as u64)))
+        .ok_or(EINVAL)
 }

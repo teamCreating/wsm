@@ -17,6 +17,94 @@ fn call(p: &mut DarwinProcess, number: i32, args: &[u64]) -> Result<u64, i32> {
 }
 
 #[test]
+fn access_extended_reports_each_path_and_reuses_the_previous_name() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = p.loaded.initial_sp - 512;
+    let results = base + 256;
+    let mut table = vec![0; 48];
+    table[..4].copy_from_slice(&48u32.to_le_bytes());
+    table[4..8].copy_from_slice(&4u32.to_le_bytes());
+    table[20..24].copy_from_slice(&(1u32 << 10).to_le_bytes());
+    table.extend_from_slice(b"/bin/testprog\0");
+    let missing = table.len() as u32;
+    table[32..36].copy_from_slice(&missing.to_le_bytes());
+    table.extend_from_slice(b"/bin/missing\0");
+    assert!(p.vm.guest_write_bytes(base, &table));
+    let size = table.len() as u64;
+    assert_eq!(call(&mut p, 284, &[base, size, results, 0]), Ok(0));
+    assert_eq!(p.vm.read_u32(results), Some(0));
+    assert_eq!(p.vm.read_u32(results + 4), Some(30)); // Read-only System volume.
+    assert_eq!(p.vm.read_u32(results + 8), Some(2));
+    assert!(p.vm.write_u32(base, size as u32));
+    assert_eq!(call(&mut p, 284, &[base, size, results, 0]), Err(22));
+}
+
+#[test]
+fn setattrlist_accepts_an_attribute_buffer_larger_than_the_mode() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = p.loaded.initial_sp - 1024;
+    assert!(p.vm.guest_write_bytes(base, b"/tmp/attributes\0"));
+    call(&mut p, 5, &[base, 0x202, 0o600]).unwrap();
+    let mut attrs = [0; 24];
+    attrs[..2].copy_from_slice(&5u16.to_le_bytes());
+    attrs[4..8].copy_from_slice(&0x2_0000u32.to_le_bytes());
+    assert!(p.vm.guest_write_bytes(base + 64, &attrs));
+    assert!(p.vm.write_u32(base + 128, 0o640));
+    let mut set_mode = |size| call(&mut p, 221, &[base, base + 64, base + 128, size, 1]);
+    assert_eq!(set_mode(3), Err(22));
+    assert_eq!(set_mode(8193), Err(12));
+    assert_eq!(set_mode(0x138), Ok(0));
+    assert_eq!(
+        p.vfs.stat("/", "/tmp/attributes", true).unwrap().mode,
+        0o100640
+    );
+}
+
+#[test]
+fn setattrlist_copies_creation_time_and_mode_together() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = p.loaded.initial_sp - 1024;
+    let attrs = base + 64;
+    let buffer = base + 128;
+    assert!(p.vm.guest_write_bytes(base, b"/tmp/replacement\0"));
+    let fd = call(&mut p, 5, &[base, 0x202, 0o600]).unwrap();
+    let mut list = [0; 24];
+    list[..2].copy_from_slice(&5u16.to_le_bytes());
+    list[4..8].copy_from_slice(&0x2_0200u32.to_le_bytes());
+    assert!(p.vm.guest_write_bytes(attrs, &list));
+    assert!(p.vm.write_u64(buffer, 1_700_000_000));
+    assert!(p.vm.write_u64(buffer + 8, 1200));
+    assert!(p.vm.write_u32(buffer + 16, 0o640));
+    assert_eq!(call(&mut p, 221, &[base, attrs, buffer, 0x148, 1]), Ok(0));
+    assert_eq!(call(&mut p, 228, &[fd, attrs, buffer, 64, 0]), Ok(0));
+    assert_eq!(p.vm.read_u32(buffer), Some(24));
+    assert_eq!(p.vm.read_u64(buffer + 4), Some(1_700_000_000));
+    assert_eq!(p.vm.read_u64(buffer + 12), Some(1200));
+    assert_eq!(p.vm.read_u32(buffer + 20), Some(0o100640));
+}
+
+#[test]
+fn listxattr_returns_an_empty_list_for_an_existing_file() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = p.loaded.initial_sp - 512;
+    assert!(p.vm.guest_write_bytes(base, b"/tmp/xattrs\0"));
+    let fd = call(&mut p, 5, &[base, 0x202, 0o600]).unwrap();
+    let buffer = base + 128;
+    assert!(p.vm.write_u32(buffer, u32::MAX));
+    assert_eq!(call(&mut p, 240, &[base, buffer, 128, 1]), Ok(0));
+    assert_eq!(p.vm.read_u32(buffer), Some(u32::MAX));
+    assert_eq!(call(&mut p, 241, &[fd, 0, 0, 0]), Ok(0));
+    assert_eq!(call(&mut p, 241, &[fd, 0, 0, 1]), Err(22));
+    assert_eq!(call(&mut p, 241, &[u64::MAX, 0, 0, 0]), Err(9));
+    assert!(p.vm.guest_write_bytes(base, b"/tmp/missing\0"));
+    assert_eq!(call(&mut p, 240, &[base, 0, 0, 0]), Err(2));
+}
+
+#[test]
 fn madv_zero_clears_reused_calloc_storage_and_keeps_adjacent_pages() {
     use wsm::vm::GUEST_PAGE_SIZE as PAGE;
 

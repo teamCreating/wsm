@@ -4,6 +4,7 @@ use crate::vfs::{GUEST_DEV_DATA, GUEST_DEV_DEVFS, GUEST_DEV_PREBOOT, GUEST_DEV_R
 use crate::vfs::{UF_DATAVAULT, vault_root};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::time::SystemTime;
 
 mod attrs;
 
@@ -225,7 +226,11 @@ impl FdEntry {
         match &self.kind {
             FdKind::File { file, stat, .. } | FdKind::Shm { file, stat } => {
                 let mut st = stat.clone();
-                st.size = file.metadata().map_err(errno)?.len();
+                let metadata = file.metadata().map_err(errno)?;
+                st.size = metadata.len();
+                if st.dev == GUEST_DEV_DATA {
+                    st.birth_time = metadata.created().ok();
+                }
                 Ok(st)
             }
             FdKind::Dir { stat, .. } | FdKind::Console(stat) | FdKind::FsEvents(stat, _) => {
@@ -238,6 +243,20 @@ impl FdEntry {
 
 impl DarwinProcess {
     pub(super) fn set_data_mode(&mut self, st: &GuestStat, mode: u32) -> Result<(), i32> {
+        self.set_data_attributes(st, Some(mode), None)
+    }
+
+    fn set_data_attributes(
+        &mut self,
+        st: &GuestStat,
+        mode: Option<u32>,
+        birth_time: Option<SystemTime>,
+    ) -> Result<(), i32> {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+
         if st.dev != GUEST_DEV_DATA {
             return Err(EROFS);
         }
@@ -255,13 +274,37 @@ impl DarwinProcess {
         if uid != 0 && uid != current.uid {
             return Err(EPERM);
         }
-        write_mode(&host, mode)?;
+        let metadata_handle = if let Some(created) = birth_time {
+            let file = OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&host)
+                .map_err(errno)?;
+            file.set_times(fs::FileTimes::new().set_created(created))
+                .map_err(errno)?;
+            Some(file)
+        } else {
+            None
+        };
+        if let Some(mode) = mode
+            && let Err(error) = write_mode(&host, mode)
+        {
+            if let (Some(file), Some(original)) = (metadata_handle, current.birth_time) {
+                let _ = file.set_times(fs::FileTimes::new().set_created(original));
+            }
+            return Err(error);
+        }
         for entry in self.fds.values_mut() {
             if let FdKind::File { stat, .. } | FdKind::Dir { stat, .. } = &mut entry.kind
                 && stat.dev == st.dev
                 && stat.ino == st.ino
             {
-                stat.mode = (stat.mode & S_IFMT) | (mode as u16 & 0o777);
+                if let Some(mode) = mode {
+                    stat.mode = (stat.mode & S_IFMT) | (mode as u16 & 0o777);
+                }
+                if birth_time.is_some() {
+                    stat.birth_time = birth_time;
+                }
             }
         }
         Ok(())
@@ -353,6 +396,174 @@ impl DarwinProcess {
             Ok(st) if mode & 1 != 0 && st.mode & 0o111 == 0 => self.set_bsd_err(EACCES),
             Ok(_) => self.set_bsd_ok(0),
         }
+    }
+
+    pub(super) fn sys_listxattr(&mut self, by_fd: bool, arg: u64, options: u32) {
+        const XATTR_NOFOLLOW: u32 = 1;
+        const XATTR_SHOWCOMPRESSION: u32 = 0x20;
+        let allowed = XATTR_SHOWCOMPRESSION | if by_fd { 0 } else { XATTR_NOFOLLOW };
+        if options & !allowed != 0 {
+            return self.set_bsd_err(EINVAL);
+        }
+        let result = if by_fd {
+            match self.fds.get(&(arg as i32)).map(|entry| &entry.kind) {
+                Some(FdKind::File { .. } | FdKind::Dir { .. }) => Ok(()),
+                Some(_) => Err(EPERM),
+                None => Err(EBADF),
+            }
+        } else {
+            self.at_path(DARWIN_AT_FDCWD, arg).and_then(|(base, path)| {
+                let st = self.vfs.stat_metadata(&base, &path, options & XATTR_NOFOLLOW == 0)?;
+                match st.mode & S_IFMT {
+                    crate::vfs::S_IFREG | S_IFDIR | S_IFLNK => Ok(()),
+                    _ => Err(EPERM),
+                }
+            })
+        };
+        match result {
+            // The mounted volumes expose no guest xattrs. Internal NTFS
+            // metadata streams are used by the VFS and stay private.
+            Ok(()) => self.set_bsd_ok(0),
+            Err(e) => self.set_bsd_err(e),
+        }
+    }
+
+    pub(super) fn sys_access_extended(&mut self, entries: u64, size: usize, results: u64) {
+        match self.access_extended(entries, size, results) {
+            Ok(()) => self.set_bsd_ok(0),
+            Err(e) => self.set_bsd_err(e),
+        }
+    }
+
+    fn access_extended(&mut self, entries: u64, size: usize, results: u64) -> Result<(), i32> {
+        const DESCRIPTOR: usize = 16;
+        if size > 16 * 1024 {
+            return Err(ENOMEM);
+        }
+        if size < DESCRIPTOR + 2 {
+            return Err(EINVAL);
+        }
+        let mut table = vec![0; size];
+        if !self.vm.guest_read_bytes(entries, &mut table) {
+            return Err(EFAULT);
+        }
+        table[size - 1] = 0;
+        let word = |offset| u32::from_le_bytes(table[offset..offset + 4].try_into().unwrap());
+        let mut count = (size - 2) / DESCRIPTOR;
+        let mut index = 0;
+        // The earliest string offset ends the descriptor array. Offset zero
+        // reuses the previous path and is invalid for the first request.
+        while index < count {
+            let offset = word(index * DESCRIPTOR) as usize;
+            if offset == 0 {
+                if index == 0 {
+                    return Err(EINVAL);
+                }
+            } else {
+                let limit = offset / DESCRIPTOR;
+                if offset >= size || limit <= index {
+                    return Err(EINVAL);
+                }
+                count = count.min(limit);
+            }
+            index += 1;
+        }
+        if count > 100 {
+            return Err(ENOMEM);
+        }
+        let mut node = Err(ENOENT);
+        let mut output = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let offset = word(i * DESCRIPTOR) as usize;
+            if offset != 0 {
+                let end = table[offset..].iter().position(|&b| b == 0).unwrap();
+                let path = std::str::from_utf8(&table[offset..offset + end]).map_err(|_| EINVAL)?;
+                node = if path.is_empty() {
+                    Err(ENOENT)
+                } else {
+                    self.vfs.stat_metadata(&self.cwd, path, true)
+                };
+            }
+            let flags = word(i * DESCRIPTOR + 4);
+            let check = match &node {
+                Ok(st) => self.check_extended_access(st, flags),
+                Err(e @ (ENOENT | EACCES | EPERM | ENOTDIR)) => Err(*e),
+                Err(e) => return Err(*e),
+            };
+            output.extend_from_slice(&check.err().unwrap_or(0).to_le_bytes());
+        }
+        self.vm
+            .guest_write_bytes(results, &output)
+            .then_some(())
+            .ok_or(EFAULT)
+    }
+
+    fn check_extended_access(&mut self, st: &GuestStat, flags: u32) -> Result<(), i32> {
+        const EXTENDED: u32 = 0x3f_fe00;
+        const DELETE: u32 = 1 << 12;
+        const WRITE_PERMISSIONS: u32 = 1 << 20;
+        const CHANGE_OWNER: u32 = 1 << 21;
+        let uid = self.credentials.user[0];
+        let perms = |node: &GuestStat, mode: u32| {
+            let shift = if uid == node.uid {
+                6
+            } else if self.credentials.group[0] == node.gid
+                || self.supplementary_groups.contains(&node.gid)
+            {
+                3
+            } else {
+                0
+            };
+            if uid == 0 {
+                mode & 1 == 0 || node.mode & S_IFMT == S_IFDIR || node.mode & 0o111 != 0
+            } else {
+                (u32::from(node.mode) >> shift) & mode == mode
+            }
+        };
+        if flags & !(EXTENDED | 7) != 0 {
+            return Err(EINVAL);
+        }
+        let mode = if flags & EXTENDED == 0 {
+            flags & 7
+        } else {
+            const READ_DATA: u32 = 1 << 9;
+            const EXECUTE: u32 = 1 << 11;
+            const WRITE: u32 = (1 << 10) | (1 << 13) | (1 << 14) | (1 << 16) | (1 << 18);
+            (u32::from(flags & READ_DATA != 0) << 2)
+                | (u32::from(flags & WRITE != 0) << 1)
+                | u32::from(flags & EXECUTE != 0)
+        };
+        let changes = mode & 2 != 0 || flags & (DELETE | WRITE_PERMISSIONS | CHANGE_OWNER) != 0;
+        if changes && volume_flags(st.dev) & 1 != 0 {
+            return Err(EROFS);
+        }
+        if changes && st.bsd_flags & 0x0002_0002 != 0 {
+            return Err(EPERM);
+        }
+        if (flags & CHANGE_OWNER != 0 && uid != 0)
+            || (flags & WRITE_PERMISSIONS != 0 && uid != 0 && uid != st.uid)
+        {
+            return Err(EPERM);
+        }
+        if !perms(st, mode) {
+            return Err(EACCES);
+        }
+        if flags & DELETE != 0 {
+            let path = &st.canonical_path;
+            if vault_root(path) == Some(path) || crate::vfs::vault_ancestor(path) {
+                return Err(EPERM);
+            }
+            let (parent, _) = path.rsplit_once('/').ok_or(ENOENT)?;
+            let parent = if parent.is_empty() { "/" } else { parent };
+            let parent = self.vfs.stat_canonical_metadata(parent)?;
+            if !perms(&parent, 3) {
+                return Err(EACCES);
+            }
+            if uid != 0 && parent.mode & 0o1000 != 0 && uid != parent.uid && uid != st.uid {
+                return Err(EPERM);
+            }
+        }
+        Ok(())
     }
 
     // sandbox_check returns its decision through a separate result pointer.
@@ -698,6 +909,7 @@ impl DarwinProcess {
                 uid: 0,
                 gid: 0,
                 size: 0,
+                birth_time: None,
                 bsd_flags: 0,
                 symlink_target: None,
             }
@@ -933,6 +1145,7 @@ impl DarwinProcess {
             uid: 0,
             gid: 0,
             size: 0,
+            birth_time: None,
             bsd_flags: 0,
             symlink_target: None,
         };
