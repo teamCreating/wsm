@@ -68,6 +68,39 @@ fn kernel_event_subscription_round_trip() {
 }
 
 #[test]
+fn select_observes_kernel_event_timeouts_and_validates_sets() {
+    use support::{Fixture, trap};
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let fd = trap(&mut p, 97, &[32, 3, 1]);
+    assert!((3..32).contains(&fd));
+    let input = p.ctx.sp - 128;
+    let tv = input + 16;
+    assert!(p.vm.write_u64(tv, 0));
+    assert!(p.vm.write_u32(tv + 8, 0));
+    assert!(p.vm.write_u32(input + 4, 0xfeed));
+    assert!(p.vm.write_u32(input, 1 << fd));
+    assert_eq!(trap(&mut p, 93, &[32, input, 0, 0, tv]), 0);
+    assert_eq!(p.vm.read_u32(input), Some(0));
+    assert_eq!(p.vm.read_u32(input + 4), Some(0xfeed));
+    assert!(p.vm.write_u32(input, 1 << fd));
+    assert!(p.vm.write_u32(tv + 8, 10_000));
+    let start = Instant::now();
+    assert_eq!(trap(&mut p, 407, &[32, input, 0, 0, tv]), 0);
+    assert!(start.elapsed() >= Duration::from_millis(10));
+    assert_eq!(p.vm.read_u32(input), Some(0));
+    assert!(p.vm.write_u32(input, (1 << fd) | 1));
+    assert_eq!(trap(&mut p, 93, &[32, input, 0, 0, 0]), 1);
+    assert_eq!(p.vm.read_u32(input), Some(1));
+    assert!(p.vm.write_u32(tv + 8, 1_000_000));
+    assert_eq!(trap(&mut p, 93, &[0, 0, 0, 0, tv]), 22);
+    assert_eq!(trap(&mut p, 93, &[u32::MAX as u64, 0, 0, 0, 0]), 22);
+    assert_eq!(trap(&mut p, 93, &[32, 1, 0, 0, 0]), 14);
+    assert!(p.vm.write_u32(input, 1 << 31));
+    assert_eq!(trap(&mut p, 93, &[32, input, 0, 0, 0]), 9);
+}
+
+#[test]
 fn unlocked_file_reports_no_conflicting_lock() {
     use support::{Fixture, trap};
     let fixture = Fixture::new();

@@ -120,6 +120,10 @@ struct Local {
 }
 
 impl IoKit {
+    pub(in crate::runtime) fn gpu_wait_pending(&mut self, connection: u32, last: u64) -> bool {
+        self.accelerator.wait_pending(connection, last)
+    }
+
     pub(super) fn contains(&self, port: u32) -> bool {
         self.objects.contains_key(&port)
     }
@@ -159,9 +163,21 @@ impl DarwinProcess {
 
     fn io_object(&mut self, obj: Object) -> Result<u32, u32> {
         if self.iokit.objects.len() >= 64 {
-            self.iokit
-                .objects
-                .retain(|&name, _| self.ipc.refs(name, 0).is_ok_and(|n| n != 0));
+            // A registry walk can create hundreds of temporary objects.
+            // Check the caller's rights in bounded snapshots, without an
+            // individual session round trip for every previously seen name.
+            use crate::ipc::{MAX_POLL, Poll, Readiness};
+            let names: Vec<_> = self.iokit.objects.keys().copied().collect();
+            for batch in names.chunks(MAX_POLL) {
+                let rights = self
+                    .ipc
+                    .poll(batch.iter().copied().map(Poll::SendRight).collect());
+                for (&name, right) in batch.iter().zip(rights) {
+                    if right == Readiness::SendRight(false) {
+                        self.iokit.objects.remove(&name);
+                    }
+                }
+            }
         }
         if self.iokit.objects.len() >= 4096 {
             return Err(6);

@@ -12,6 +12,7 @@ mod psynch;
 const EAGAIN: i32 = 35;
 const ETIMEDOUT: i32 = 60;
 const IDLE_WAIT: Duration = Duration::from_micros(MAX_SOURCE_WAIT_US as u64);
+const POLL_INTERVAL: Duration = Duration::from_micros(1500);
 pub(super) const MAX_THREADS: usize = 128;
 const WORKER_STACK: u64 = 512 * 1024;
 const CUSTOM: u64 = 0x0100_0000;
@@ -53,6 +54,7 @@ struct Thread {
     polling: bool,
     poll_after: Option<Instant>,
     wait_source: Option<(WaitSource, Option<Instant>)>,
+    gpu_wait: Option<(u32, u64, Instant)>,
     kevent_wait: Option<(events::Queue, Option<Instant>)>,
     suspend_count: u32,
     event_queue: Option<(u64, events::Queue)>,
@@ -85,6 +87,10 @@ enum WaitKind {
         writer: bool,
     },
     Signal(u32),
+    Select {
+        sets: [u64; 3],
+        bytes: usize,
+    },
     Workloop {
         id: u64,
         ident: u64,
@@ -119,6 +125,41 @@ struct PollWait {
 }
 
 impl Threads {
+    // When a sibling can run, check blocked Mach threads together instead
+    // of restoring every register file just to repeat an empty receive.
+    // Preserve queue order and always run expired waits to finish the trap.
+    fn runnable_index(&mut self, now: Instant, ipc: &mut Client) -> Option<usize> {
+        let mut probes = Vec::new();
+        let mut indices = Vec::new();
+        let mut fallback = None;
+        for (index, (thread, _)) in self.ready.iter().enumerate() {
+            if thread.poll_after.is_some_and(|after| after > now) {
+                continue;
+            }
+            match thread.wait_source {
+                Some((source, until)) if until.is_none_or(|at| at > now) => {
+                    probes.push(source);
+                    indices.push(index);
+                }
+                _ => {
+                    fallback = Some(index);
+                    break;
+                }
+            }
+        }
+        if indices.len() < 2 {
+            return indices.first().copied().or(fallback);
+        }
+        let ready = ipc.wait_for_sources(probes, 0);
+        for &index in indices.iter().take(ready.unwrap_or(indices.len())) {
+            let thread = &mut self.ready[index].0;
+            let until = thread.wait_source.unwrap().1;
+            let next = now + POLL_INTERVAL;
+            thread.poll_after = Some(until.map_or(next, |at| at.min(next)));
+        }
+        ready.map(|i| indices[i]).or(fallback)
+    }
+
     fn poll_threads(&self) -> impl Iterator<Item = &Thread> {
         self.ready.iter().map(|(thread, _)| thread).chain(std::iter::once(&self.current))
     }
@@ -278,7 +319,19 @@ impl DarwinProcess {
                 let mut w = t.waiting.pop_front().unwrap();
                 if let Some(until) = w.deadline {
                     if until <= now {
-                        if w.no_errno {
+                        if let WaitKind::Select { sets, bytes } = w.kind {
+                            // A timeout is a successful select with empty sets.
+                            // Don't touch the caller's buffers on EINTR.
+                            if bytes == 0 || sets.into_iter().all(|ptr| {
+                                ptr == 0 || self.vm.guest_write_bytes(ptr, &[0; 128][..bytes])
+                            }) {
+                                w.context.x[0] = 0;
+                                w.context.nzcv &= !(1 << 29);
+                            } else {
+                                w.context.x[0] = EFAULT as u64;
+                                w.context.nzcv |= 1 << 29;
+                            }
+                        } else if w.no_errno {
                             w.context.x[0] = -i64::from(ETIMEDOUT) as u64;
                         } else {
                             w.context.x[0] = ETIMEDOUT as u64;
@@ -317,9 +370,7 @@ impl DarwinProcess {
         } else {
             let now = Instant::now();
             let t = &mut self.threads;
-            t.ready
-                .iter()
-                .position(|(thread, _)| thread.poll_after.is_none_or(|after| after <= now))
+            t.runnable_index(now, &mut self.ipc)
                 .and_then(|i| t.ready.remove(i))
         };
         if let Some((thread, context)) = next {
@@ -381,9 +432,27 @@ impl DarwinProcess {
         true
     }
 
+    pub(super) fn remember_gpu_wait(&mut self, connection: u32, last: u64) {
+        self.threads.current.gpu_wait = Some((connection, last, Instant::now() + IDLE_WAIT));
+    }
+
+    // Leave the SVC pending while the same completion counter is current.
+    // Still retry the full RPC periodically to recheck rights and arguments.
+    pub(super) fn gpu_wait_pending(&mut self) -> bool {
+        let thread = &mut self.threads.current;
+        if let Some((connection, last, retry)) = thread.gpu_wait {
+            let now = Instant::now();
+            if now < retry && self.iokit.gpu_wait_pending(connection, last) {
+                thread.poll_after = Some((now + POLL_INTERVAL).min(retry));
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn yield_wait(&mut self) {
         self.threads.current.polling = true;
-        self.threads.current.poll_after = Some(Instant::now() + Duration::from_micros(1500));
+        self.threads.current.poll_after = Some(Instant::now() + POLL_INTERVAL);
         self.ctx.pc -= 4;
     }
 
@@ -395,14 +464,20 @@ impl DarwinProcess {
         self.threads.current.polling = false;
         self.threads.current.poll_after = None;
         self.threads.current.wait_source = None;
+        self.threads.current.gpu_wait = None;
         self.threads.current.kevent_wait = None;
     }
 
     pub(super) fn can_continue_io(&mut self, trap: i32) -> bool {
-        // Filesystem walks often issue a series of short calls, each followed
-        // by another walk step in the same thread. Wait and control traps
-        // still reschedule immediately.
-        if !matches!(
+        // Keep the current short time slice across filesystem walks, identity
+        // queries and completed messages. A retry or a real wait always
+        // returns to the scheduler, even when a sibling has just woken up.
+        let short_call = crate::session::worker_cache().is_some() && matches!(
+            trap,
+            -89 | -47 | -43 | -38 | -32..=-26 | -4 | -3 | 20 | 24 | 25 | 39 | 43 | 47 | 116
+                | 202 | 274 | 372
+        );
+        if !short_call && !matches!(
             trap,
             3 | 5 | 6 | 153 | 217 | 220 | 228 | 338..=341 | 344..=347 | 396 | 398 | 399 | 414
                 | 427 | 442 | 461 | 466 | 476
@@ -410,7 +485,9 @@ impl DarwinProcess {
             return false;
         }
         let t = &mut self.threads;
-        if t.discard || t.current.polling || t.current.suspend_count != 0 {
+        if t.discard || t.current.polling || t.current.suspend_count != 0
+            || t.current.mach_wait.is_some() || t.current.gpu_wait.is_some()
+        {
             return false;
         }
         let (start, remaining) = t.io_slice.get_or_insert_with(|| (Instant::now(), 16));
@@ -462,6 +539,9 @@ impl DarwinProcess {
 
     pub(super) fn wait_until(&mut self, source: WaitSource, until: Option<Instant>) {
         self.yield_wait();
+        if let Some(at) = until {
+            self.threads.current.poll_after = self.threads.current.poll_after.map(|t| t.min(at));
+        }
         self.threads.current.wait_source = Some((source, until));
     }
 
@@ -506,6 +586,12 @@ impl DarwinProcess {
     pub(super) fn thread_syscall(&mut self, num: u32, args: [u64; 6]) -> Option<i32> {
         let [a, b, c, d, e, _] = args;
         let result = match num {
+            93 | 407 => {
+                if let Err(errno) = self.select_fds(a as u32, [b, c, d], e) {
+                    self.set_bsd_err(errno);
+                }
+                return None;
+            }
             111 | 410 => {
                 self.suspend_for_signal(a as u32);
                 return None;
@@ -669,18 +755,90 @@ impl DarwinProcess {
         Ok(0)
     }
 
+    // Darwin fd_set is an array of 32-bit words. Only copy the words covered
+    // by nfds. PF_SYSTEM subscriptions have no input on our fixed topology.
+    fn select_fds(&mut self, nfds: u32, sets: [u64; 3], tv: u64) -> Result<(), i32> {
+        if nfds > 1024 {
+            return Err(EINVAL);
+        }
+        let timeout = if tv == 0 {
+            None
+        } else {
+            let mut buf = [0; 16];
+            if !self.vm.guest_read_bytes(tv, &mut buf) {
+                return Err(EFAULT);
+            }
+            let seconds = i64::from_le_bytes(buf[..8].try_into().unwrap());
+            let micros = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+            if seconds < 0 || micros >= 1_000_000 {
+                return Err(EINVAL);
+            }
+            Some(Duration::new(seconds as u64, micros * 1000))
+        };
+        let bytes = nfds.div_ceil(32) as usize * 4;
+        let mut output = [[0u8; 128]; 3];
+        let mut ready = 0;
+        for (which, ptr) in sets.into_iter().enumerate() {
+            if ptr == 0 || bytes == 0 {
+                continue;
+            }
+            let mut input = [0; 128];
+            if !self.vm.guest_read_bytes(ptr, &mut input[..bytes]) {
+                return Err(EFAULT);
+            }
+            for fd in 0..nfds as usize {
+                let bit = 1 << (fd % 8);
+                if input[fd / 8] & bit == 0 {
+                    continue;
+                }
+                let entry = self.fds.get(&(fd as i32)).ok_or(EBADF)?;
+                let available = match entry.kind {
+                    FdKind::KernelEvent(_) => which == 1,
+                    FdKind::Kqueue(_) | FdKind::FsEvents(..) => return Err(ENOTSUP),
+                    _ => which != 2,
+                };
+                if available {
+                    output[which][fd / 8] |= bit;
+                    ready += 1;
+                }
+            }
+        }
+        if ready == 0 && timeout != Some(Duration::ZERO) {
+            let deadline = timeout
+                .map(|d| Instant::now().checked_add(d).ok_or(EINVAL))
+                .transpose()?;
+            self.park_interruptible(
+                WaitKind::Select { sets, bytes },
+                self.threads.current.signal_mask,
+                deadline,
+            );
+        } else {
+            for (ptr, bits) in sets.into_iter().zip(output) {
+                if ptr != 0 && bytes != 0 && !self.vm.guest_write_bytes(ptr, &bits[..bytes]) {
+                    return Err(EFAULT);
+                }
+            }
+            self.set_bsd_ok(ready);
+        }
+        Ok(())
+    }
+
     fn suspend_for_signal(&mut self, mask: u32) {
-        self.set_bsd_err(4); // sigsuspend always resumes with EINTR
-        let t = &mut self.threads;
         let mask = mask & !((1 << 8) | (1 << 16));
+        self.park_interruptible(WaitKind::Signal(mask), mask, None);
+    }
+
+    fn park_interruptible(&mut self, kind: WaitKind, mask: u32, deadline: Option<Instant>) {
+        self.set_bsd_err(4); // EINTR unless the timer expires first
+        let t = &mut self.threads;
         let pending = t.current.pending_signals & !mask;
         if pending != 0 {
             t.current.pending_signals &= !(1 << pending.trailing_zeros());
             return;
         }
         t.waiting.push_back(Waiter {
-            kind: WaitKind::Signal(mask),
-            deadline: None,
+            kind,
+            deadline,
             no_errno: false,
             thread: std::mem::take(&mut t.current),
             context: std::mem::take(&mut self.ctx),
@@ -752,7 +910,12 @@ impl DarwinProcess {
             }
         };
         if let Some(index) = t.waiting.iter().position(|w| matches(&w.thread)) {
-            if matches!(t.waiting[index].kind, WaitKind::Signal(mask) if bit & !mask != 0) {
+            let interrupt = match t.waiting[index].kind {
+                WaitKind::Signal(mask) => bit & !mask != 0,
+                WaitKind::Select { .. } => bit & !t.waiting[index].thread.signal_mask != 0,
+                _ => false,
+            };
+            if interrupt {
                 let w = t.waiting.remove(index).unwrap();
                 t.ready.push_back((w.thread, w.context));
             } else {

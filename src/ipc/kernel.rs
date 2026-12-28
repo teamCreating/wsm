@@ -1618,6 +1618,10 @@ impl Kernel {
                         .into_iter()
                         .map(|query| match query {
                             Poll::Port(name) => Readiness::Port(state.peek(t, name)),
+                            Poll::SendRight(name) => Readiness::SendRight(matches!(
+                                state.tasks[&t].space.get(name),
+                                Ok(Right::Port { sends: 1.., .. })
+                            )),
                             Poll::Process(pid) => Readiness::Process(
                                 state.task_for_pid(pid).map(|task| task.exec_generation),
                             ),
@@ -1879,14 +1883,19 @@ impl Kernel {
             Request::WaitForSources(sources, micros) => {
                 return Reply::Value(self.wait_for_sources(state, t, &sources, micros));
             }
-            // Releasing one send reference is common in XPC and IOKit. It
-            // cannot affect another task unless it was the last reference
-            // to a tracked object, a watched send right or a semaphore.
-            Request::Deallocate(name) | Request::Modify(name, 0, -1) => {
+            // Changing urefs can release at most one object. Only dropping
+            // the last local send reference can affect another task. This
+            // also covers bulk releases and the saturated uref count.
+            Request::Deallocate(name) | Request::Modify(name, 0, _) => {
+                let delta = match req {
+                    Request::Modify(_, _, delta) => delta,
+                    _ => -1,
+                };
                 let object = match state.tasks[&t].space.get(name) {
-                    Ok(Right::Port { object, sends: 1, .. }) => Some(*object),
-                    Ok(Right::Once(_)) => {
-                        return Reply::Value(state.simple(t, req));
+                    Ok(Right::Port { object, sends, .. })
+                        if *sends != 0 && delta == -i32::from(*sends) =>
+                    {
+                        Some(*object)
                     }
                     _ => None,
                 };
@@ -1905,6 +1914,14 @@ impl Kernel {
                     }
                 }
                 return Reply::Value(result);
+            }
+            // Dead names have no object. A send-once release posts its
+            // notification directly and cannot discard queued transfers.
+            Request::Modify(_, 2 | 4, _) => return Reply::Value(state.simple(t, req)),
+            Request::SetSpecial(slot, _)
+                if state.tasks[&t].ports.special.get(slot as usize) == Some(&0) =>
+            {
+                return Reply::Value(state.simple(t, req));
             }
             // These requests cannot make an existing receive or semaphore
             // wait ready. In particular, creating a new port should not

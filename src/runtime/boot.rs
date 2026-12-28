@@ -11,6 +11,7 @@ use std::io::{self, BufWriter, Cursor, Read, Seek, Write};
 const REGISTRY: &str = "/System/Library/xpc/launchd.plist";
 const NOTIFYD: &str = "com.apple.notifyd";
 const NOTIFYD_PLIST: &str = "/System/Library/LaunchDaemons/com.apple.notifyd.plist";
+const CFPREFSD_PLIST: &str = "/System/Library/LaunchDaemons/com.apple.cfprefsd.xpc.daemon.plist";
 const LSD: &str = "com.apple.lsd";
 #[cfg(test)]
 const LSD_PLIST: &str = "/System/Library/LaunchDaemons/com.apple.lsd.plist";
@@ -205,7 +206,7 @@ impl Profile {
         if self == Self::Unfiltered
             || (path != REGISTRY
                 && !(self == Self::Core && path == NOTIFYD_PLIST)
-                && !(graphical && eager_graphics_job(path)))
+                && !(graphical && (eager_graphics_job(path) || graphics_retry_backoff(path))))
         {
             return Ok(file);
         }
@@ -231,15 +232,13 @@ impl Profile {
             });
             if graphical {
                 for (path, job) in jobs.iter_mut() {
-                    if eager_graphics_job(path)
-                        && let Some(job) = job.as_dictionary_mut()
-                    {
-                        job.insert("RunAtLoad".into(), true.into());
+                    if let Some(job) = job.as_dictionary_mut() {
+                        configure_graphics_job(path, job);
                     }
                 }
             }
-        } else if graphical && eager_graphics_job(path) {
-            root.insert("RunAtLoad".into(), true.into());
+        } else if graphical {
+            configure_graphics_job(path, root);
         } else if !core_job(root) {
             return Err(EINVAL);
         }
@@ -254,10 +253,54 @@ impl Profile {
     }
 }
 
+fn configure_graphics_job(path: &str, job: &mut plist::Dictionary) {
+    if eager_graphics_job(path) {
+        job.insert("RunAtLoad".into(), true.into());
+    }
+    // WindowServer and loginwindow both make synchronous preference calls.
+    // If the daemon exits during bootstrap, allow prompt recovery without
+    // replacing an explicit firmware policy or disabling launchd throttling.
+    if path == CFPREFSD_PLIST && !job.contains_key("ThrottleInterval") {
+        job.insert("ThrottleInterval".into(), 3u64.into());
+    }
+    // On 26C62 these jobs repeatedly exit during boot. Keep the initial
+    // launch, endpoints and KeepAlive, but space out subsequent launches.
+    // Do not shorten a longer interval supplied by the firmware.
+    if graphics_retry_backoff(path)
+        && job
+            .get("ThrottleInterval")
+            .is_none_or(|v| v.as_unsigned_integer().is_some_and(|s| s < 30))
+    {
+        job.insert("ThrottleInterval".into(), 30u64.into());
+    }
+}
+
+fn graphics_retry_backoff(path: &str) -> bool {
+    matches!(
+        path.strip_prefix("/System/Library/LaunchDaemons/"),
+        Some(
+            "com.apple.locationd.plist"
+                | "com.apple.uarpd.plist"
+                | "com.apple.uarpassetmanagerd.plist"
+                | "com.apple.sysextd.plist"
+                | "com.apple.KernelEventAgent.plist"
+                | "com.apple.revisiond.plist"
+                | "com.apple.metadata.mds.plist"
+                | "com.apple.watchdogd.plist"
+                | "com.apple.UserEventAgent-System.plist"
+                | "com.apple.analyticsd.plist"
+                | "com.apple.biomed.plist"
+                | "com.apple.cloudd.plist"
+                | "com.apple.nsurlsessiond.plist"
+                | "com.apple.mDNSResponder.plist"
+        )
+    )
+}
+
 fn eager_graphics_job(path: &str) -> bool {
-    // Start the services that lsd calls synchronously while building the
-    // system store. Both the build and their initialization can overlap
-    // WindowServer startup. Other launch conditions stay with the jobs.
+    // Overlap LaunchServices, display and login dependencies that would
+    // otherwise start serially on synchronous XPC requests. Only PID 1's
+    // graphical profile sets RunAtLoad.
     matches!(
         path.strip_prefix("/System/Library/LaunchDaemons/"),
         Some(
@@ -265,6 +308,20 @@ fn eager_graphics_job(path: &str) -> bool {
                 | "com.apple.coreservicesd.plist"
                 | "com.apple.cfprefsd.xpc.daemon.plist"
                 | "com.apple.trustd.plist"
+                | "com.apple.secinitd.plist"
+                | "com.apple.clocksyncd.plist"
+                | "com.apple.colorsync.displayservices.plist"
+                | "com.apple.colorsyncd.plist"
+                | "com.apple.coreservices.appleevents.plist"
+                | "com.apple.storagekitd.plist"
+                | "com.apple.coreservices.sharedfilelistd.plist"
+                | "com.apple.CoreAuthentication.daemon.plist"
+                | "com.apple.biometrickitd.plist"
+                | "com.apple.ctkd.plist"
+                | "com.apple.WindowServer.plist"
+                | "com.apple.hidd.plist"
+                | "com.apple.runningboardd.plist"
+                | "com.apple.AppSSODaemon.plist"
         )
     )
 }
@@ -632,12 +689,123 @@ mod tests {
     }
 
     #[test]
-    fn only_graphical_boots_start_the_system_launchservices_job_early() {
+    fn graphical_retry_limits_preserve_jobs_and_longer_intervals() {
+        let path = "/System/Library/LaunchDaemons/com.apple.locationd.plist";
+        for interval in [None, Some(3u64), Some(90)] {
+            let mut job = Dictionary::new();
+            job.insert("Label".into(), "com.apple.locationd".into());
+            job.insert("KeepAlive".into(), true.into());
+            if let Some(s) = interval {
+                job.insert("ThrottleInterval".into(), s.into());
+            }
+            let original = tempfile::NamedTempFile::new().unwrap();
+            Value::Dictionary(job.clone())
+                .to_file_binary(original.path())
+                .unwrap();
+            for profile in [Profile::FullGraphics, Profile::Unfiltered] {
+                let mut size = 0;
+                let file = profile
+                    .open(path, original.reopen().unwrap(), &mut size)
+                    .unwrap();
+                let mut expected = job.clone();
+                if profile == Profile::FullGraphics {
+                    expected.insert(
+                        "ThrottleInterval".into(),
+                        interval.unwrap_or(0).max(30).into(),
+                    );
+                }
+                assert_eq!(
+                    Value::from_reader(file).unwrap(),
+                    Value::Dictionary(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the prepared firmware registry"]
+    fn graphical_registry_keeps_every_firmware_job_and_endpoint() {
+        let runtime = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
+        let source = std::path::PathBuf::from(runtime)
+            .join("rootfs")
+            .join(&REGISTRY[1..]);
+        let mut size = 0;
+        let file = Profile::FullGraphics
+            .open(REGISTRY, File::open(&source).unwrap(), &mut size)
+            .unwrap();
+        let mut actual = Value::from_reader(file).unwrap();
+        let expected = Value::from_file(&source).unwrap();
+        let jobs = actual
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("LaunchDaemons")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap();
+        let original = expected.as_dictionary().unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap();
+        let mut changed = 0;
+        for (path, job) in jobs.iter_mut() {
+            let prior = &original[path];
+            if prior == job {
+                continue;
+            }
+            changed += 1;
+            let dict = job.as_dictionary_mut().unwrap();
+            if path == CFPREFSD_PLIST
+                && !prior
+                    .as_dictionary()
+                    .unwrap()
+                    .contains_key("ThrottleInterval")
+            {
+                assert_eq!(
+                    dict.remove("ThrottleInterval")
+                        .unwrap()
+                        .as_unsigned_integer(),
+                    Some(3)
+                );
+            }
+            let key = if eager_graphics_job(path) {
+                assert_eq!(dict["RunAtLoad"].as_boolean(), Some(true));
+                "RunAtLoad"
+            } else {
+                assert!(graphics_retry_backoff(path), "{path}");
+                assert_eq!(dict["ThrottleInterval"].as_unsigned_integer(), Some(30));
+                "ThrottleInterval"
+            };
+            match prior.as_dictionary().unwrap().get(key) {
+                Some(v) => {
+                    dict.insert(key.into(), v.clone());
+                }
+                None => {
+                    dict.remove(key);
+                }
+            }
+            assert_eq!(&*job, prior, "{path}");
+        }
+        eprintln!(
+            "graphics registry checked {} jobs, {changed} scheduling changes",
+            jobs.len()
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn only_graphical_boots_start_login_dependencies_early() {
         use std::io::Read;
+        const WINDOW_SERVER: &str = "/System/Library/LaunchDaemons/com.apple.WindowServer.plist";
         let mut jobs = Dictionary::new();
-        for label in CORE.iter().chain(LAUNCH_SERVICES).copied().chain(["other"]) {
+        for label in CORE.iter().chain(LAUNCH_SERVICES).copied().chain([
+            "com.apple.WindowServer",
+            "com.apple.hidd",
+            "com.apple.runningboardd",
+            "com.apple.AppSSODaemon",
+            "other",
+        ]) {
             let mut job = Dictionary::new();
             job.insert("Label".into(), label.into());
+            job.insert("KeepAlive".into(), true.into());
             jobs.insert(
                 format!("/System/Library/LaunchDaemons/{label}.plist"),
                 job.into(),
@@ -649,6 +817,7 @@ mod tests {
             (REGISTRY, Value::Dictionary(registry)),
             (NOTIFYD_PLIST, jobs[NOTIFYD_PLIST].clone()),
             (LSD_PLIST, jobs[LSD_PLIST].clone()),
+            (WINDOW_SERVER, jobs[WINDOW_SERVER].clone()),
         ] {
             let original = tempfile::NamedTempFile::new().unwrap();
             source.to_file_binary(original.path()).unwrap();
@@ -665,9 +834,9 @@ mod tests {
                 let mut view = Vec::new();
                 file.read_to_end(&mut view).unwrap();
                 assert_eq!(size, view.len() as u64);
-                let eager_lsd = profile == Profile::FullGraphics;
-                if path == LSD_PLIST && eager_lsd {
-                    let mut expected = jobs[LSD_PLIST].clone();
+                let graphical = profile == Profile::FullGraphics;
+                if matches!(path, LSD_PLIST | WINDOW_SERVER) && graphical {
+                    let mut expected = jobs[path].clone();
                     expected
                         .as_dictionary_mut()
                         .unwrap()
@@ -706,7 +875,26 @@ mod tests {
                     }
                     for (key, job) in kept {
                         let mut expected = jobs[key].clone();
-                        if eager_lsd && eager_graphics_job(key) {
+                        if graphical
+                            && key
+                                == "/System/Library/LaunchDaemons/com.apple.cfprefsd.xpc.daemon.plist"
+                        {
+                            expected
+                                .as_dictionary_mut()
+                                .unwrap()
+                                .insert("ThrottleInterval".into(), 3u64.into());
+                        }
+                        if graphical
+                            && matches!(
+                                job.as_dictionary().unwrap()["Label"].as_string().unwrap(),
+                                LSD | "com.apple.coreservicesd"
+                                    | "com.apple.cfprefsd.xpc.daemon"
+                                    | "com.apple.WindowServer"
+                                    | "com.apple.hidd"
+                                    | "com.apple.runningboardd"
+                                    | "com.apple.AppSSODaemon"
+                            )
+                        {
                             expected
                                 .as_dictionary_mut()
                                 .unwrap()

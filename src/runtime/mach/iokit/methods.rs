@@ -247,6 +247,7 @@ impl DarwinProcess {
             && data.is_empty()
             && self.iokit.accelerator.wait_pending(connection, input[0])
         {
+            self.remember_gpu_wait(connection, input[0]);
             return Ok(Reply::WaitForGpu);
         }
         let mut values = vec![0u64; n];

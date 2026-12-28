@@ -12,6 +12,10 @@ pub(crate) use vault::{UF_DATAVAULT, vault_ancestor, vault_root};
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod fsmeta;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod wallpaper;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod misses;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use fsmeta::InheritedIndex;
 
 // Reject Win32 path aliases, alternate streams and reserved devices.
@@ -143,7 +147,7 @@ fn guarded_reparse_attribute(path: &Path) -> Option<Result<Leaf, i32>> {
     use std::path::{Component, Prefix};
     use std::sync::OnceLock;
     use windows_sys::Win32::{
-        Foundation::{STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING},
+        Foundation::{STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING},
         Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT},
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     };
@@ -242,7 +246,9 @@ fn guarded_reparse_attribute(path: &Path) -> Option<Result<Leaf, i32>> {
                 birth_time,
             })))
         }
-        STATUS_OBJECT_NAME_NOT_FOUND => Some(Ok(Leaf::Missing)),
+        // A missing parent is common for dyld-only libraries in the OS
+        // cryptex. Avoid walking every prefix again for those misses.
+        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => Some(Ok(Leaf::Missing)),
         _ => None,
     }
 }
@@ -389,6 +395,10 @@ pub struct GuestVfs {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     plugin_root: Option<PathBuf>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    login_wallpaper: Option<tempfile::NamedTempFile>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    misses: Option<Arc<misses::Misses>>,
     pub(crate) storage_classes: Vec<String>,
     index: Arc<FirmwareIndex>,
     /// Read-only installed paths, numbered immediately after the firmware
@@ -497,7 +507,12 @@ impl GuestVfs {
         } else {
             empty_index()
         };
-        Self::with_index(runtime_dir, index)
+        let mut vfs = Self::with_index(runtime_dir, index)?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if vfs.plugin_root.is_some() && !vfs.index.is_empty() {
+            vfs.misses = misses::Misses::new().map(Arc::new);
+        }
+        Ok(vfs)
     }
 
     fn with_index(runtime_dir: PathBuf, index: FirmwareIndex) -> Result<Self, String> {
@@ -518,6 +533,10 @@ impl GuestVfs {
             rootfs_dir,
             data_dir,
             cache_dir,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            login_wallpaper: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            misses: None,
             storage_classes: Vec::new(),
             plugin_root: std::env::var_os("WSM_REIMS_DLL")
                 .map(PathBuf::from)
@@ -547,6 +566,10 @@ impl GuestVfs {
             data_dir: runtime_dir.join("Data"),
             cache_dir: runtime_dir.join("cache"),
             plugin_root: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            login_wallpaper: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            misses: None,
             storage_classes: Vec::new(),
             runtime_dir,
             index: Arc::new(empty_index()),
@@ -581,6 +604,8 @@ impl GuestVfs {
             data_dir: self.data_dir.clone(),
             cache_dir: self.cache_dir.clone(),
             plugin_root: self.plugin_root.clone(),
+            login_wallpaper: None,
+            misses: self.misses.clone(),
             index: Arc::clone(&self.index),
             policy: Arc::clone(&self.policy),
             dyld_views: self.dyld_views.clone(),
@@ -877,6 +902,10 @@ impl GuestVfs {
         }
         // Built-in macOS firmlink/symlink aliases when fsmeta doesn't list them
         match canonical_path {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            wallpaper::SELECTOR if self.login_wallpaper.is_some() => {
+                return None;
+            }
             // SetupAssistant resolves installed-system paths through the
             // Data volume role. Keep all resolution in the guest namespace.
             "/.resolve/33" if self.index.find(canonical_path).is_none() => {
@@ -1165,6 +1194,22 @@ impl GuestVfs {
 
         // 3. Check `fsmeta.bin` index
         if let Some((i, entry)) = self.root_entry(&canonical) {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if canonical == wallpaper::SELECTOR && let Some(file) = &self.login_wallpaper {
+                return Ok(GuestStat {
+                    dev: firmware_device(&canonical),
+                    canonical_path: canonical,
+                    host_path: Some(file.path().to_owned()),
+                    ino: i as u64 + 2,
+                    mode: S_IFREG | 0o444,
+                    uid: entry.uid,
+                    gid: entry.gid,
+                    size: wallpaper::SIZE,
+                    birth_time: None,
+                    bsd_flags: entry.bsd_flags as u32,
+                    symlink_target: None,
+                });
+            }
             // Attributes are served from the immutable firmware index. Only
             // callers that access a host object need a checked host path. An
             // indexed directory descriptor initially represents its catalog.
@@ -1216,7 +1261,14 @@ impl GuestVfs {
                 canonical.trim_start_matches("/Library/"),
             )?)
         } else {
-            Some(checked_child_info(&self.rootfs_dir, rel)?)
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let result = match &self.misses {
+                Some(misses) => misses.check(&self.rootfs_dir, rel)?,
+                None => Some(checked_child_info(&self.rootfs_dir, rel)?),
+            };
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            let result = Some(checked_child_info(&self.rootfs_dir, rel)?);
+            result
         };
         if let Some((direct, md)) = direct.and_then(CheckedChild::existing) {
             let (dev, ino) = self.intern_ino(firmware_device(&canonical), &canonical);

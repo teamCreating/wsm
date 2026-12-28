@@ -3,6 +3,10 @@
 #include <cstring>
 #include <memory>
 
+// The translator allocates many short-lived IR nodes and register lists.
+// Define the C++ new/delete replacements in exactly one translation unit.
+#include <mimalloc-new-delete.h>
+
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -246,6 +250,10 @@ WsmDynarmicJit* wsm_dynarmic_create(const WsmDynarmicConfig* config) {
 
 void wsm_dynarmic_destroy(WsmDynarmicJit* jit) {
     delete jit;
+}
+
+void wsm_dynarmic_pretranslate(WsmDynarmicJit* jit, uint64_t location) {
+    jit->jit->Pretranslate(location);
 }
 
 uint32_t wsm_dynarmic_run(WsmDynarmicJit* jit) {

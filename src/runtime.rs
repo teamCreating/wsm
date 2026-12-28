@@ -150,6 +150,8 @@ pub struct DarwinProcess {
     pgid: u32,
     ppid: u32,
     children: BTreeMap<u32, std::process::Child>,
+    standby: Option<std::sync::mpsc::Receiver<std::process::Child>>,
+    boot_priority: bool,
     exec_pending: bool,
     sandboxed: bool,
     rng_state: u64,
@@ -256,6 +258,7 @@ impl DarwinProcess {
             envp,
         )?;
         vfs.storage_classes = signature::storage_classes(&mut vfs, &loaded);
+        vfs.configure_login_wallpaper(&loaded.canonical_exe_path);
         let mut ctx = ThreadContext::default();
         ctx.pc = loaded.entry_pc;
         ctx.sp = loaded.initial_sp;
@@ -326,6 +329,8 @@ impl DarwinProcess {
             pgid: 0,
             ppid: GUEST_PPID,
             children: Default::default(),
+            standby: None,
+            boot_priority: false,
             exec_pending: false,
             sandboxed: false,
             rng_state: 0x8812_3456_789A_BCDE,
@@ -335,13 +340,28 @@ impl DarwinProcess {
 
     /// Execute the loaded macOS binary on `x86sim/dynarmic` until it exits or faults.
     pub fn run(&mut self) -> Result<i32, String> {
+        if self.ipc.pid() == 1 && self.loaded.canonical_exe_path == "/sbin/launchd" {
+            crate::session::precompile(&self.vm);
+            self.prepare_workers();
+        }
         let mut diagnostics = boot_diagnostics::Sampler::start(self);
-        let mut cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
+        let mut idle = crate::session::IdleWindow::new();
+        let mut cpu = if self.loaded.canonical_exe_path == "/usr/libexec/xpcproxy" {
+            DynarmicCpu::new_for_proxy(&mut self.vm, &self.clock)?
+        } else {
+            DynarmicCpu::new(&mut self.vm, &self.clock, 0)?
+        };
         loop {
             if let Some(sig) = self.ipc.pending_termination() {
                 let code = 128 + sig as i32;
                 self.exit_code = Some(code);
                 return Ok(code);
+            }
+            if self.gpu_wait_pending() {
+                boot_diagnostics::measure(&mut diagnostics, "sched", || {
+                    self.schedule_threads(&mut cpu);
+                });
+                continue;
             }
             let step = boot_diagnostics::measure(&mut diagnostics, "jit", || {
                 cpu.run_slice(&mut self.vm, &self.clock, &mut self.ctx)
@@ -372,13 +392,19 @@ impl DarwinProcess {
                     }
                     if std::mem::take(&mut self.exec_pending) {
                         diagnostics = boot_diagnostics::Sampler::start(self);
-                        cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
+                        if !cpu.reuse_after_exec(&mut self.vm)? {
+                            cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
+                        }
                         continue;
                     }
                     if !self.can_continue_io(num) {
+                        let before = std::time::Instant::now();
                         boot_diagnostics::measure(&mut diagnostics, "sched", || {
                             self.schedule_threads(&mut cpu);
                         });
+                        if idle.trim(before) {
+                            cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
+                        }
                     }
                 }
                 StepExit::Halted { reason: 0 } => {
@@ -484,6 +510,14 @@ impl DarwinProcess {
 
     fn update_commpage_on_svc(&mut self) {
         let (now_ticks, quiescent) = self.clock.tick_quiescent();
+        if self.boot_priority && now_ticks >= 90 * crate::commpage::APPLE_TIMEBASE_HZ {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+            };
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+            self.boot_priority = false;
+            self.standby = None;
+        }
         self.vm.write_bytes_force(
             COMMPAGE_RW_BASE + COMM_PAGE_APPROX_TIME_OFF as u64,
             &now_ticks.to_le_bytes(),
@@ -1289,7 +1323,8 @@ impl DarwinProcess {
             363 | 369 | 374 | 375 => self.sys_kevent(num, raw_num == 0),
             301..=308 | 312 => self.sys_psynch(num, raw_num == 0),
             // Thread lifecycle, workqueue, thread_selfid, bsdthread_ctl and ulocks
-            111
+            93
+            | 111
             | 328
             | 329
             | 334
@@ -1298,6 +1333,7 @@ impl DarwinProcess {
             | 293
             | 366..=368
             | 372
+            | 407
             | 410
             | 423
             | 478

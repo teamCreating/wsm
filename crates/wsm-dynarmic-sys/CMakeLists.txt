@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 project(wsm_dynarmic_bridge LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -27,6 +27,9 @@ if(NOT EXISTS "${DYNARMIC_ROOT}/CMakeLists.txt" OR NOT EXISTS "${DYNARMIC_ROOT}/
     message(FATAL_ERROR "Initialize the Dynarmic dependencies from the WSM repository root with git submodule update --init --recursive")
 endif()
 add_subdirectory("${DYNARMIC_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/dynarmic_build" EXCLUDE_FROM_ALL)
+if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(dynarmic PRIVATE "$<$<CONFIG:Release>:/Ob3>")
+endif()
 
 # WSM enables Darwin's EL0 top-byte ignore for guest data accesses.
 # Apply the same address calculation to inline page-table lookups and the
@@ -167,11 +170,13 @@ string(REPLACE "    } lf_map;" [=[    };
         void Clear() { if (owner.atomic_patch_sites) mirror.Clear(); }
         size_t MemoryBytes() const { return mirror.MemoryBytes(); }
     } lf_map{*this, {}};]=] emit_header "${emit_header}")
+include(block_cache.cmake)
 file(GENERATE OUTPUT "${WSM_DYNARMIC_OVERLAY}/${WSM_DYNARMIC_EMIT_HEADER}" CONTENT "${emit_header}")
 target_include_directories(dynarmic BEFORE PRIVATE "${WSM_DYNARMIC_OVERLAY}")
 # Rebuild when the overlay changes even on MSVC installations where Ninja
 # cannot decode the localized /showIncludes output.
-string(SHA256 overlay_hash "${memory_header}${memory_impl}${emit_header}")
+file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/cpp/block_capture.h" capture_hash)
+string(SHA256 overlay_hash "${memory_header}${memory_impl}${emit_header}${assembler}${emitter}${capture_hash}")
 target_compile_definitions(dynarmic PRIVATE "WSM_DYNARMIC_OVERLAY=${overlay_hash}")
 
 add_library(wsm_dynarmic_bridge STATIC
@@ -198,6 +203,7 @@ target_compile_definitions(dynarmic PRIVATE "WSM_DYNARMIC_ABI_HASH=${dynarmic_ab
 target_compile_definitions(wsm_dynarmic_bridge PRIVATE "WSM_DYNARMIC_ABI_HASH=${dynarmic_abi_hash}")
 
 target_include_directories(wsm_dynarmic_bridge PRIVATE
+    "${MIMALLOC_INCLUDE_DIR}"
     "${DYNARMIC_ROOT}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/cpp"
 )

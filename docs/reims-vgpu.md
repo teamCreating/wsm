@@ -55,6 +55,22 @@ try {
 
 ### 60 秒启动验收
 
+图形启动保留完整的 LaunchDaemons 和 LaunchAgents 列表。PID 1 读取作业配置时，WSM 为部分显示、登录和 LaunchServices 依赖设置 `RunAtLoad`，让它们并行初始化。
+
+对于 26C62 上短时间内反复退出的 [14 个后台作业](../src/runtime/boot.rs)，图形配置将 `ThrottleInterval` 下限调至 30 秒。这些作业的首次启动条件、KeepAlive 和服务端点均保留。该间隔在本次图形会话中持续有效，可能延后服务退出后的恢复。WindowServer 和 loginwindow 都同步读取偏好，因此当固件未指定间隔时，为 `cfprefsd` 设置 3 秒间隔以便更快恢复。固件文件保持原样。可以运行以下检查，逐项核对本地固件作业和默认壁纸。
+
+```powershell
+cargo test --locked --release --lib -- --ignored graphical_registry_keeps_every_firmware_job_and_endpoint decoded_stock_still_is_local_to_security_agent --test-threads=1 --nocapture
+```
+
+当 `xpcproxy` 通过 `exec` 切换到目标程序时，WSM 会重建客体页表映射并逐条核对已翻译的指令及其执行权限。发生变化的页会使关联代码块失效。若指令记录不完整或无法保留页表地址，WSM 会创建新的 JIT。
+
+图形会话在进程间共享一块 768 MiB 的非可执行内存，缓存可重定位的翻译结果。各进程重新核对指令与执行权限，在私有 JIT 中重建分支和回调。空闲服务可以释放大块私有翻译缓存。退出时只将实际用过的客体代码位置和浮点控制位保存到 `%LOCALAPPDATA%\WSM\graphics-v1.pcs`。下次启动从当前固件映射并行预编译，不从磁盘加载宿主机器码。首次没有位置缓存时按需编译。设置 `WSM_DISABLE_BLOCK_CACHE=1` 可关闭共享翻译、预编译及配套工作进程调度优化。
+
+启动早期，launchd 预创建等待任务的宿主进程，登录依赖的执行线程获得较高优先级。会话运行 90 秒后，工作线程在下次系统调用时恢复普通优先级。同一次启动只共享只读 System 和 usr/lib 目录中查无此文件的结果，Data 卷仍按当前内容解析。
+
+仅当原厂两个壁纸符号链接都匹配时，SecurityAgent 才使用固件配套的 DefaultAerial.jpg。宿主按虚拟显示器的 1920×1080 尺寸预解码，进程结束时删除临时位图。链接变更、文件缺失或解码失败均沿用原路径。账户、头像、密码框及整个登录界面仍由本次启动的客体生成和合成。
+
 以下测试使用已初始化的 Data 卷和完整固件作业集，从启动宿主会话前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并观察 SecurityAgent 启动后本次会话实际呈现的画面。自动探测要求广域画面持续至少五秒，目视验收用 `WSM_CAPTURE_FRAMES_DIR` 留下的帧确认账户入口或登录控件已出现。目标是第一张可确认的登录界面帧早于 60 秒。流程无需键鼠输入，首次启动和 LaunchServices 首次建库不计入验收。
 
 ```powershell

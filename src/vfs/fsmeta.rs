@@ -135,9 +135,20 @@ pub(super) fn open(path: &Path) -> Result<FirmwareIndex, String> {
         .open(path)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
-    let mapping = section(file.as_raw_handle(), PAGE_READONLY, len)
+    let mapping: Section<u8> = section(file.as_raw_handle(), PAGE_READONLY, len)
         .and_then(|handle| Section::map(handle, len, Some(file)))
         .map_err(|e| format!("map fsmeta.bin: {e}"))?;
+    // Validation reads the whole catalog. Let Windows combine cold page-ins
+    // for this first reader. Inherited views do not repeat the prefetch.
+    if len >= 1 << 20 {
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        let range = WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: mapping.view.cast_mut().cast(),
+            NumberOfBytes: len,
+        };
+        // This is a read-ahead hint only. A failure falls back to page faults.
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) };
+    }
     // This is the sole publication point. Validate every entry, string, and
     // xattr before copying the table into an anonymous read-only section.
     let (data, words) = FsMetaView::new(IndexData::Mapping(mapping))
@@ -155,6 +166,7 @@ pub(super) fn open(path: &Path) -> Result<FirmwareIndex, String> {
 /// process and are never exposed as guest descriptors or environment values.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InheritedIndex {
+    misses: Option<String>,
     file: usize,
     data: usize,
     table: usize,
@@ -183,6 +195,7 @@ impl GuestVfs {
         // On partial failure launch_child terminates the unstarted worker,
         // releasing any already-duplicated handles there.
         Ok(Some(InheritedIndex {
+            misses: self.misses.as_ref().map(|m| m.name().to_owned()),
             file: duplicate(file.as_raw_handle(), child, FILE_READ_ATTRIBUTES)?,
             data: duplicate(data.handle.as_raw_handle(), child, FILE_MAP_READ)?,
             table: duplicate(table.handle.as_raw_handle(), child, FILE_MAP_READ)?,
@@ -198,6 +211,10 @@ impl GuestVfs {
             return Self::open(runtime);
         };
         let runtime = std::path::absolute(runtime).map_err(|e| e.to_string())?;
+        let misses = index
+            .misses
+            .as_deref()
+            .and_then(super::misses::Misses::open);
         let (data, table) = index
             .attach(&runtime.join("fsmeta.bin"))
             .map_err(|e| format!("inherit fsmeta.bin: {e}"))?;
@@ -206,7 +223,9 @@ impl GuestVfs {
             IndexData::Mapping(table),
         )
         .map_err(|e| e.to_string())?;
-        Self::with_index(runtime, index)
+        let mut vfs = Self::with_index(runtime, index)?;
+        vfs.misses = misses.map(std::sync::Arc::new);
+        Ok(vfs)
     }
 }
 

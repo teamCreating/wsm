@@ -44,6 +44,10 @@ typedef struct WsmDynarmicConfig {
     uint8_t check_halt_on_memory_access;
 } WsmDynarmicConfig;
 
+void wsm_dynarmic_set_block_cache(void* base, uint32_t bytes);
+uint32_t wsm_dynarmic_cache_hits();
+size_t wsm_dynarmic_profile(void* base, uint64_t* out, size_t capacity);
+void wsm_dynarmic_pretranslate(WsmDynarmicJit* jit, uint64_t location);
 WsmDynarmicJit* wsm_dynarmic_create(const WsmDynarmicConfig* config);
 void wsm_dynarmic_destroy(WsmDynarmicJit* jit);
 

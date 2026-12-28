@@ -6,5 +6,8 @@ license = "GPL-3.0-only"
 publish = false
 description = "FFI bindings to x86sim/dynarmic (0BSD) for WSM AArch64/arm64e execution on Windows x64"
 
+[dependencies]
+libmimalloc-sys = "0.1.49"
+
 [build-dependencies]
 cmake = "0.1"

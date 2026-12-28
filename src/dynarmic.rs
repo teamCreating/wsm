@@ -216,12 +216,14 @@ struct CallbackBridge {
     vm: *mut VmSpace,
     clock: *const HostClock,
     pending_exit: Option<StepExit>,
+    exec_code: Option<Vec<(u64, u32)>>,
 }
 
 /// AArch64/arm64e execution engine backed by `x86sim/dynarmic`.
 pub struct DynarmicCpu {
     jit: *mut ffi::WsmDynarmicJit,
     bridge: Box<CallbackBridge>,
+    page_table: *mut *mut c_void,
     /// Heap-pinned TLS slots so Dynarmic's inline `MRS/MSR TPIDR*_EL0` pointers stay valid.
     tpidr_el0: Box<u64>,
     tpidrro_el0: Box<u64>,
@@ -242,6 +244,7 @@ impl DynarmicCpu {
             vm: vm as *mut VmSpace,
             clock: clock as *const HostClock,
             pending_exit: None,
+            exec_code: None,
         });
 
         let bridge_ptr = (&mut *bridge as *mut CallbackBridge) as *mut c_void;
@@ -282,6 +285,12 @@ impl DynarmicCpu {
             check_halt_on_memory_access: 1,
         };
 
+        if let Some(cache) = crate::session::worker_cache() {
+            // The worker pins its private view for the lifetime of the process.
+            unsafe {
+                ffi::wsm_dynarmic_set_block_cache(cache.page_ptr(0).cast(), cache.len() as u32);
+            }
+        }
         let jit = unsafe { ffi::wsm_dynarmic_create(&cfg) };
         if jit.is_null() {
             return Err("wsm_dynarmic_create returned null".into());
@@ -291,9 +300,44 @@ impl DynarmicCpu {
         Ok(Self {
             jit,
             bridge,
+            page_table: cfg.page_table,
             tpidr_el0,
             tpidrro_el0,
         })
+    }
+
+    // xpcproxy soon execs the service it was asked to launch. Retain the
+    // instruction words seen by the translator for this one transition.
+    pub(crate) fn new_for_proxy(vm: &mut VmSpace, clock: &HostClock) -> Result<Self, String> {
+        let mut cpu = Self::new(vm, clock, 0)?;
+        cpu.bridge.exec_code = Some(Vec::new());
+        Ok(cpu)
+    }
+
+    pub(crate) fn reuse_after_exec(&mut self, vm: &mut VmSpace) -> Result<bool, String> {
+        use crate::vm::{GUEST_PAGE_MASK, GUEST_PAGE_SIZE};
+        let Some(words) = self.bridge.exec_code.take() else {
+            return Ok(false);
+        };
+        if self.page_table.is_null() || self.page_table != vm.page_table_ptr() {
+            return Ok(false);
+        }
+        GuestPointerKeys::initialize(vm)?;
+        // Recheck every translated instruction, including execute permission.
+        // A changed page also invalidates blocks that straddle its boundary.
+        // This replaces the blanket invalidations queued by the new loader.
+        let mut changed = std::collections::BTreeSet::new();
+        for (pc, word) in words {
+            if vm.fetch_code_u32(pc) != Some(word) {
+                changed.insert(pc & !GUEST_PAGE_MASK);
+            }
+        }
+        vm.take_icache_invalidations();
+        for base in changed {
+            self.invalidate_cache_range(base, GUEST_PAGE_SIZE);
+        }
+        self.clear_exclusive_state();
+        Ok(true)
     }
 
     pub fn load_context(&mut self, ctx: &ThreadContext) {
@@ -375,6 +419,12 @@ impl DynarmicCpu {
 
     pub(crate) fn clear_exclusive_state(&mut self) {
         unsafe { ffi::wsm_dynarmic_clear_exclusive_state(self.jit) }
+    }
+
+    pub(crate) fn pretranslate(&mut self, vm: &mut VmSpace, clock: &HostClock, location: u64) {
+        self.bridge.vm = vm;
+        self.bridge.clock = clock;
+        unsafe { ffi::wsm_dynarmic_pretranslate(self.jit, location) }
     }
 
     /// Return Halted(0) on quantum expiration so a task can rotate guest threads.
@@ -497,7 +547,19 @@ unsafe extern "C" fn cb_memory_read_code(
 ) -> u8 {
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &*b.vm };
-    if let Some(word) = vm.fetch_code_u32(vaddr) {
+    let instruction = vm.fetch_code_u32(vaddr);
+    if let Some(words) = &mut b.exec_code {
+        // Bound storage even for a proxy that never execs. A translated
+        // fetch fault also requires a fresh CPU in the next image.
+        if let Some(word) = instruction
+            && words.len() < 262_144
+        {
+            words.push((vaddr, word));
+        } else {
+            b.exec_code = None;
+        }
+    }
+    if let Some(word) = instruction {
         unsafe { *out_insn = word };
         1
     } else {

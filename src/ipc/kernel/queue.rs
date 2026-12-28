@@ -605,6 +605,48 @@ mod tests {
     }
 
     #[test]
+    fn send_right_snapshot_checks_local_urefs_without_consuming_them() {
+        let mut client = Client::default();
+        let port = client.allocate(1).unwrap();
+        let other = client.allocate(1).unwrap();
+        assert_eq!(client.insert(port, port, 20), 0);
+        let query = || {
+            vec![
+                Poll::SendRight(port),
+                Poll::SendRight(other),
+                Poll::SendRight(0),
+            ]
+        };
+        assert_eq!(
+            client.poll(query()),
+            [true, false, false].map(Readiness::SendRight)
+        );
+        assert_eq!(client.refs(port, 0), Ok(1));
+        assert_eq!(client.deallocate(port), 0);
+        assert_eq!(client.poll(query()), [false; 3].map(Readiness::SendRight));
+        assert_eq!(client.refs(port, 1), Ok(1));
+    }
+
+    #[test]
+    fn bulk_uref_release_notifies_only_on_the_last_send() {
+        let mut client = Client::default();
+        let watched = client.allocate(1).unwrap();
+        let target = client.allocate(1).unwrap();
+        assert_eq!(client.insert(watched, watched, 20), 0);
+        assert_eq!(client.notify_no_senders(watched, target, 21, 1), Ok(0));
+        assert_eq!(client.modify(watched, 0, 10), 0);
+        assert_eq!(client.modify(watched, 0, -12), INVALID_VALUE);
+        assert_eq!(client.modify(watched, 0, -7), 0);
+        assert_eq!(client.ready_port(target), Ok(0));
+        assert_eq!(client.modify(watched, 0, 65535), 0);
+        assert_eq!(client.modify(watched, 0, -4), 0);
+        assert_eq!(client.refs(watched, 0), Ok(65535));
+        assert_eq!(client.ready_port(target), Ok(0));
+        assert_eq!(client.modify(watched, 0, -65535), 0);
+        assert_eq!(client.ready_port(target), Ok(target));
+    }
+
+    #[test]
     fn no_senders_fires_for_consumed_destinations_and_vouchers() {
         for bits in [17, 20, 19 | (17 << 16)] {
             let mut client = Client::default();

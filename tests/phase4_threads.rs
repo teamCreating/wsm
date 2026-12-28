@@ -579,13 +579,23 @@ fn mach_self_suspend_requires_a_resume_for_each_hold() {
 
 #[test]
 fn suspended_thread_resumes_on_targeted_signal() {
+    interrupt_thread_wait(410);
+}
+
+#[test]
+fn empty_select_resumes_on_targeted_signal() {
+    interrupt_thread_wait(93);
+}
+
+fn interrupt_thread_wait(syscall: u32) {
     let f = Fixture::new();
     let mut p = f.spawn("/").unwrap();
     let start = code(
         &mut p,
         &[
             mov(0, 0),
-            mov(16, 410),
+            mov(4, 0), // null select timeout, nfds = 0
+            mov(16, syscall),
             SVC,
             0xf9000060, // str x0,[x3]
             mov(16, 372),

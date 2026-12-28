@@ -15,7 +15,9 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::ipc::{Kernel, Reply, Request};
 
+mod blocks;
 mod job;
+pub(crate) use blocks::{IdleWindow, precompile, worker_cache};
 
 const SESSION_ENV: &str = "WSM_SESSION";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -257,6 +259,8 @@ pub fn launch_worker_with_profile(phase5: bool) -> io::Result<Option<i32>> {
     let job = job::WorkerJob::new()?;
     let kernel = Arc::new(Kernel::default());
     let mut worker = Command::new(env::current_exe()?);
+    let cache = blocks::Cache::new(phase5);
+    cache.configure(&mut worker);
     if phase5 {
         worker.env("WSM_PHASE5", "1");
     }
@@ -271,6 +275,7 @@ pub fn launch_worker_with_profile(phase5: bool) -> io::Result<Option<i32>> {
 /// Own a dedicated daemon and launch multiple workers in its namespace.
 pub struct Session {
     phase5: bool,
+    cache: blocks::Cache,
     daemon: Child,
     endpoint: String,
     job: job::WorkerJob,
@@ -305,6 +310,7 @@ impl Session {
         let mut startup = BufReader::new(daemon.stdout.take().unwrap());
         let mut session = Self {
             phase5,
+            cache: blocks::Cache::new(phase5),
             daemon,
             endpoint: String::new(),
             job,
@@ -317,6 +323,7 @@ impl Session {
     }
 
     pub fn configure<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
+        self.cache.configure(cmd);
         if self.phase5 {
             cmd.env("WSM_PHASE5", "1");
         }

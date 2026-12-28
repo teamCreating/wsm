@@ -16,6 +16,7 @@ const ENOEXEC: i32 = 8;
 
 #[derive(Serialize, Deserialize)]
 struct Start {
+    boot_priority: bool,
     firmware: Option<crate::vfs::InheritedIndex>,
     zero_table: Option<usize>,
     nice: i32,
@@ -38,8 +39,21 @@ struct Start {
 /// The first four bytes on stdout acknowledge loading before any guest code runs.
 pub fn run_child() -> Result<i32, String> {
     let runtime = std::env::args_os().nth(2).ok_or("missing runtime")?;
-    let start: Start =
-        serde_json::from_reader(io::stdin().lock().take(8 << 20)).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(8 << 20)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        // The parent closed an unused standby worker before submitting a job.
+        return Ok(0);
+    }
+    let start: Start = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    drop(bytes);
+    if start.boot_priority {
+        graphics_priority(start.argv.get(1).map(String::as_str).unwrap_or_default());
+    }
     let mut child = DarwinProcess::from_argv(
         // SAFETY: the private spawn pipe supplies a fresh read-only
         // DuplicateHandle of the parent's untouched zero section.
@@ -52,6 +66,7 @@ pub fn run_child() -> Result<i32, String> {
         false,
         start.trace,
     )?;
+    child.boot_priority = start.boot_priority;
     child.trace_exec = start.trace_exec;
     child.sandboxed = start.sandboxed;
     child.nice = start.nice;
@@ -98,6 +113,43 @@ pub fn run_child() -> Result<i32, String> {
         );
     }
     result
+}
+
+// Process-local worker thread only. The first trap after the initial boot
+// window restores normal priority using the session's shared clock.
+fn graphics_priority(label: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    let priority = if matches!(
+        label,
+        "com.apple.launchd"
+            | "com.apple.WindowServer"
+            | "com.apple.hidd"
+            | "com.apple.runningboardd"
+            | "com.apple.opendirectoryd"
+            | "com.apple.cfprefsd.xpc.daemon"
+            | "com.apple.notifyd"
+            | "com.apple.authd"
+            | "com.apple.lsd"
+            | "com.apple.coreservices.launchservicesd"
+            | "com.apple.coreservices.appleevents"
+            | "com.apple.securityd"
+            | "com.apple.distnoted.xpc.daemon"
+            | "com.apple.coremedia.videodecoder"
+            | "com.apple.CoreAuthentication.daemon"
+            | "com.apple.storagekitd"
+    ) || label.starts_with("com.apple.security.agent.login.")
+        || label.starts_with("com.apple.loginwindow.")
+    {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), priority);
+    }
 }
 
 impl DarwinProcess {
@@ -190,12 +242,8 @@ impl DarwinProcess {
         if count == 0 || count > 64 || 8 + count * stride > size {
             return false;
         }
-        (0..count).any(|i| {
-            self.vm
-                .read_cstring(ptr + 8 + i * stride, 128)
-                .as_deref()
-                == Some("Sandbox")
-        })
+        (0..count)
+            .any(|i| self.vm.read_cstring(ptr + 8 + i * stride, 128).as_deref() == Some("Sandbox"))
     }
 
     fn file_actions(
@@ -382,8 +430,9 @@ impl DarwinProcess {
             };
             self.reset_iokit();
             vfs.storage_classes = signature::storage_classes(&mut vfs, &loaded);
+            vfs.configure_login_wallpaper(&loaded.canonical_exe_path);
             self.vfs = vfs;
-            self.vm = vm;
+            self.vm.replace_for_exec(vm);
             self.loaded = loaded;
             self.cwd = cwd;
             self.sandboxed = sandboxed;
@@ -414,6 +463,9 @@ impl DarwinProcess {
             .stage_ports(Some(ticket), ports)
             .map_err(|_| EINVAL)?;
         let start = Start {
+            boot_priority: self.boot_priority
+                && self.ipc.pid() == 1
+                && program == "/usr/libexec/xpcproxy",
             firmware: None,
             zero_table: None,
             nice: self.nice,
@@ -438,15 +490,7 @@ impl DarwinProcess {
         result
     }
 
-    fn launch_child(
-        &mut self,
-        mut start: Start,
-        pidp: u64,
-        fds: &BTreeMap<i32, FdEntry>,
-    ) -> Result<(), i32> {
-        if self.children.len() >= 2048 {
-            return Err(35);
-        }
+    fn worker_command(&mut self) -> Result<Command, i32> {
         let mut exe = std::env::current_exe().map_err(|_| ENOENT)?;
         if exe
             .parent()
@@ -466,13 +510,54 @@ impl DarwinProcess {
         if let Some(profile) = std::env::var_os("WSM_BOOT_DIAGNOSTICS_DIR") {
             cmd.env("WSM_BOOT_DIAGNOSTICS_DIR", profile);
         }
-        let mut child = cmd
-            .arg("--spawn-worker")
+        cmd.arg("--spawn-worker")
             .arg(&self.vfs.runtime_dir)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|_| 35)?;
+            .stdout(Stdio::piped());
+        Ok(cmd)
+    }
+
+    // Overlap Windows process creation with the preceding launchd job. The
+    // next worker blocks on its private stdin, without a guest task, PID,
+    // ports, credentials or descriptors until launchd submits the spawn.
+    pub(super) fn prepare_workers(&mut self) {
+        if crate::session::worker_cache().is_none() || std::env::var_os("WSM_REIMS_DLL").is_none() {
+            return;
+        }
+        graphics_priority("com.apple.launchd");
+        self.boot_priority = true;
+        let Ok(mut cmd) = self.worker_command() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("wsm-standby".into())
+            .spawn(move || {
+                while let Ok(child) = cmd.spawn() {
+                    if tx.send(child).is_err() {
+                        break;
+                    }
+                }
+            })
+            .is_ok()
+        {
+            self.standby = Some(rx);
+        }
+    }
+
+    fn launch_child(
+        &mut self,
+        mut start: Start,
+        pidp: u64,
+        fds: &BTreeMap<i32, FdEntry>,
+    ) -> Result<(), i32> {
+        if self.children.len() >= 2048 {
+            return Err(35);
+        }
+        let mut child = match self.standby.as_ref().and_then(|rx| rx.recv().ok()) {
+            Some(child) => child,
+            None => self.worker_command()?.spawn().map_err(|_| 35)?,
+        };
         let mut out = child.stdout.take().unwrap();
         let mut bytes = [0; 4];
         start.zero_table = self.vm.duplicate_zero_table(child.as_raw_handle());

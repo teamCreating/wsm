@@ -1,5 +1,6 @@
 //! Raw FFI bindings to WSM's bundled `x86sim/dynarmic` (0BSD) AArch64/arm64e JIT backend.
 
+use libmimalloc_sys as _;
 use std::ffi::c_void;
 
 pub const HALT_STEP: u32 = 0x0000_0001;
@@ -62,6 +63,10 @@ pub struct WsmDynarmicConfig {
 }
 
 unsafe extern "C" {
+    pub fn wsm_dynarmic_set_block_cache(base: *mut c_void, bytes: u32);
+    pub fn wsm_dynarmic_cache_hits() -> u32;
+    pub fn wsm_dynarmic_profile(base: *mut c_void, out: *mut u64, capacity: usize) -> usize;
+    pub fn wsm_dynarmic_pretranslate(jit: *mut WsmDynarmicJit, location: u64);
     pub fn wsm_dynarmic_create(config: *const WsmDynarmicConfig) -> *mut WsmDynarmicJit;
     pub fn wsm_dynarmic_destroy(jit: *mut WsmDynarmicJit);
     pub fn wsm_dynarmic_run(jit: *mut WsmDynarmicJit) -> u32;

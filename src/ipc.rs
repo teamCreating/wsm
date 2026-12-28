@@ -152,12 +152,14 @@ pub(crate) const MAX_POLL: usize = 1024;
 pub(crate) enum Poll {
     Port(u32),
     Process(u32),
+    SendRight(u32),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Readiness {
     Port(Kr<Option<(u32, u32)>>),
     Process(Option<u32>),
+    SendRight(bool),
 }
 
 /// One guest process as observed under the session kernel's state lock.

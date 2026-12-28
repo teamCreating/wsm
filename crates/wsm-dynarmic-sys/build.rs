@@ -19,6 +19,10 @@ fn find_vs_ninja() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=CMakeLists.txt");
+    println!("cargo:rerun-if-changed=block_cache.cmake");
+    println!("cargo:rerun-if-changed=cpp/block_cache.inc");
+    println!("cargo:rerun-if-changed=cpp/block_capture.h");
+    println!("cargo:rerun-if-changed=../../vendor/dynarmic/externals/xbyak/xbyak/xbyak.h");
     println!("cargo:rerun-if-changed=cpp/wsm_dynarmic.h");
     println!("cargo:rerun-if-changed=cpp/wsm_dynarmic.cpp");
     println!("cargo:rerun-if-changed=boost_shim/boost/variant.hpp");
@@ -27,6 +31,10 @@ fn main() {
     println!("cargo:rerun-if-changed=../../vendor/dynarmic/src");
 
     let mut cfg = cmake::Config::new(".");
+    cfg.define(
+        "MIMALLOC_INCLUDE_DIR",
+        std::env::var_os("DEP_MIMALLOC_INCLUDE_DIR").expect("libmimalloc-sys header directory"),
+    );
     cfg.profile("Release");
     if cfg!(windows) {
         if let Some(ninja) = find_vs_ninja() {
