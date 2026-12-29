@@ -1925,6 +1925,14 @@ impl Kernel {
                 drop(state);
                 return Reply::Value(self.presenter.lock().unwrap().watch(rect, pixels));
             }
+            Request::WatchFrameMatch(rect, bgra, max_different) => {
+                drop(state);
+                return Reply::Value(self.presenter.lock().unwrap().watch_match(
+                    rect,
+                    bgra,
+                    max_different,
+                ));
+            }
             Request::FrameChange => {
                 drop(state);
                 return Reply::Serial(self.presenter.lock().unwrap().change_qpc);

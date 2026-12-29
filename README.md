@@ -29,6 +29,8 @@ Git 从 [WSM 维护的 Dynarmic 分支](https://github.com/yushu789/dynarmic/tre
 
 ## Phase 5 系统服务与图形登录验收
 
+[AppKit 按钮延迟测试](docs/appkit-probe.md)使用 GitHub Actions 构建的原生 arm64 程序，在 WSM 桌面上测量 100 次鼠标按下到按钮文字切换的时间，报告 P50、P95 和 P99。
+
 **系统服务、网络配置、目录认证、`launchctl print` 与图形登录已全部通过固件验收。** 在 macOS 27.3（26C62，j313ap）上，`launchd` 注册了 383 个系统作业和 686 个 Mach 端点。`cfprefsd` 按需启动后，第二个 `defaults` 客户端成功读回随机值，测试也核对了磁盘上的 plist。详见[服务与网络实测](docs/phase5-services.md)。
 
 先按下方 Phase 1 步骤准备固件。已有运行目录可[单独补齐静态信任缓存](docs/phase5-services.md#固件与静态信任缓存)。下面第二条命令串行运行 5 个固件测试，每次引导使用独立的临时可写卷，默认从 `runtime-out/` 读取系统文件。

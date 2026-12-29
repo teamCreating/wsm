@@ -24,6 +24,16 @@ pub fn click(
     window.move_to(x, y);
     thread::sleep(Duration::from_millis(150));
     ipc.watch_frame(rect, threshold).unwrap();
+    click_armed(window, ipc, (x, y), rect, deadline)
+}
+
+pub fn click_armed(
+    window: &win_input::Window,
+    ipc: &mut Client,
+    (x, y): (f64, f64),
+    rect: [u32; 4],
+    deadline: Instant,
+) -> Duration {
     let start = window.click_at(x, y);
     loop {
         if let Some(end) = ipc.frame_change().unwrap() {

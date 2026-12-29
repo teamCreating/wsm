@@ -361,7 +361,8 @@ pub(super) struct Presenter {
 struct FrameWatch {
     rect: [u32; 4],
     pixels: usize,
-    baseline: Vec<u8>,
+    reference: Vec<u8>,
+    wait_for_match: bool,
 }
 
 impl DesktopFrame {
@@ -380,15 +381,17 @@ impl DesktopFrame {
 }
 
 impl FrameWatch {
-    fn changed(&self, frame: &DesktopFrame) -> bool {
+    fn triggered(&self, frame: &DesktopFrame) -> bool {
         let Some(rows) = frame.region(self.rect) else {
             return false;
         };
-        rows.flat_map(|row| row.chunks_exact(4))
-            .zip(self.baseline.chunks_exact(4))
+        let different = rows
+            .flat_map(|row| row.chunks_exact(4))
+            .zip(self.reference.chunks_exact(4))
             .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 32))
             .nth(self.pixels - 1)
-            .is_some()
+            .is_some();
+        different != self.wait_for_match
     }
 }
 
@@ -523,8 +526,40 @@ impl Presenter {
         self.watch = Some(FrameWatch {
             rect,
             pixels: pixels as usize,
-            baseline: rows.flatten().copied().collect(),
+            reference: rows.flatten().copied().collect(),
+            wait_for_match: false,
         });
+        self.change_qpc = 0;
+        Ok(0)
+    }
+
+    pub(super) fn watch_match(
+        &mut self,
+        rect: [u32; 4],
+        reference: Vec<u8>,
+        max_different: u32,
+    ) -> Kr<u32> {
+        if self.capture_dir.is_none() {
+            return Err(INVALID_RIGHT);
+        }
+        let frame = self.desktop.as_ref().ok_or(INVALID_VALUE)?;
+        let area = rect[2].checked_mul(rect[3]).ok_or(INVALID_VALUE)?;
+        if frame.region(rect).is_none()
+            || reference.len() != area as usize * 4
+            || max_different >= area
+        {
+            return Err(INVALID_VALUE);
+        }
+        let watch = FrameWatch {
+            rect,
+            pixels: max_different as usize + 1,
+            reference,
+            wait_for_match: true,
+        };
+        if watch.triggered(frame) {
+            return Err(INVALID_VALUE);
+        }
+        self.watch = Some(watch);
         self.change_qpc = 0;
         Ok(0)
     }
@@ -632,7 +667,7 @@ impl Presenter {
             rendered,
         };
         if let Some(watch) = &self.watch
-            && watch.changed(&frame)
+            && watch.triggered(&frame)
         {
             self.change_qpc = presented;
             self.watch = None;
@@ -822,9 +857,54 @@ mod tests {
         frame.rendered[20..24].fill(255); // one pixel, all four channels
         frame.rendered[40..43].fill(32);
         frame.rendered[43] = 255; // alpha
-        assert!(!watch.changed(frame));
+        assert!(!watch.triggered(frame));
         frame.rendered[42] += 1;
-        assert!(watch.changed(frame));
+        assert!(watch.triggered(frame));
+    }
+
+    #[test]
+    fn frame_match_requires_the_expected_pixels_not_just_a_change() {
+        let mut presenter = Presenter {
+            desktop: Some(DesktopFrame {
+                width: 4,
+                height: 3,
+                source: vec![],
+                rendered: vec![0; 48],
+            }),
+            ..Default::default()
+        };
+        let rect = [1, 1, 2, 2];
+        let target = vec![255; 16];
+        assert_eq!(
+            presenter.watch_match(rect, target.clone(), 1),
+            Err(INVALID_RIGHT)
+        );
+        presenter.capture_dir = Some(PathBuf::new());
+        assert_eq!(
+            presenter.watch_match(rect, vec![0; 16], 0),
+            Err(INVALID_VALUE)
+        );
+        assert_eq!(
+            presenter.watch_match(rect, vec![0; 15], 0),
+            Err(INVALID_VALUE)
+        );
+        assert_eq!(
+            presenter.watch_match(rect, target.clone(), 4),
+            Err(INVALID_VALUE)
+        );
+        assert_eq!(
+            presenter.watch_match([3, 1, 2, 2], target.clone(), 0),
+            Err(INVALID_VALUE)
+        );
+        presenter.watch_match(rect, target, 1).unwrap();
+        let frame = presenter.desktop.as_mut().unwrap();
+        let watch = presenter.watch.as_ref().unwrap();
+        frame.rendered.fill(100); // highlight
+        assert!(!watch.triggered(frame));
+        frame.rendered[20..28].fill(255);
+        assert!(!watch.triggered(frame));
+        frame.rendered[36..39].fill(223); // ignore alpha and a 32-level variation
+        assert!(watch.triggered(frame));
     }
 
     #[test]

@@ -279,6 +279,7 @@ pub(crate) enum Request {
     ExitStatus(u32),
     WatchFrame([u32; 4], u32),
     FrameChange,
+    WatchFrameMatch([u32; 4], Vec<u8>, u32),
 }
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) struct ReceivePoll {
@@ -769,8 +770,19 @@ impl Client {
     pub fn watch_frame(&mut self, rect: [u32; 4], pixels: u32) -> Kr<()> {
         self.value(Request::WatchFrame(rect, pixels)).map(drop)
     }
-    /// Host QPC timestamp of the first present that changed at least the
-    /// requested number of pixels by more than 32 in any RGB channel.
+    /// Watch for a known image in a capture-enabled session. Supply tightly
+    /// packed BGRA pixels. Reject an already matching region.
+    pub fn watch_frame_match(
+        &mut self,
+        rect: [u32; 4],
+        bgra: Vec<u8>,
+        max_different: u32,
+    ) -> Kr<()> {
+        self.value(Request::WatchFrameMatch(rect, bgra, max_different))
+            .map(drop)
+    }
+    /// Host QPC timestamp of the first present satisfying the armed watch.
+    /// A pixel differs when any RGB channel changes by more than 32.
     pub fn frame_change(&mut self) -> Kr<Option<u64>> {
         match self.call(Request::FrameChange) {
             Reply::Serial(qpc) => Ok((qpc != 0).then_some(qpc)),

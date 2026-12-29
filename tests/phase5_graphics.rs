@@ -10,6 +10,7 @@
 //! This setup boot waits for lsd to commit the system account's database.
 //! WSM_TEST_AQUA=1 checks Finder, the menus, and logout with a single boot deadline.
 //! Add WSM_TEST_LATENCY=1 to measure menu and Calculator clicks on this desktop.
+//! Alternatively set WSM_APPKIT_PROBE to the Actions-built arm64 probe executable.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader};
@@ -20,6 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use wsm::surface::{CursorPresentation, Presentation};
 use wsm::{ipc::Client, session::Session};
+#[path = "common/appkit.rs"]
+mod appkit;
 #[path = "common/cursor.rs"]
 mod cursor;
 #[path = "common/directory.rs"]
@@ -312,7 +315,12 @@ fn window_server_desktop() {
         eprintln!("startup: measurement start unix_us={unix_micros}");
     }
     let aqua = std::env::var("WSM_TEST_AQUA").as_deref() == Ok("1");
-    let latency = latency::enabled();
+    let probe = appkit::executable();
+    assert!(
+        !latency::enabled() || probe.is_none(),
+        "select one latency test"
+    );
+    let latency = latency::enabled() || probe.is_some();
     assert!(!latency || aqua);
     assert!(usize::from(login) + usize::from(startup) + usize::from(aqua) <= 1);
     let observe_prompt = startup || aqua;
@@ -376,6 +384,10 @@ fn window_server_desktop() {
     if (aqua || login) && temp_data.is_some() {
         if latency {
             std::fs::create_dir_all(data.join("Users/wsmtest/Library/Keychains")).unwrap();
+        }
+        if let Some(path) = probe {
+            appkit::install(data, &path);
+        } else if latency {
             std::fs::write(data.join("Library/Preferences/org.wsm.calculator.plist"), r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>org.wsm.calculator</string>
@@ -1521,6 +1533,22 @@ fn aqua_desktop(
             && ipc.process_alive(pid)
             && ipc.process_alive(aqua)
         {
+            if appkit::executable().is_some() {
+                eprintln!(
+                    "login: Finder PID {pid} ready {:?} after submission",
+                    submitted.elapsed()
+                );
+                appkit::measure(
+                    &window,
+                    &mut ipc,
+                    worker,
+                    capture,
+                    session.id(),
+                    asid,
+                    deadline,
+                );
+                return;
+            }
             eprintln!(
                 "login: Finder PID {pid} and interactive menu ready {:?} after submission",
                 submitted.elapsed()
@@ -1637,7 +1665,8 @@ fn desktop_menus(
     // An idle desktop need not present another frame until the next click.
     // Each verified close is already the baseline for the following menu.
     let measure = latency::enabled();
-    if measure {
+    let probe = appkit::executable().is_some();
+    if measure || probe {
         if let Some(y) = desktop.keychain_cancel {
             // The disposable account has no login keychain yet. Only click
             // Cancel on the recognized sheet, never the default reset action.
@@ -1654,6 +1683,9 @@ fn desktop_menus(
         // A previous cold launch may have completed after the open timeout.
         window.tap(0x01);
         return false;
+    }
+    if probe {
+        return desktop.menu_visible;
     }
     let started = Instant::now();
     let mut samples = [Vec::new(), Vec::new()];
