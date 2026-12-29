@@ -2,6 +2,12 @@
 
 WSM 的 [GPU 桥接库](../crates/wsm-vgpu/bridge/lib.rs) 使用 [reims-vgpu 85d71eb](https://github.com/steelbrain/reims-vgpu/tree/85d71eb0220e3e71d7670c792057a36fe324b54c) 的 `reims-vgpu-vulkan` 和该版本指定的 [metal2vulkan 1d75f20](https://github.com/steelbrain/metal2vulkan/tree/1d75f200c12d139ebdf0ed71e0e1db5debbe4f61)。[窗口宿主](../crates/wsm-display/src/lib.rs) 用 Win32 和 D3D12/DXGI 呈现，并在独立线程中处理键鼠消息。两个上游仓库均采用 GPL-2.0-or-later 或 LGPL-3.0-or-later 许可。
 
+## 许可与再分发
+
+WSM 自编的桥接源码采用 [MIT License](../LICENSE)。构建 `wsm_reims.dll` 时，对静态链接的 [reims-vgpu](https://github.com/steelbrain/reims-vgpu/blob/85d71eb0220e3e71d7670c792057a36fe324b54c/LICENSE) 和 [metal2vulkan](https://github.com/steelbrain/metal2vulkan/blob/1d75f200c12d139ebdf0ed71e0e1db5debbe4f61/LICENSE) 选用 LGPL-3.0-or-later。从 reims-vgpu 提取的客体插件 `reims-graphics.bundle` 同样适用该许可。
+
+[构建脚本](../scripts/build-vgpu.ps1) 在 DLL 同级的 `licenses/` 中放置 WSM 和这两个上游项目的许可声明及 GPLv3、LGPLv3 正文。再分发图形组件时，请一并提供这些文件、其他所含依赖的必要声明，以及与二进制对应的完整源码和构建材料，包括本地修改、桥接源码、锁文件和构建脚本。用户应能修改库、重新链接 DLL 并用 `WSM_REIMS_DLL` 指向兼容的替代版本，也应能为调试这些修改进行逆向工程。
+
 ## 构建与复测
 
 在 Windows x64 上准备 Git、Rustup、MSVC 的 C++ 桌面开发工具、Windows SDK、CMake、Ninja 和支持 Vulkan 的显卡驱动。仓库根目录的常规构建无需下载图形后端源码。桥接库使用自己的 Cargo 工作区和锁文件，可与 WSM 使用不同的编译器版本。在 PowerShell 中运行下列命令。

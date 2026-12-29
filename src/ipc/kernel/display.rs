@@ -571,6 +571,21 @@ impl Presenter {
     }
 
     fn record_desktop(&mut self, width: u32, bgra: &[u8]) {
+        if self.widespread_count >= 64 && width == 1920 && bgra.len() == 1920*1080*4 {
+            let lit = bgra.chunks_exact(1920*4).skip(64).take(900).step_by(30)
+                .flat_map(|row| row.chunks_exact(4).step_by(32))
+                .filter(|p| p[..3].iter().any(|v| *v>32)).count();
+            let mut bands = [0usize;5];
+            for row in bgra.chunks_exact(1920*4).take(27) {
+                for (i,n) in bands.iter_mut().enumerate(){
+                    *n+=(i*96+1..(i+1)*96).filter(|x|row[4*x+1].abs_diff(row[4*x-3])>=64).count();
+                }
+            }
+            let menu=bands.iter().filter(|&&n| n>=40).count()>=3;
+            let wall=bgra[(135*1920+480)*4..][..3].iter().any(|v| *v>32);
+            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+            eprintln!("diag-frame {now} {} {lit} {menu} {wall}",self.completed+1);
+        }
         (self.nonuniform, self.widespread) = color_variation(width, bgra);
         self.record_repeat();
     }

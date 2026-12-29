@@ -2,7 +2,7 @@
 name = "wsm-dynarmic-sys"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "MIT"
 publish = false
 description = "FFI bindings to x86sim/dynarmic (0BSD) for WSM AArch64/arm64e execution on Windows x64"
 

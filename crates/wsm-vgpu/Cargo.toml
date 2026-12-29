@@ -3,7 +3,7 @@ name = "wsm-vgpu"
 version = "0.1.0"
 edition = "2024"
 publish = false
-license = "GPL-3.0-only"
+license = "MIT"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

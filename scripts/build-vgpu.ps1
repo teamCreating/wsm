@@ -27,6 +27,25 @@ function Get-PinnedSource([string]$Name, [string]$Revision) {
     }
 }
 
+function Export-GraphicsLicenses {
+    $dir = 'target/wsm-vgpu/release/licenses'
+    [void][IO.Directory]::CreateDirectory((Join-Path $PWD $dir))
+    Copy-Item -LiteralPath 'LICENSE' -Destination "$dir/WSM-MIT.txt"
+    Copy-Item -LiteralPath 'target/reims-vgpu/LICENSE' -Destination "$dir/reims-vgpu.txt"
+    Copy-Item -LiteralPath 'target/metal2vulkan/LICENSE' -Destination "$dir/metal2vulkan.txt"
+    # Both upstreams supply the same GPLv3 and LGPLv3 texts.
+    Copy-Item -LiteralPath 'target/reims-vgpu/LICENSES/GPL-3.0-or-later.txt',
+        'target/reims-vgpu/LICENSES/LGPL-3.0-or-later.txt' -Destination $dir
+    @"
+wsm_reims.dll uses reims-vgpu and metal2vulkan under LGPL-3.0-or-later.
+reims-graphics.bundle comes from reims-vgpu under the same license.
+The MIT license applies to WSM's own bridge source.
+
+https://github.com/steelbrain/reims-vgpu/tree/$reims
+https://github.com/steelbrain/metal2vulkan/tree/$metal
+"@ | Set-Content -LiteralPath "$dir/NOTICE.txt" -Encoding ascii
+}
+
 function Export-ReimsGuestBundle {
     # Upstream's prebuilt arm64e payload embeds the universal Mach-O and
     # associated resources as immutable arrays. Never run or load the kext.
@@ -66,7 +85,7 @@ try {
     $manifest = (Resolve-Path 'target/reims-vgpu/Cargo.toml').Path
     $patched = 'a829f7afe32f56e49f48f9af9bf33a3577c8d32e'
     $actual = git -C target/reims-vgpu hash-object Cargo.toml
-    if ($actual -eq '9d5c63eb330b1509c0022ad7a9a6fe3a1028b') {
+    if ($actual -eq '9d5c63eb330b1509c0022ad7a9a6ce6fe3a1028b') {
         $contents = [IO.File]::ReadAllText($manifest)
         foreach ($crate in @('metal2vulkan','metal2vulkan-runtime')) {
             $gitDep = '{0} = {{ git = "https://github.com/steelbrain/metal2vulkan", rev = "{1}" }}' -f $crate,$metal
@@ -90,6 +109,7 @@ try {
     cargo +1.98.1-x86_64-pc-windows-msvc build --locked --manifest-path crates/wsm-vgpu/bridge/Cargo.toml --target-dir target/wsm-vgpu --release -j 4
     if ($LASTEXITCODE) { throw 'Failed to build the WSM reims-vgpu bridge' }
     Export-ReimsGuestBundle
+    Export-GraphicsLicenses
     (Resolve-Path 'target/wsm-vgpu/release/wsm_reims.dll').Path
 } finally {
     $env:PATH = $priorPath

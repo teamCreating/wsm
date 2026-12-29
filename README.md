@@ -132,4 +132,8 @@ cargo run --locked -p wsm-fwprep --release -- verify --dir .\runtime-out
 
 ## 许可证
 
-本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源协议。
+WSM 主体采用 [MIT License](LICENSE)。
+
+感谢 [iDroid](https://github.com/tiann/iDroid) 提供用户态内核的架构思路和 macOS ABI 实测记录。WSM 独立实现了兼容层和测试，详见[参考范围](docs/06-idroid.md)。
+
+第三方组件保留各自的许可证。[Dynarmic](https://github.com/yushu789/dynarmic/blob/47c2f4228f5ca99f4dafbcce0382b00275149ae5/LICENSE.txt) 采用 0BSD。可选图形后端中的 reims-vgpu 和 metal2vulkan 选用 LGPL-3.0-or-later，分发 DLL 和客体插件时请参阅[图形后端许可说明](docs/reims-vgpu.md#许可与再分发)。

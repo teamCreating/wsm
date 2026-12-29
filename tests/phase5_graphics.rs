@@ -1456,6 +1456,7 @@ fn aqua_desktop(
     window.type_ascii(password);
     window.tap(0x1c);
     let submitted = Instant::now();
+    eprintln!("diag-enter {}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
     eprintln!("login: submitted test account for Aqua smoke test");
     let mut stable = gui_session::Stable::default();
     let mut last_state = gui_session::State::Pending;
@@ -1538,6 +1539,7 @@ fn aqua_desktop(
                     "login: Finder PID {pid} ready {:?} after submission",
                     submitted.elapsed()
                 );
+                if std::env::var_os("WSM_DIAG_STOP").is_some() { return; }
                 appkit::measure(
                     &window,
                     &mut ipc,
