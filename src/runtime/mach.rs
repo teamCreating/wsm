@@ -58,34 +58,16 @@ impl DarwinProcess {
         ptr: u64,
         service: Option<u32>,
     ) -> Result<u32, u32> {
-        let port = self.ipc.allocate(right)?;
-        let mut kr = 0;
-        if flags & 2 != 0 {
-            // MPO_QLIMIT
-            kr = self.ipc.set_qlimit(port, limit);
-        }
-        if kr == 0 && flags & 0x10 != 0 {
-            // MPO_INSERT_SEND_RIGHT
-            kr = self.ipc.insert(port, port, 20);
-        }
-        // MPO_CONTEXT_AS_GUARD | MPO_STRICT
-        if kr == 0 && flags & 1 != 0 {
-            kr = self.ipc.guard_port(port, context, flags & 0x20 != 0);
-        } else if kr == 0 && context != 0 {
-            kr = self.ipc.set_context(port, context);
-        }
-        if kr == 0
-            && let Some(service) = service
-        {
-            kr = self.ipc.bind_service(port, service);
-        }
-        if kr == 0 && !self.vm.write_u32(ptr, port) {
-            kr = KERN_INVALID_ADDRESS as u32;
-        }
-        if kr != 0 {
+        let port = if right == 1 {
+            self.ipc.construct(flags, limit, context, service)?
+        } else {
+            self.ipc.allocate(right)?
+        };
+        if !self.vm.write_u32(ptr, port) {
             self.ipc.destroy(port);
+            return Ok(KERN_INVALID_ADDRESS as u32);
         }
-        Ok(kr)
+        Ok(0)
     }
 
     pub(super) fn port_trap(&mut self, trap: i32) -> Result<u32, u32> {
@@ -121,19 +103,7 @@ impl DarwinProcess {
                 };
                 self.new_port(1, flags, word(&opts, 4), x[2], x[3], service)
             }
-            -25 => {
-                let delta = arg as i32;
-                if self.ipc.refs(name, 1)? == 0 {
-                    return Err(17);
-                }
-                if delta != 0 {
-                    let kr = self.ipc.modify(name, 0, delta);
-                    if kr != 0 {
-                        return Err(kr);
-                    }
-                }
-                Ok(self.ipc.modify(name, 1, -1))
-            }
+            -25 => self.ipc.destruct(name, arg as i32),
             -40 => {
                 let mut capacity = [0; 4];
                 if !self.vm.guest_read_bytes(x[4], &mut capacity) {

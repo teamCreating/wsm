@@ -81,10 +81,19 @@ impl Window {
     pub fn click(&self, x: f64, y: f64) {
         self.move_to(x, y);
         thread::sleep(Duration::from_millis(100));
+        self.click_at(x, y);
+    }
+
+    /// Return the host counter just before the down message. A present
+    /// during the button hold can already complete the measurement.
+    pub fn click_at(&self, x: f64, y: f64) -> u64 {
         let point = self.point(x, y);
+        let mut start = 0;
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut start) };
         self.post(WM_LBUTTONDOWN, 1, point);
         thread::sleep(Duration::from_millis(75));
         self.post(WM_LBUTTONUP, 0, point);
+        start as u64
     }
 
     /// PC set 1 make code, including the E0 prefix for extended keys.

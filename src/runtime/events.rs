@@ -207,6 +207,25 @@ struct Scan {
 }
 
 impl Scan {
+    fn use_wakeup(&mut self, prefix: Vec<(Poll, Readiness)>) {
+        // Only reuse the read-only prefix for the very same registration
+        // order. Local timers and user events still run in their usual order.
+        if !prefix.is_empty()
+            && self
+                .queries
+                .iter()
+                .take(prefix.len())
+                .eq(prefix.iter().map(|(q, _)| q))
+        {
+            self.offset = prefix.len();
+            self.results = prefix
+                .into_iter()
+                .map(|(_, r)| r)
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
+    }
+
     fn include<'a>(&mut self, notes: impl Iterator<Item = &'a Registration>) {
         self.queries
             .extend(notes.filter(|n| !n.disabled).filter_map(|n| {
@@ -228,11 +247,7 @@ impl Scan {
                 self.offset = end;
                 return None;
             }
-            let batch = if self.offset == 0 && end == self.queries.len() {
-                std::mem::take(&mut self.queries)
-            } else {
-                self.queries[self.offset..end].to_vec()
-            };
+            let batch = self.queries[self.offset..end].to_vec();
             self.offset = end;
             self.results = ipc.poll(batch).into_iter();
             if self.results.len() == 0 {
@@ -240,6 +255,14 @@ impl Scan {
             }
         }
         self.results.next()
+    }
+
+    // A receive can change the head seen by other registrations, including
+    // overlapping port sets. Discard the stale results, but retain the query
+    // suffix so launchd doesn't switch to one RPC per remaining registration.
+    fn after_receive(&mut self) {
+        self.offset -= self.results.len();
+        self.results = Default::default();
     }
 }
 
@@ -387,6 +410,7 @@ impl DarwinProcess {
         buffer: u64,
         data: u64,
         size: u64,
+        wakeup: Vec<(Poll, Readiness)>,
     ) -> Option<(u64, Queue, u32)> {
         let queues = self
             .idle_workqs()
@@ -396,6 +420,7 @@ impl DarwinProcess {
         for (_, queue) in &queues {
             scan.include(queue.0.borrow().values());
         }
+        scan.use_wakeup(wakeup);
         for (id, queue) in queues {
             let mut notes = queue.0.borrow_mut();
             let mut payload = DataBuffer {
@@ -629,9 +654,8 @@ impl DarwinProcess {
                     *note = updated;
                     if let Some(t) = &note.timer {
                         sleep = sleep.min(t.due.saturating_duration_since(Instant::now()));
-                    } else if note.event.filter != USER {
-                        // Session IPC and file offsets live outside this worker's
-                        // waitable timer. Recheck them at a bounded interval.
+                    } else if !matches!(note.event.filter, USER | MACHPORT | PROC) {
+                        // File offsets live outside the session kernel.
                         sleep = sleep.min(Duration::from_millis(5));
                     }
                 }
@@ -660,7 +684,19 @@ impl DarwinProcess {
                 self.events.pending.insert(tid, (started, timeout));
                 return Ok(None);
             }
-            self.events.wait(sleep.min(Duration::from_millis(50)))?;
+            // The last runnable thread can block in the session just like
+            // a parked workqueue. Registration rechecks readiness under the
+            // kernel lock, closing the race with an intervening send or exit.
+            let mut deadline = Instant::now() + sleep.min(Duration::from_millis(50));
+            let mut sources = Vec::new();
+            queue.append_wait_sources(&mut sources, &mut deadline);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if sources.is_empty() {
+                self.events.wait(remaining)?;
+            } else if !remaining.is_zero() {
+                self.ipc
+                    .wait_for_sources(sources, remaining.as_nanos().div_ceil(1000) as u32);
+            }
         }
     }
 
@@ -788,10 +824,7 @@ impl DarwinProcess {
                     Ok(Some((member, len))) => {
                         if ev.fflags & 2 != 0 {
                             self.receive_event(&mut ev, data, len);
-                            // This member can also be watched directly, through
-                            // another set or with different EV_UDATA_SPECIFIC.
-                            // Subsequent notes must see the new head and length.
-                            *scan = Scan::default();
+                            scan.after_receive();
                         } else {
                             ev.data = member as i64;
                             ev.fflags = 0;
@@ -1056,6 +1089,61 @@ mod tests {
     }
 
     #[test]
+    fn workq_wakeup_reuses_only_the_matching_prefix_and_keeps_the_set_head() {
+        let mut ipc = Client::default();
+        let port = ipc.allocate(1).unwrap();
+        let timer = ipc.timer_create();
+        let set = ipc.allocate(3).unwrap();
+        assert_eq!(ipc.member(timer, set, -22), 0);
+        let pid = ipc.pid();
+        let sources = vec![
+            WaitSource::Receive(port),
+            WaitSource::Process {
+                pid,
+                exec: Some(0),
+                exit: true,
+            },
+            WaitSource::MachPort(port),
+            WaitSource::MachPort(set),
+            WaitSource::MachPort(port),
+        ];
+        assert!(ipc.wait_for_events(sources.clone(), 0, 1).is_none());
+        assert_eq!(ipc.timer_arm(timer, 0, 0), 0);
+        let (index, prefix) = ipc.wait_for_events(sources.clone(), 4000, 1).unwrap();
+        assert_eq!(index, 3);
+        let mut scan = Scan {
+            queries: vec![
+                Poll::Process(pid),
+                Poll::Port(port),
+                Poll::Port(set),
+                Poll::Port(port),
+            ],
+            ..Default::default()
+        };
+        scan.use_wakeup(prefix);
+        assert_eq!(scan.offset, 3);
+        assert_eq!(scan.next(&mut ipc), Some(Readiness::Process(Some(0))));
+        assert_eq!(scan.next(&mut ipc), Some(Readiness::Port(Ok(None))));
+        assert_eq!(
+            scan.next(&mut ipc),
+            Some(Readiness::Port(Ok(Some((timer, 48)))))
+        );
+        assert_eq!(ipc.ready_port(set), Ok(timer));
+        let (_, prefix) = ipc.wait_for_events(sources, 0, 1).unwrap();
+        let mut changed = Scan {
+            queries: vec![Poll::Port(set)],
+            ..Default::default()
+        };
+        changed.use_wakeup(prefix);
+        assert_eq!(changed.offset, 0);
+        assert_eq!(changed.results.len(), 0);
+        let (_, direct) = ipc
+            .wait_for_events(vec![WaitSource::Receive(set)], 0, 1)
+            .unwrap();
+        assert!(direct.is_empty());
+    }
+
+    #[test]
     fn retired_workloop_return_cannot_target_a_reused_id() {
         let mut workloops = BTreeMap::new();
         let original = Queue::default();
@@ -1069,6 +1157,26 @@ mod tests {
         workloops.insert(91, replacement.clone());
         assert!(!active_workloop(&workloops, 91, &original));
         assert!(active_workloop(&workloops, 91, &replacement));
+    }
+
+    #[test]
+    fn receive_refreshes_unread_notes_as_a_batch() {
+        let mut ipc = Client::default();
+        let port = ipc.allocate(1).unwrap();
+        let mut scan = Scan {
+            queries: vec![Poll::Port(port), Poll::Port(port), Poll::Process(ipc.pid())],
+            ..Default::default()
+        };
+        assert_eq!(scan.next(&mut ipc), Some(Readiness::Port(Ok(None))));
+        assert_eq!(ipc.destroy(port), 0);
+        scan.after_receive();
+        assert_eq!(
+            scan.next(&mut ipc),
+            Some(Readiness::Port(Err(MACH_RCV_INVALID_NAME)))
+        );
+        assert_eq!(scan.results.len(), 1);
+        assert_eq!(scan.next(&mut ipc), Some(Readiness::Process(Some(0))));
+        assert_eq!(scan.next(&mut ipc), None);
     }
 
     #[test]

@@ -18,6 +18,55 @@ const PARENT: &str = "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0";
 const CLASS: &str = "com.apple.LaunchServices.dv";
 
 #[test]
+fn staged_container_owner_survives_publication_and_reopen() {
+    let fixture = Fixture::new();
+    let data = fixture.0.join("Data");
+    let accounts = data.join("private/var/db/dslocal/nodes/Default/users");
+    fs::create_dir_all(&accounts).unwrap();
+    fs::create_dir_all(data.join("Users/test")).unwrap();
+    fs::write(
+        accounts.join("test.plist"),
+        r#"<plist version="1.0"><dict>
+        <key>name</key><array><string>test</string></array>
+        <key>home</key><array><string>/Users/test</string></array>
+        <key>uid</key><array><string>501</string></array>
+        <key>gid</key><array><string>20</string></array>
+        </dict></plist>"#,
+    )
+    .unwrap();
+    let stage = "/private/var/root/Library/Caches/com.apple.containermanagerd/System/Staging";
+    let dest = "/private/var/containers/Data/ProtectedSystem";
+    for dir in [stage, dest] {
+        fs::create_dir_all(data.join(&dir[1..])).unwrap();
+    }
+    let mut p = fixture.spawn("/").unwrap();
+    let src = p.loaded.initial_sp - 4096;
+    let dst = src + 256;
+    let buf = dst + 256;
+    assert!(p.vm.guest_write_bytes(src, format!("{stage}/new\0").as_bytes()));
+    assert!(p.vm.guest_write_bytes(dst, format!("{dest}/published\0").as_bytes()));
+    assert_eq!(call(&mut p, 136, &[src, 0o700]), Ok(0));
+    let fd = call(&mut p, 5, &[src, 0x1100100, 0]).unwrap();
+    assert_eq!(call(&mut p, 123, &[fd, 501, 0]), Err(1));
+    assert_eq!(call(&mut p, 123, &[fd, 502, 20]), Err(1));
+    assert_eq!(call(&mut p, 123, &[fd, 501, 20]), Ok(0));
+    assert_eq!(call(&mut p, 339, &[fd, buf]), Ok(0));
+    assert_eq!(p.vm.read_u32(buf + 16), Some(501));
+    assert_eq!(p.vm.read_u32(buf + 20), Some(20));
+    assert_eq!(call(&mut p, 6, &[fd]), Ok(0));
+    assert_eq!(call(&mut p, 128, &[src, dst]), Ok(0));
+    let mut other = fixture.spawn("/").unwrap();
+    let stat = other
+        .vfs
+        .stat("/", &format!("{dest}/published"), true)
+        .unwrap();
+    assert_eq!((stat.uid, stat.gid, stat.mode & 0o777), (501, 20, 0o700));
+    let fd = call(&mut p, 5, &[dst, 0, 0]).unwrap();
+    assert_eq!(call(&mut p, 23, &[502]), Ok(0));
+    assert_eq!(call(&mut p, 123, &[fd, 501, 20]), Err(1));
+}
+
+#[test]
 fn container_metadata_uses_default_protection_and_preserves_link_target() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();

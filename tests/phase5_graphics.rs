@@ -9,6 +9,7 @@
 //! WSM_STARTUP_INITIALIZE=1 prepares or finishes a persistent WSM_STARTUP_DATA_DIR.
 //! This setup boot waits for lsd to commit the system account's database.
 //! WSM_TEST_AQUA=1 checks Finder, the menus, and logout with a single boot deadline.
+//! Add WSM_TEST_LATENCY=1 to measure menu and Calculator clicks on this desktop.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader};
@@ -25,6 +26,8 @@ mod cursor;
 mod directory;
 #[path = "common/gui_session.rs"]
 mod gui_session;
+#[path = "common/latency.rs"]
+mod latency;
 #[path = "common/win_input.rs"]
 mod win_input;
 
@@ -309,6 +312,8 @@ fn window_server_desktop() {
         eprintln!("startup: measurement start unix_us={unix_micros}");
     }
     let aqua = std::env::var("WSM_TEST_AQUA").as_deref() == Ok("1");
+    let latency = latency::enabled();
+    assert!(!latency || aqua);
     assert!(usize::from(login) + usize::from(startup) + usize::from(aqua) <= 1);
     let observe_prompt = startup || aqua;
     let restored_data = std::env::var_os("WSM_STARTUP_DATA_DIR").map(|dir| {
@@ -369,6 +374,16 @@ fn window_server_desktop() {
         std::fs::create_dir_all(data.join(dir)).unwrap();
     }
     if (aqua || login) && temp_data.is_some() {
+        if latency {
+            std::fs::create_dir_all(data.join("Users/wsmtest/Library/Keychains")).unwrap();
+            std::fs::write(data.join("Library/Preferences/org.wsm.calculator.plist"), r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>org.wsm.calculator</string>
+<key>ProgramArguments</key><array><string>/System/Applications/Calculator.app/Contents/MacOS/Calculator</string></array>
+<key>RunAtLoad</key><true/>
+<key>ProcessType</key><string>Interactive</string>
+</dict></plist>"#).unwrap();
+        }
         if std::env::var("WSM_AQUA_FIRST_LOGIN").as_deref() != Ok("1") {
             seed_configured_aqua_account(data, Path::new(&runtime));
         }
@@ -464,7 +479,12 @@ fn window_server_desktop() {
                 &mut init,
                 capture.unwrap(),
                 password.as_deref().unwrap(),
-                boot_start + AQUA_LIMIT,
+                boot_start
+                    + if latency {
+                        Duration::from_secs(2400)
+                    } else {
+                        AQUA_LIMIT
+                    },
                 &domain_events,
             );
         } else if initialize_startup {
@@ -1427,6 +1447,7 @@ fn aqua_desktop(
     eprintln!("login: submitted test account for Aqua smoke test");
     let mut stable = gui_session::Stable::default();
     let mut last_state = gui_session::State::Pending;
+    let mut domain = gui_session::State::Pending;
     let mut next_status = Instant::now();
     while Instant::now() < deadline {
         assert!(init.try_wait().unwrap().is_none(), "launchd exited");
@@ -1434,15 +1455,19 @@ fn aqua_desktop(
         let finder = processes
             .iter()
             .find(|p| p.user[1] == 501 && p.comm.starts_with(b"Finder\0"));
-        let domain = if finder.is_some() || Instant::now() >= next_status {
-            let domain = gui_session::probe(
-                worker,
-                &mut ipc,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(5)),
-            )
-            .unwrap();
+        if finder.is_some() || Instant::now() >= next_status {
+            // Once launchctl has verified the Aqua job, use its audit token
+            // each poll. Avoid booting two more workers for every screenshot.
+            if !gui_session::still_running(domain, &mut ipc) {
+                domain = gui_session::probe(
+                    worker,
+                    &mut ipc,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(15)),
+                )
+                .unwrap();
+            }
             if Instant::now() >= next_status {
                 let visible: Vec<_> = processes
                     .iter()
@@ -1474,10 +1499,7 @@ fn aqua_desktop(
                 );
                 next_status = Instant::now() + Duration::from_secs(30);
             }
-            domain
-        } else {
-            gui_session::State::Pending
-        };
+        }
         last_state = finder_state(&mut ipc, finder.map(|p| p.pid));
         stable.observe(last_state, submitted.elapsed());
         if let gui_session::State::Running { pid, asid, .. } = last_state
@@ -1503,6 +1525,18 @@ fn aqua_desktop(
                 "login: Finder PID {pid} and interactive menu ready {:?} after submission",
                 submitted.elapsed()
             );
+            if latency::enabled() {
+                latency::calculator(
+                    &window,
+                    &mut ipc,
+                    worker,
+                    capture,
+                    session.id(),
+                    asid,
+                    deadline,
+                );
+                return;
+            }
             let mut logout = gui_session::Logout::begin(asid, aqua, pid, domain_events);
             let mut logged_out = |ipc: &mut Client| {
                 logout
@@ -1602,16 +1636,67 @@ fn desktop_menus(
 ) -> bool {
     // An idle desktop need not present another frame until the next click.
     // Each verified close is already the baseline for the following menu.
-    for menu in [("Apple", 0.014), ("Finder", 0.038)] {
-        if !desktop.menu_visible || Instant::now() >= deadline {
+    let measure = latency::enabled();
+    if measure {
+        if let Some(y) = desktop.keychain_cancel {
+            // The disposable account has no login keychain yet. Only click
+            // Cancel on the recognized sheet, never the default reset action.
+            eprintln!("latency: cancelling missing keychain prompt");
+            window.click(965. / 1919., y as f64 / 1079.);
+            thread::sleep(Duration::from_secs(4));
             return false;
         }
-        let Some(closed) =
-            menu_interactive(window, ipc, capture, session, menu, &desktop, deadline)
-        else {
+        if !desktop.wallpaper {
             return false;
-        };
-        desktop = closed;
+        }
+    }
+    if desktop.menu_visible && desktop.dropdown_visible {
+        // A previous cold launch may have completed after the open timeout.
+        window.tap(0x01);
+        return false;
+    }
+    let started = Instant::now();
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..=if measure { latency::SAMPLES } else { 0 } {
+        for (i, menu) in [("Apple", 0.014), ("Finder", 0.038)]
+            .into_iter()
+            .enumerate()
+        {
+            if !desktop.menu_visible || Instant::now() >= deadline {
+                return false;
+            }
+            let Some((closed, elapsed)) = menu_interactive(
+                window,
+                ipc,
+                capture,
+                session,
+                menu,
+                &desktop,
+                deadline,
+                round > 0,
+            ) else {
+                assert!(
+                    !measure || round == 0,
+                    "menu measurement failed in round {round}"
+                );
+                return false;
+            };
+            if round > 0 {
+                samples[i].push(elapsed.unwrap());
+            }
+            desktop = closed;
+        }
+        if measure && round == 0 {
+            eprintln!(
+                "latency: both menu warm-ups including dismissal {:?}",
+                started.elapsed()
+            );
+        }
+    }
+    if measure {
+        for (name, series) in ["Apple", "Finder"].into_iter().zip(samples) {
+            latency::report(name, series);
+        }
     }
     true
 }
@@ -1624,10 +1709,25 @@ fn menu_interactive(
     (menu, x): (&str, f64),
     before: &Snapshot,
     deadline: Instant,
-) -> Option<Snapshot> {
+    measure: bool,
+) -> Option<(Snapshot, Option<Duration>)> {
     let cutoff = |seconds| deadline.min(Instant::now() + Duration::from_secs(seconds));
-    window.click(x, 0.013);
-    let open_deadline = cutoff(20);
+    let open_deadline = cutoff(if latency::enabled() { 90 } else { 20 });
+    let elapsed = if measure {
+        // Same area and threshold as the independent screenshot check below.
+        let threshold = before.menu_area.len() as u32 / 80 + 1;
+        Some(latency::click(
+            window,
+            ipc,
+            (x, 0.013),
+            [0, 38, 384, 322],
+            threshold,
+            open_deadline,
+        ))
+    } else {
+        window.click(x, 0.013);
+        None
+    };
     let mut opened = None;
     let stage = format!("waiting for {menu} menu to open");
     while Instant::now() < open_deadline {
@@ -1636,21 +1736,30 @@ fn menu_interactive(
             break;
         };
         let changed = changed_field_pixels(&before.menu_area, &frame.menu_area);
-        if changed > before.menu_area.len() / 80 {
+        if changed > before.menu_area.len() / 80 && frame.dropdown_visible {
             eprintln!("login: {menu} menu opened ({changed} changed pixels)");
             opened = Some(changed);
             break;
         }
     }
-    window.tap(0x01); // Escape dismisses the menu without invoking a command.
-    let close_deadline = cutoff(15);
+    let dismiss = || {
+        if latency::enabled() {
+            // A transient dialog can own keyboard focus. Click on empty
+            // desktop outside both menus to dismiss without choosing an item.
+            window.click(0.32, 0.12);
+        } else {
+            window.tap(0x01);
+        }
+    };
+    dismiss();
+    let close_deadline = cutoff(if latency::enabled() { 90 } else { 15 });
     let Some(changed) = opened else {
         eprintln!("login: {menu} menu did not open before the deadline");
         return None;
     };
-    // A menu can be painted before it accepts key events. Retry Escape only
+    // A menu can be painted before it accepts input. Retry dismissal only
     // while fresh frames still show the popup, within the original deadline.
-    let mut retry_at = cutoff(4);
+    let mut retry_at = cutoff(if latency::enabled() { 20 } else { 4 });
     let mut remaining = changed;
     let stage = format!("waiting for {menu} menu to close");
     while Instant::now() < close_deadline {
@@ -1659,17 +1768,27 @@ fn menu_interactive(
             break;
         };
         remaining = changed_field_pixels(&before.menu_area, &closed.menu_area);
-        if closed.menu_visible && remaining < changed / 8 {
+        if closed.menu_visible && !closed.dropdown_visible && remaining < changed / 8 {
             eprintln!("login: {menu} menu closed ({remaining} changed pixels)");
-            return Some(closed);
+            return Some((closed, elapsed));
+        }
+        if !measure
+            && closed.menu_visible
+            && !closed.dropdown_visible
+            && remaining > before.menu_area.len() / 5
+        {
+            // The login wallpaper appeared during warm-up. Start over with
+            // a fresh baseline instead of dismissing an already closed menu.
+            eprintln!("login: desktop background changed during {menu} warm-up");
+            return None;
         }
         if remaining >= changed / 2 && Instant::now() >= retry_at && Instant::now() < close_deadline
         {
             eprintln!(
-                "login: {menu} menu still visible ({remaining} changed pixels), retrying Escape"
+                "login: {menu} menu still visible ({remaining} changed pixels), retrying dismissal"
             );
-            window.tap(0x01);
-            retry_at = cutoff(4);
+            dismiss();
+            retry_at = cutoff(if latency::enabled() { 20 } else { 4 });
         }
     }
     eprintln!("login: {menu} menu did not close ({remaining} changed pixels)");
@@ -1687,6 +1806,9 @@ struct Snapshot {
     field: Vec<u8>,
     compact_field: Vec<u8>,
     menu_visible: bool,
+    dropdown_visible: bool,
+    wallpaper: bool,
+    keychain_cancel: Option<usize>,
     menu_area: Vec<u8>,
 }
 
@@ -1707,16 +1829,57 @@ impl Snapshot {
                 })
                 .collect()
         };
+        let menu_area: Vec<u8> = image
+            .chunks_exact(stride)
+            .take(h / 3)
+            .skip(h / 28)
+            .flat_map(|row| row[..w / 5 * 4].iter().copied())
+            .collect();
+        // Several lines of high-contrast text below the menu bar. A wallpaper
+        // replacing the black background can also change the whole region.
+        let dropdown_visible = menu_area
+            .chunks_exact(w / 5 * 4)
+            .take(h / 6)
+            .filter(|row| {
+                row.chunks_exact(4)
+                    .zip(row[4..].chunks_exact(4))
+                    .filter(|(a, b)| a[1].abs_diff(b[1]) >= 64)
+                    .nth(11)
+                    .is_some()
+            })
+            .nth(9)
+            .is_some();
+        let pixel = |x: usize, y: usize| &image[(y * w + x) * 4..][..3];
+        // On the test account the missing-keychain sheet wraps long item
+        // names to another line. Its default button turns gray when the
+        // sheet loses focus. Require the gold padlock and both button edges.
+        let keychain_cancel = if (w, h) == (1920, 1080)
+            && [(755, 270), (775, 252), (1150, 252), (1010, 330)]
+                .into_iter()
+                .all(|(x, y)| pixel(x, y) == [255; 3])
+            && matches!(pixel(777, 319), [230..=245, 145..=165, 35..=55])
+        {
+            [367, 378].into_iter().find(|&y| {
+                let button = pixel(1029, y);
+                (button == [0, 122, 255] || button == [236; 3])
+                    && [y - 9, y + 8]
+                        .into_iter()
+                        .all(|v| pixel(935, v) == [236; 3] && pixel(1029, v) == button)
+                    && [y - 14, y + 14]
+                        .into_iter()
+                        .all(|v| pixel(935, v) == [255; 3] && pixel(1029, v) == [255; 3])
+            })
+        } else {
+            None
+        };
         Self {
+            wallpaper: pixel(w / 4, h / 8).iter().any(|&v| v > 32),
+            keychain_cancel,
             field: field(430, 860, 570, 900),
             compact_field: field(465, 900, 535, 920),
             menu_visible: menu_visible(image, w, h),
-            menu_area: image
-                .chunks_exact(stride)
-                .take(h / 3)
-                .skip(h / 28)
-                .flat_map(|row| row[..w / 5 * 4].iter().copied())
-                .collect(),
+            dropdown_visible,
+            menu_area,
         }
     }
 
@@ -1749,6 +1912,45 @@ fn menu_visible(pixels: &[u8], width: usize, height: usize) -> bool {
         }
     }
     bands.iter().filter(|&&n| n >= 40).count() >= 3
+}
+
+#[test]
+fn keychain_sheet_tracks_wrapping_and_inactive_buttons() {
+    for (y, button) in [(367, [0, 122, 255]), (378, [236; 3])] {
+        let mut pixels = vec![255; 1920 * 1080 * 4];
+        for v in y - 12..y + 12 {
+            for (x, color) in [(935, [236; 3]), (1029, button)] {
+                let offset = (v * 1920 + x) * 4;
+                pixels[offset..offset + 3].copy_from_slice(&color);
+            }
+        }
+        assert_eq!(
+            Snapshot::from_rgba(&pixels, 1920, 1080).keychain_cancel,
+            None
+        );
+        let lock = (319 * 1920 + 777) * 4;
+        pixels[lock..lock + 3].copy_from_slice(&[237, 155, 47]);
+        assert_eq!(
+            Snapshot::from_rgba(&pixels, 1920, 1080).keychain_cancel,
+            Some(y)
+        );
+    }
+}
+
+#[test]
+fn wallpaper_change_cannot_stand_in_for_a_dropdown() {
+    let mut pixels = vec![0; 1920 * 1080 * 4];
+    let black = Snapshot::from_rgba(&pixels, 1920, 1080);
+    pixels.fill(185);
+    let wall = Snapshot::from_rgba(&pixels, 1920, 1080);
+    assert!(changed_field_pixels(&black.menu_area, &wall.menu_area) > black.menu_area.len() / 80);
+    assert!(!wall.dropdown_visible);
+    for y in 45..66 {
+        for x in (40..180).step_by(5) {
+            pixels[(y * 1920 + x) * 4 + 1] = 0;
+        }
+    }
+    assert!(Snapshot::from_rgba(&pixels, 1920, 1080).dropdown_visible);
 }
 
 #[test]
@@ -1798,6 +2000,21 @@ fn snapshot_until(
     stage: &str,
     deadline: Instant,
 ) -> Option<Snapshot> {
+    let (image, current) = capture_until(ipc, dir, session, stage, deadline)?;
+    Some(Snapshot::from_rgba(
+        &image,
+        current.width as usize,
+        current.height as usize,
+    ))
+}
+
+fn capture_until(
+    ipc: &mut Client,
+    dir: &Path,
+    session: u32,
+    stage: &str,
+    deadline: Instant,
+) -> Option<(Vec<u8>, Presentation)> {
     let previous = ipc.last_presentation().unwrap().unwrap();
     let mut serial = previous.serial;
     ipc.capture_next_frame().unwrap();
@@ -1812,8 +2029,7 @@ fn snapshot_until(
             }
             eprintln!("login: {stage} captured at {}", path.display());
             let image = desktop_rgba(std::fs::File::open(path).unwrap(), &current);
-            let (w, h) = (current.width as usize, current.height as usize);
-            return Some(Snapshot::from_rgba(&image, w, h));
+            return Some((image, current));
         }
         if Instant::now() >= deadline {
             return None;

@@ -171,12 +171,16 @@ impl Presenter {
             let mut ptr = std::ptr::null_mut();
             self.upload
                 .Map(0, Some(&D3D12_RANGE::default()), Some(&mut ptr))?;
-            for row in 0..rows {
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr().add(row * stride),
-                    ptr.cast::<u8>().add(row * pitch),
-                    row_bytes,
-                );
+            if stride == row_bytes && pitch == row_bytes {
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), ptr.cast::<u8>(), row_bytes * rows);
+            } else {
+                for row in 0..rows {
+                    std::ptr::copy_nonoverlapping(
+                        pixels.as_ptr().add(row * stride),
+                        ptr.cast::<u8>().add(row * pitch),
+                        row_bytes,
+                    );
+                }
             }
             self.upload.Unmap(0, None);
             let target: ID3D12Resource = self

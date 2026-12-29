@@ -191,7 +191,6 @@ impl Kernel {
     pub(crate) fn input(self: &Arc<Self>, event: Input) {
         let mut state = self.state.lock().unwrap();
         state.input(event);
-        self.changed.notify_all();
         self.retry_hid(&mut state);
     }
 
@@ -240,7 +239,6 @@ impl Kernel {
                     };
                     let mut state = kernel.state.lock().unwrap();
                     state.flush_hid();
-                    kernel.changed.notify_all();
                     if !state.hid.pending() {
                         state.hid.retrying = false;
                         break;
@@ -1035,7 +1033,7 @@ mod tests {
         assert_eq!(get(&a, 80 + 48), 0);
         assert_eq!(get(&b, 8), 0);
         assert_eq!(client.stats().unwrap().messages, 1);
-        let Reply::Message(packet, _) = client.call(Request::Receive(target, 64, Some(0), 0))
+        let Reply::Message(packet, _, false) = client.call(Request::Receive(target, 64, Some(0), 0))
         else {
             panic!()
         };

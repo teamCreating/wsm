@@ -1139,7 +1139,7 @@ impl GuestVfs {
                 None
             };
             #[cfg(all(windows, target_arch = "x86_64"))]
-            let (uid, gid) = self.home_owner(&canonical).unwrap_or_default();
+            let (uid, gid) = self.data_owner(&canonical, &host_p)?;
             #[cfg(not(all(windows, target_arch = "x86_64")))]
             let (uid, gid) = (0, 0);
             let mode = if target.is_some() {

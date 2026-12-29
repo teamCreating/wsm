@@ -228,6 +228,11 @@ fn login_asid(token: [u32; 8], pid: u32) -> Option<u32> {
         .then_some(asid)
 }
 
+pub fn still_running(state: State, ipc: &mut Client) -> bool {
+    matches!(state, State::Running { pid, asid, .. }
+        if ipc.process_audit_token(pid).ok().and_then(|token| login_asid(token, pid)) == Some(asid))
+}
+
 fn running(detail: &str, pid: u32) -> bool {
     let expected = format!("\tpid = {pid}");
     detail.lines().any(|line| line == "\tstate = running")

@@ -4,6 +4,9 @@
 #include <optional>
 
 namespace WsmBlocks {
+// A private counted link contains only a near JG. The dispatch fallback
+// following it is ordinary relocatable code, including its prelude jump.
+inline constexpr unsigned CountedLinkBytes = 6;
 struct Entry;
 struct Capture;
 inline thread_local Capture* recording = nullptr;
@@ -53,7 +56,7 @@ struct Capture {
         if (at < start || skip) return;
         if (n_links) {
             const auto& last = links[n_links - 1];
-            constexpr unsigned lengths[] = {23, 23, 22, 10};
+            constexpr unsigned lengths[] = {CountedLinkBytes, 23, 22, 10};
             if (at < start + last.offset + lengths[last.kind]) return;
         }
         const auto* dest = static_cast<const uint8_t*>(target);

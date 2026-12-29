@@ -243,6 +243,48 @@ impl FdEntry {
 }
 
 impl DarwinProcess {
+    pub(super) fn fchown(&mut self, fd: i32, uid: u32, gid: u32) -> Result<(), i32> {
+        let st = self.fds.get(&fd).ok_or(EBADF)?.stat()?;
+        if st.dev != GUEST_DEV_DATA {
+            return Err(EROFS);
+        }
+        let caller = self.credentials.user[1];
+        let uid = if uid == u32::MAX { st.uid } else { uid };
+        let gid = if gid == u32::MAX { st.gid } else { gid };
+        if (caller == 0 || caller == st.uid) && (uid, gid) == (st.uid, st.gid) {
+            return Ok(());
+        }
+        // Only guest root may hand a staged container to an installed
+        // account. Never grant ownership of arbitrary Data or vault files.
+        if caller != 0 {
+            return Err(EPERM);
+        }
+        let path = &st.canonical_path;
+        let host = st.host_path.as_deref().ok_or(EPERM)?;
+        let stream = GuestVfs::container_owner_stream(path, host).ok_or(EPERM)?;
+        if !self.vfs.installed_user(uid).is_some_and(|u| u.gid == gid) {
+            return Err(EPERM);
+        }
+        let current = self.vfs.stat_canonical(path)?;
+        if current.dev != st.dev || current.ino != st.ino || current.host_path != st.host_path {
+            return Err(ENOENT);
+        }
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&uid.to_le_bytes());
+        bytes[4..].copy_from_slice(&gid.to_le_bytes());
+        fs::write(stream, bytes).map_err(errno)?;
+        for entry in self.fds.values_mut() {
+            if let FdKind::File { stat, .. } | FdKind::Dir { stat, .. } = &mut entry.kind
+                && stat.dev == st.dev
+                && stat.ino == st.ino
+            {
+                stat.uid = uid;
+                stat.gid = gid;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set_data_mode(&mut self, st: &GuestStat, mode: u32) -> Result<(), i32> {
         self.set_data_attributes(st, Some(mode), None)
     }

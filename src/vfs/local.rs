@@ -10,6 +10,21 @@ pub(crate) struct LocalUser {
 
 const ALPHABET: &[u8; 32] = b"0123456789_bcdfghjklmnpqrstvwxyz";
 
+// Installer-owned private homes. Match both the installed record and the
+// fixed directory component before creating a home or deriving its owner.
+const DB_HOMES: &[(u32, &str, &str)] = &[
+    (92, "_securityagent", "securityagent"),
+    (200, "_softwareupdate", "softwareupdate"),
+    (205, "_locationd", "locationd"),
+    (242, "_nsurlsessiond", "nsurlsessiond"),
+    (260, "_applepay", "applepay"),
+    (263, "_analyticsd", "analyticsd"),
+    (274, "_installcoordinationd", "installcoordinationd"),
+    (278, "_accessoryupdater", "accessoryupdater"),
+    (289, "_biome", "biome"),
+    (294, "_audiomxd", "audiomxd"),
+];
+
 // Darwin's per-user directory is the generated UUID followed by a big-endian
 // uid, encoded with dirhelper's base32 alphabet. The first two digits shard it.
 pub(crate) fn user_folder(uuid: &str, uid: u32) -> Option<String> {
@@ -41,12 +56,52 @@ pub(crate) fn user_folder(uuid: &str, uid: u32) -> Option<String> {
 }
 
 impl GuestVfs {
+    // The system container manager stages user-owned objects under root's
+    // cache before publishing them. The NTFS stream follows the rename.
+    pub(crate) fn container_owner_stream(
+        path: &str,
+        host: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        if !path.starts_with(
+            "/private/var/root/Library/Caches/com.apple.containermanagerd/System/Staging/",
+        ) && !path.starts_with("/private/var/containers/Data/")
+        {
+            return None;
+        }
+        let mut stream = host.as_os_str().to_owned();
+        stream.push(":wsm.owner");
+        Some(stream.into())
+    }
+
+    pub(super) fn data_owner(&self, path: &str, host: &std::path::Path) -> Result<(u32, u32), i32> {
+        use std::io::Read;
+        if let Some(stream) = Self::container_owner_stream(path, host) {
+            match fs::File::open(stream) {
+                Ok(mut file) => {
+                    let mut bytes = [0; 8];
+                    file.read_exact(&mut bytes).map_err(|_| 5)?;
+                    return Ok((
+                        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                        u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(13),
+            }
+        }
+        Ok(self.home_owner(path).unwrap_or_default())
+    }
+
     pub(crate) fn installed_user(&self, uid: u32) -> Option<LocalUser> {
+        if let Some(&(_, name, dir)) = DB_HOMES.iter().find(|&&(id, ..)| id == uid) {
+            let user = self.local_user(name)?;
+            return (user.uid == uid && user.home == format!("/var/db/{dir}")).then_some(user);
+        }
         let (name, home) = match uid {
             0 => ("root", "/var/root"),
+            65 => ("_mdnsresponder", "/var/empty"),
             88 => ("_windowserver", "/var/empty"),
-            92 => ("_securityagent", "/var/db/securityagent"),
-            200 => ("_softwareupdate", "/var/db/softwareupdate"),
+            247 => ("_gamecontrollerd", "/var/empty"),
             282 => ("_trustd", "/var/empty"),
             501.. => {
                 // Only consider existing local homes. A login should never create
@@ -106,16 +161,10 @@ impl GuestVfs {
             let user = self.installed_user(282)?;
             return Some((user.uid, 0));
         }
-        if canonical == "/private/var/db/securityagent"
-            || canonical.starts_with("/private/var/db/securityagent/")
-        {
-            let user = self.installed_user(92)?;
-            return Some((user.uid, user.gid));
-        }
-        if canonical == "/private/var/db/softwareupdate"
-            || canonical.starts_with("/private/var/db/softwareupdate/")
-        {
-            let user = self.installed_user(200)?;
+        if let Some(path) = canonical.strip_prefix("/private/var/db/") {
+            let component = path.split('/').next()?;
+            let &(uid, ..) = DB_HOMES.iter().find(|&&(_, _, dir)| dir == component)?;
+            let user = self.installed_user(uid)?;
             return Some((user.uid, user.gid));
         }
         if let Some(path) = canonical.strip_prefix("/private/var/folders/") {

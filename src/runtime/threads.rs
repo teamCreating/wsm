@@ -1,7 +1,7 @@
 //! One virtual CPU per task. Run queues hold ARM register files, including TLS.
 //! The current register file stays in DarwinProcess::ctx for syscall handlers.
 use super::*;
-use crate::ipc::{MAX_SOURCE_WAIT_US, WaitSource};
+use crate::ipc::{MAX_SOURCE_WAIT_US, Poll, Readiness, WaitSource};
 use crate::vm::align_up_16k;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -12,6 +12,8 @@ mod psynch;
 const EAGAIN: i32 = 35;
 const ETIMEDOUT: i32 = 60;
 const IDLE_WAIT: Duration = Duration::from_micros(MAX_SOURCE_WAIT_US as u64);
+// Host sleeps and GPU completions have no port notification.
+const UNMONITORED_WAIT: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_micros(1500);
 pub(super) const MAX_THREADS: usize = 128;
 const WORKER_STACK: u64 = 512 * 1024;
@@ -161,7 +163,11 @@ impl Threads {
     }
 
     fn poll_threads(&self) -> impl Iterator<Item = &Thread> {
-        self.ready.iter().map(|(thread, _)| thread).chain(std::iter::once(&self.current))
+        // A parked worker leaves a placeholder, not a runnable register file.
+        self.ready
+            .iter()
+            .map(|(thread, _)| thread)
+            .chain((!self.discard).then_some(&self.current))
     }
 
     fn poll_wait(&mut self, now: Instant) -> PollWait {
@@ -172,11 +178,16 @@ impl Threads {
         let mut sources = Vec::new();
         let mut indices = Vec::new();
         let mut fallback = None;
+        let mut gpu_only = true;
         let mut first_timeout = None;
         for (index, thread) in self.poll_threads().enumerate() {
             let Some((source, until)) = thread.wait_source else {
                 if thread.kevent_wait.is_none() {
                     fallback.get_or_insert(index);
+                    gpu_only &= thread.gpu_wait.is_some();
+                    if let Some((_, _, retry)) = thread.gpu_wait {
+                        deadline = deadline.min(retry);
+                    }
                 }
                 continue;
             };
@@ -200,11 +211,13 @@ impl Threads {
                 }
             }
         }
-        // GPU, file and other unmonitored waits need a bounded retry. Use
-        // the same wait as the Mach sources so a message can wake us early.
+        // Every idle GUI process keeps a GPU completion thread. After a
+        // burst of short probes, back off only that idle ring, not file or
+        // surface lock retries. Mach input can still wake the same wait
+        // immediately. Running a guest thread resets the delay above.
         if fallback.is_some() {
-            self.poll_delay =
-                (self.poll_delay * 2).clamp(Duration::from_micros(125), Duration::from_millis(1));
+            let limit = Duration::from_millis(if gpu_only { 16 } else { 1 });
+            self.poll_delay = (self.poll_delay * 2).clamp(Duration::from_micros(125), limit);
             deadline = deadline.min(now + self.poll_delay);
         }
         if let Some((until, index)) = first_timeout
@@ -286,7 +299,7 @@ impl DarwinProcess {
                 context,
             });
         }
-        self.dispatch_workq_event();
+        self.dispatch_workq_event(Vec::new());
         while self.threads.discard
             && self.threads.ready.is_empty()
             && self
@@ -303,10 +316,12 @@ impl DarwinProcess {
             for until in self.threads.waiting.iter().filter_map(|w| w.deadline) {
                 deadline = deadline.min(until);
             }
-            if self.wait_for_events(Vec::new(), deadline).is_some() {
+            if let Some((_, prefix)) = self.wait_for_events(Vec::new(), deadline) {
                 self.threads.next_workq_scan = None;
+                self.dispatch_workq_event(prefix);
+            } else {
+                self.dispatch_workq_event(Vec::new());
             }
-            self.dispatch_workq_event();
         }
         loop {
             if self.threads.waiting.is_empty() || self.ipc.pending_termination().is_some() {
@@ -363,10 +378,16 @@ impl DarwinProcess {
         }
         // Give a recently polled wait time to become ready while runnable
         // siblings work. Block only when none of them can make progress.
-        let next = if self.threads.discard {
-            self.threads.ready.pop_front()
-        } else if self.threads.current.polling && self.all_siblings_polling() {
+        let next = if (self.threads.current.polling
+            || (self.threads.discard && !self.threads.ready.is_empty()))
+            && self.all_siblings_polling()
+        {
+            // A workqueue return often leaves only blocked Mach receives.
+            // Wait for the right one instead of unconditionally retrying the
+            // oldest trap, then immediately parking the CPU a second time.
             self.next_polling_thread()
+        } else if self.threads.discard {
+            self.threads.ready.pop_front()
         } else {
             let now = Instant::now();
             let t = &mut self.threads;
@@ -389,7 +410,8 @@ impl DarwinProcess {
         &mut self,
         mut sources: Vec<WaitSource>,
         mut deadline: Instant,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Vec<(Poll, Readiness)>)> {
+        let workq = sources.len();
         if self.threads.workq_open && self.threads.registration.is_some_and(|reg| reg.workq != 0) {
             self.append_workq_ports(&mut sources, &mut deadline);
         }
@@ -398,16 +420,16 @@ impl DarwinProcess {
             return None;
         }
         if sources.is_empty() {
-            std::thread::sleep(remaining);
+            std::thread::sleep(remaining.min(UNMONITORED_WAIT));
             return None;
         }
         let micros = remaining.as_nanos().div_ceil(1000) as u32;
-        self.ipc.wait_for_sources(sources, micros)
+        self.ipc.wait_for_events(sources, micros, workq)
     }
 
     fn next_polling_thread(&mut self) -> Option<(Thread, ThreadContext)> {
         let wait = self.threads.poll_wait(Instant::now());
-        if let Some(index) = self.wait_for_events(wait.sources, wait.deadline) {
+        if let Some((index, prefix)) = self.wait_for_events(wait.sources, wait.deadline) {
             if let Some(&thread) = wait.indices.get(index) {
                 return self.threads.ready.remove(thread);
             }
@@ -415,7 +437,7 @@ impl DarwinProcess {
             // deliver the event, even if the last empty scan was recent.
             self.threads.next_workq_scan = None;
             let previous = self.threads.ready.len();
-            self.dispatch_workq_event();
+            self.dispatch_workq_event(prefix);
             if self.threads.ready.len() > previous {
                 return self.threads.ready.pop_back();
             }
@@ -433,7 +455,7 @@ impl DarwinProcess {
     }
 
     pub(super) fn remember_gpu_wait(&mut self, connection: u32, last: u64) {
-        self.threads.current.gpu_wait = Some((connection, last, Instant::now() + IDLE_WAIT));
+        self.threads.current.gpu_wait = Some((connection, last, Instant::now() + UNMONITORED_WAIT));
     }
 
     // Leave the SVC pending while the same completion counter is current.
@@ -472,16 +494,19 @@ impl DarwinProcess {
         // Keep the current short time slice across filesystem walks, identity
         // queries and completed messages. A retry or a real wait always
         // returns to the scheduler, even when a sibling has just woken up.
-        let short_call = crate::session::worker_cache().is_some() && matches!(
-            trap,
-            -89 | -47 | -43 | -38 | -32..=-26 | -4 | -3 | 20 | 24 | 25 | 39 | 43 | 47 | 116
-                | 202 | 274 | 372
-        );
-        if !short_call && !matches!(
-            trap,
-            3 | 5 | 6 | 153 | 217 | 220 | 228 | 338..=341 | 344..=347 | 396 | 398 | 399 | 414
-                | 427 | 442 | 461 | 466 | 476
-        ) {
+        let short_call = crate::session::worker_cache().is_some()
+            && matches!(
+                trap,
+                -95..=-93 | -89 | -47 | -43 | -38 | -32..=-26 | -4 | -3 | 20 | 24 | 25 | 39 | 43 | 47 | 116
+                    | 202 | 274 | 372
+            );
+        if !short_call
+            && !matches!(
+                trap,
+                3 | 5 | 6 | 153 | 217 | 220 | 228 | 338..=341 | 344..=347 | 396 | 398 | 399 | 414
+                    | 427 | 442 | 461 | 466 | 476
+            )
+        {
             return false;
         }
         let t = &mut self.threads;
@@ -1155,7 +1180,7 @@ impl DarwinProcess {
             .any(|t| t.event_queue.as_ref().is_some_and(|(_, q)| queue.same(q)))
     }
 
-    fn dispatch_workq_event(&mut self) {
+    fn dispatch_workq_event(&mut self, mut wakeup: Vec<(Poll, Readiness)>) {
         // Readiness queries require transport round trips. An empty scan also
         // applies to sibling threads that are about to retry the same waits.
         // The idle workqueue loop checks again before it can retire the CPU.
@@ -1169,6 +1194,11 @@ impl DarwinProcess {
             return;
         }
         let reg = self.threads.registration.unwrap();
+        // Creating a new worker allocates a Mach port and can change the
+        // namespace. A parked worker needs no intervening kernel operation.
+        if !self.threads.parked.iter().any(|t| t.suspend_count == 0) {
+            wakeup.clear();
+        }
         let Ok(mut t) = self.worker_thread(reg) else {
             return;
         };
@@ -1178,7 +1208,7 @@ impl DarwinProcess {
         // (including the workloop id below it), not only the initial event.
         let event = worker.pthread - 32 * 72;
         let sp = event - 16 - 32768;
-        let Some((id, queue, priority)) = self.take_workq_event(event, sp, 32768) else {
+        let Some((id, queue, priority)) = self.take_workq_event(event, sp, 32768, wakeup) else {
             self.threads.parked.push(t);
             self.threads.next_workq_scan = Some(Instant::now() + Duration::from_millis(1));
             return;
@@ -1437,6 +1467,57 @@ impl DarwinProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_worker_cannot_force_a_poll_or_be_selected_after_return() {
+        let mut threads = Threads::default();
+        threads.discard = true;
+        threads.ready.push_back((
+            Thread {
+                polling: true,
+                wait_source: Some((WaitSource::Receive(7), None)),
+                ..Default::default()
+            },
+            ThreadContext::default(),
+        ));
+        let now = Instant::now();
+        let wait = threads.poll_wait(now);
+        assert_eq!(wait.indices, [0]);
+        assert_eq!(wait.fallback, 0);
+        assert_eq!(wait.deadline, now + IDLE_WAIT);
+    }
+
+    #[test]
+    fn idle_gpu_waits_back_off_without_delaying_mach_deadlines_or_other_retries() {
+        let now = Instant::now();
+        let mut threads = Threads::default();
+        threads.current.polling = true;
+        threads.current.gpu_wait = Some((42, 0, now + UNMONITORED_WAIT));
+        threads.ready.push_back((
+            Thread {
+                polling: true,
+                wait_source: Some((WaitSource::Receive(7), None)),
+                ..Thread::default()
+            },
+            ThreadContext::default(),
+        ));
+        for _ in 0..10 {
+            threads.poll_wait(now);
+        }
+        let wait = threads.poll_wait(now);
+        assert_eq!(wait.deadline, now + Duration::from_millis(16));
+        assert_eq!(wait.indices, [0]);
+        assert_eq!(wait.fallback, 1);
+        let due = now + Duration::from_millis(3);
+        threads.ready[0].0.wait_source = Some((WaitSource::Receive(7), Some(due)));
+        let wait = threads.poll_wait(now);
+        assert_eq!((wait.deadline, wait.fallback), (due, 0));
+        threads.current.gpu_wait = None;
+        assert_eq!(
+            threads.poll_wait(now).deadline,
+            now + Duration::from_millis(1)
+        );
+    }
 
     #[test]
     fn mixed_polls_share_one_delay_and_retry_the_earliest_timeout() {

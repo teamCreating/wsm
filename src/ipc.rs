@@ -148,7 +148,7 @@ pub(crate) struct PortActions {
 // receive trailer, always goes through the normal Mach message path.
 pub(crate) const MAX_POLL: usize = 1024;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Poll {
     Port(u32),
     Process(u32),
@@ -219,6 +219,8 @@ pub(crate) enum Request {
     BootUuid,
     Clock,
     Allocate(u32),
+    Construct(u32, u32, u64, Option<u32>),
+    Destruct(u32, i32),
     TimerCreate,
     TimerDestroy(u32),
     TimerArm(u32, u64, u64),
@@ -246,7 +248,6 @@ pub(crate) enum Request {
     Guard(u32, u64, bool),
     Unguard(u32, u64),
     GetContext(u32),
-    BindService(u32, u32),
     CheckService(u32, u32),
     AssertGuard(u32, u64),
     Notify(u32, u32, u32, bool),
@@ -261,7 +262,7 @@ pub(crate) enum Request {
     Send(Packet, Option<u32>, bool),
     Receive(u32, u32, Option<u32>, u32),
     Exchange(Packet, bool, ReceivePoll),
-    WaitForSources(Vec<WaitSource>, u32),
+    WaitForSources(Vec<WaitSource>, u32, u32),
     FinishReceive(bool),
     HidOpen(u32, bool, bool),
     FsInterest,
@@ -276,6 +277,8 @@ pub(crate) enum Request {
     PendingTermination,
     TerminateProcess(u32, u32),
     ExitStatus(u32),
+    WatchFrame([u32; 4], u32),
+    FrameChange,
 }
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) struct ReceivePoll {
@@ -287,7 +290,9 @@ pub(crate) struct ReceivePoll {
 // A launchd workqueue can watch hundreds of jobs. Cover the same batch
 // as a readiness scan so the tail does not force a 2 ms polling loop.
 pub(crate) const MAX_WAIT_SOURCES: usize = MAX_POLL;
-pub(crate) const MAX_SOURCE_WAIT_US: u32 = 50_000;
+// The kernel wakes these waits on delivery, port death or task termination.
+// Avoid forcing every idle daemon through the guest scheduler 20 times/s.
+pub(crate) const MAX_SOURCE_WAIT_US: u32 = 250_000;
 
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) enum WaitSource {
@@ -347,7 +352,9 @@ pub(crate) enum Reply {
     Status([u32; 10]),
     Peek(Option<(u32, u32)>),
     Readiness(Vec<Readiness>),
-    Message(Packet, Vec<u8>),
+    Workq(Vec<(Poll, Readiness)>),
+    // Only grants and out-of-line mappings need a copyout acknowledgement.
+    Message(Packet, Vec<u8>, bool),
     Exchanged(Box<Reply>),
     File(FdSnapshot, Option<usize>),
     MemoryEntry(String, usize, u32, u64),
@@ -389,10 +396,23 @@ impl Default for Client {
 }
 impl Client {
     pub(crate) fn wait_for_sources(&mut self, sources: Vec<WaitSource>, micros: u32) -> Option<usize> {
-        self.value(Request::WaitForSources(sources, micros))
-            .ok()?
-            .checked_sub(1)
-            .map(|index| index as usize)
+        let end = sources.len();
+        self.wait_for_events(sources, micros, end).map(|(i, _)| i)
+    }
+
+    // The workqueue suffix is scanned immediately on wake, before running
+    // another guest instruction. Direct thread waits only need the index.
+    pub(crate) fn wait_for_events(
+        &mut self,
+        sources: Vec<WaitSource>,
+        micros: u32,
+        workq: usize,
+    ) -> Option<(usize, Vec<(Poll, Readiness)>)> {
+        match self.call(Request::WaitForSources(sources, micros, workq as u32)) {
+            Reply::Value(Ok(index)) => Some((index.checked_sub(1)? as usize, Vec::new())),
+            Reply::Workq(prefix) => Some((workq + prefix.len().checked_sub(1)?, prefix)),
+            _ => None,
+        }
     }
     pub(crate) fn map_into(&mut self, task: u32, entry: u32, range: MapRange) -> Kr<u64> {
         match self.call(Request::MapInto(task, entry, range)) {
@@ -697,9 +717,6 @@ impl Client {
     pub(crate) fn unguard_port(&mut self, name: u32, guard: u64) -> u32 {
         self.code(Request::Unguard(name, guard))
     }
-    pub(crate) fn bind_service(&mut self, connection: u32, service: u32) -> u32 {
-        self.code(Request::BindService(connection, service))
-    }
 
     pub(crate) fn check_service(&mut self, connection: u32, service: u32) -> Kr<u32> {
         self.value(Request::CheckService(connection, service))
@@ -747,6 +764,20 @@ impl Client {
     pub fn capture_next_frame(&mut self) -> Kr<()> {
         self.value(Request::CaptureNextFrame).map(|_| ())
     }
+    /// In a capture-enabled session, watch a rectangle [x, y, width, height]
+    /// relative to the last presented desktop. Replaces the previous watch.
+    pub fn watch_frame(&mut self, rect: [u32; 4], pixels: u32) -> Kr<()> {
+        self.value(Request::WatchFrame(rect, pixels)).map(drop)
+    }
+    /// Host QPC timestamp of the first present that changed at least the
+    /// requested number of pixels by more than 32 in any RGB channel.
+    pub fn frame_change(&mut self) -> Kr<Option<u64>> {
+        match self.call(Request::FrameChange) {
+            Reply::Serial(qpc) => Ok((qpc != 0).then_some(qpc)),
+            Reply::Value(Err(e)) => Err(e),
+            _ => Err(5),
+        }
+    }
     /// The latest completed desktop submission, excluding cursor-only updates.
     pub fn last_presentation(&mut self) -> Kr<Option<crate::surface::Presentation>> {
         match self.call(Request::LastPresentation) {
@@ -763,6 +794,18 @@ impl Client {
     }
     pub fn allocate(&mut self, right: u32) -> Kr<u32> {
         self.value(Request::Allocate(right))
+    }
+    pub(crate) fn construct(
+        &mut self,
+        flags: u32,
+        limit: u32,
+        context: u64,
+        service: Option<u32>,
+    ) -> Kr<u32> {
+        self.value(Request::Construct(flags, limit, context, service))
+    }
+    pub(crate) fn destruct(&mut self, name: u32, delta: i32) -> Kr<u32> {
+        self.value(Request::Destruct(name, delta))
     }
     pub(crate) fn timer_create(&mut self) -> u32 {
         self.value(Request::TimerCreate).unwrap_or(0)
@@ -988,8 +1031,11 @@ impl Client {
                             return RCV_INVALID_DATA;
                         }
                     }
-                    Reply::Message(packet, trailer) => {
+                    Reply::Message(packet, trailer, needs_ack) => {
                         let result = message::copy_out(vm, recv, packet, trailer);
+                        if !needs_ack {
+                            return result.err().unwrap_or(0);
+                        }
                         let ack = self.code(Request::FinishReceive(result.is_ok()));
                         return result.err().unwrap_or(ack);
                     }
@@ -1100,6 +1146,36 @@ impl Client {
 #[cfg(test)]
 mod spawn_tests {
     use super::*;
+
+    #[test]
+    fn no_senders_waits_for_the_last_staged_or_inherited_reference() {
+        for inherit in [false, true] {
+            let kernel = Arc::new(Kernel::default());
+            let mut parent = Client::local(kernel.clone());
+            let mut child = Client::local(kernel);
+            let port = parent.allocate(1).unwrap();
+            let notify = parent.allocate(1).unwrap();
+            assert_eq!(parent.insert(port, port, 20), 0);
+            assert_eq!(parent.notify_no_senders(port, notify, 21, 1), Ok(0));
+            assert_eq!(parent.register_ports([port, port, 0]), 0);
+            let ticket = [7; 16];
+            parent
+                .stage_ports(Some(ticket), PortActions::default())
+                .unwrap();
+            assert_eq!(parent.deallocate(port), 0);
+            assert_eq!(parent.register_ports([0; 3]), 0);
+            assert_eq!(parent.ready_port(notify), Ok(0));
+            if inherit {
+                child.inherit_ports(ticket).unwrap();
+                assert_eq!(parent.ready_port(notify), Ok(0));
+                assert_eq!(child.register_ports([0; 3]), 0);
+            } else {
+                parent.cancel_ports();
+            }
+            assert_eq!(parent.ready_port(notify), Ok(notify));
+            assert_eq!(parent.status(notify).unwrap()[4], 1);
+        }
+    }
 
     #[test]
     fn audit_membership_follows_spawn_and_outlives_parent() {

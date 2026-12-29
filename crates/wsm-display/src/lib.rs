@@ -274,7 +274,7 @@ enum Job {
     Frame(Vec<u8>),
     Cursor(u32, u32, Vec<u8>),
 }
-type Reply = mpsc::Sender<Result<(), String>>;
+type Reply = mpsc::Sender<Result<(Vec<u8>, u64), String>>;
 type Request = (Job, Reply);
 const RUN_JOB: u32 = WM_APP + 1;
 const CLOSED: &str = "WSM display window closed";
@@ -342,7 +342,14 @@ impl Window {
                         if let Ok((job, reply)) = rx.try_recv() {
                             let result = match job {
                                 Job::Frame(bytes) => {
-                                    presenter.present(&bytes, width as usize * 4, None)
+                                    presenter.present(&bytes, width as usize * 4, None).map(|()| {
+                                        // Sample on the presenting thread, before waking the caller.
+                                        let mut now = 0;
+                                        let _ = unsafe {
+                                            windows::Win32::System::Performance::QueryPerformanceCounter(&mut now)
+                                        };
+                                        (bytes, now as u64)
+                                    })
                                 }
                                 Job::Cursor(w, h, bytes) => {
                                     let next = if w == 0 {
@@ -367,6 +374,7 @@ impl Window {
                                             }
                                         }
                                         cursor = next;
+                                        (bytes, 0)
                                     })
                                 }
                             };
@@ -397,7 +405,7 @@ impl Window {
         })
     }
 
-    fn request(&mut self, job: Job) -> Result<(), String> {
+    fn request(&mut self, job: Job) -> Result<(Vec<u8>, u64), String> {
         let (tx, rx) = mpsc::channel();
         self.tx.send((job, tx)).map_err(|_| CLOSED)?;
         unsafe {
@@ -417,7 +425,16 @@ impl Window {
         if bgra.len() != self.size {
             return Err("incorrect BGRA8 frame length".into());
         }
-        self.request(Job::Frame(bgra.to_vec()))
+        self.request(Job::Frame(bgra.to_vec())).map(drop)
+    }
+
+    /// Lend a packed frame to the window thread without copying it. Return
+    /// the original allocation and the host QPC at DXGI Present completion.
+    pub fn present_owned(&mut self, bgra: Vec<u8>) -> Result<(Vec<u8>, u64), String> {
+        if bgra.len() != self.size {
+            return Err("incorrect BGRA8 frame length".into());
+        }
+        self.request(Job::Frame(bgra))
     }
 
     /// Top-left hotspot. Passing an empty 0x0 image hides the cursor.
@@ -430,6 +447,7 @@ impl Window {
             return Err("invalid BGRA8 cursor".into());
         }
         self.request(Job::Cursor(width, height, bgra.to_vec()))
+            .map(drop)
     }
 }
 
@@ -537,6 +555,13 @@ mod tests {
         )
         .unwrap();
         assert!(window.present(&[]).is_err());
+        assert!(window.present_owned(Vec::new()).is_err());
+        let pixels = vec![0xab; 320 * 240 * 4];
+        let ptr = pixels.as_ptr();
+        let (returned, presented) = window.present_owned(pixels).unwrap();
+        assert!(presented > 0);
+        assert_eq!(ptr, returned.as_ptr());
+        assert!(returned.iter().all(|&byte| byte == 0xab));
         assert!(window.cursor(0, 1, &[]).is_err());
         assert!(window.cursor(256, 256, &[0]).is_err());
         window.cursor(24, 24, &[255; 24 * 24 * 4]).unwrap();

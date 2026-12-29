@@ -27,7 +27,7 @@ pub(super) struct DisplayState {
 
 struct Entry {
     desc: SurfaceDesc,
-    mapping: SharedMapping,
+    mapping: Arc<SharedMapping>,
     state: SharedMapping,
     refs: BTreeMap<Id, u32>,
     port: Option<Id>,
@@ -160,7 +160,7 @@ impl DisplayState {
             id,
             Entry {
                 desc,
-                mapping,
+                mapping: Arc::new(mapping),
                 state,
                 refs: BTreeMap::new(),
                 port: None,
@@ -346,6 +346,7 @@ pub(super) struct Presenter {
     gpu: Option<wsm_vgpu::Reims>,
     desktop: Option<DesktopFrame>,
     snapshot: Vec<u8>,
+    readback: Vec<u8>,
     completed: u64,
     nonuniform: bool,
     nonuniform_count: u64,
@@ -353,6 +354,42 @@ pub(super) struct Presenter {
     widespread_count: u64,
     cursor: Option<(u32, u32, Vec<u8>)>,
     capture_dir: Option<PathBuf>,
+    watch: Option<FrameWatch>,
+    pub(super) change_qpc: u64,
+}
+
+struct FrameWatch {
+    rect: [u32; 4],
+    pixels: usize,
+    baseline: Vec<u8>,
+}
+
+impl DesktopFrame {
+    fn region(&self, [x, y, w, h]: [u32; 4]) -> Option<impl Iterator<Item = &[u8]>> {
+        if w == 0 || h == 0 || x.checked_add(w)? > self.width || y.checked_add(h)? > self.height {
+            return None;
+        }
+        Some(
+            self.rendered
+                .chunks_exact(self.width as usize * 4)
+                .skip(y as usize)
+                .take(h as usize)
+                .map(move |row| &row[x as usize * 4..(x + w) as usize * 4]),
+        )
+    }
+}
+
+impl FrameWatch {
+    fn changed(&self, frame: &DesktopFrame) -> bool {
+        let Some(rows) = frame.region(self.rect) else {
+            return false;
+        };
+        rows.flat_map(|row| row.chunks_exact(4))
+            .zip(self.baseline.chunks_exact(4))
+            .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 32))
+            .nth(self.pixels - 1)
+            .is_some()
+    }
 }
 
 struct DesktopFrame {
@@ -423,7 +460,75 @@ fn color_variation(width: u32, bgra: &[u8]) -> (bool, bool) {
     (true, widespread)
 }
 
+// Writable guest aliases preclude borrowing a Rust slice. The section stays
+// pinned through submission. Compare live pixels before copying, so a repeat
+// (including a cursor position change) never rewrites the scratch buffer.
+fn snapshot_plane(
+    mapping: &SharedMapping,
+    plane: crate::surface::Plane,
+    previous: Option<&[u8]>,
+    packed: &mut Vec<u8>,
+) -> bool {
+    unsafe extern "C" {
+        fn memcmp(a: *const u8, b: *const u8, len: usize) -> i32;
+    }
+    let pitch = plane.width as usize * 4;
+    let stride = plane.stride as usize;
+    let offset = plane.offset as usize;
+    let rows = plane.height as usize;
+    assert!(pitch <= stride && offset + stride * rows <= mapping.len());
+    let len = pitch * rows;
+    // SAFETY: the checked plane fits the mapping. Compare only initialized
+    // bytes and never alias the independent, host-owned destination.
+    unsafe {
+        let src = mapping.page_ptr(0).add(offset);
+        if let Some(previous) = previous.filter(|bytes| bytes.len() == len) {
+            let same = if pitch == stride {
+                memcmp(src, previous.as_ptr(), len) == 0
+            } else {
+                previous
+                    .chunks_exact(pitch)
+                    .enumerate()
+                    .all(|(y, row)| memcmp(src.add(y * stride), row.as_ptr(), pitch) == 0)
+            };
+            if same {
+                return false;
+            }
+        }
+        packed.resize(len, 0);
+        if pitch == stride {
+            std::ptr::copy_nonoverlapping(src, packed.as_mut_ptr(), packed.len());
+        } else {
+            for (y, dst) in packed.chunks_exact_mut(pitch).enumerate() {
+                std::ptr::copy_nonoverlapping(src.add(y * stride), dst.as_mut_ptr(), pitch);
+            }
+        }
+    }
+    true
+}
+
 impl Presenter {
+    pub(super) fn watch(&mut self, rect: [u32; 4], pixels: u32) -> Kr<u32> {
+        if self.capture_dir.is_none() {
+            return Err(INVALID_RIGHT);
+        }
+        if pixels == 0 || pixels > rect[2].saturating_mul(rect[3]) {
+            return Err(INVALID_VALUE);
+        }
+        let rows = self
+            .desktop
+            .as_ref()
+            .and_then(|frame| frame.region(rect))
+            .ok_or(INVALID_VALUE)?;
+        self.watch = Some(FrameWatch {
+            rect,
+            pixels: pixels as usize,
+            baseline: rows.flatten().copied().collect(),
+        });
+        self.change_qpc = 0;
+        Ok(0)
+    }
+
     fn record_desktop(&mut self, width: u32, bgra: &[u8]) {
         (self.nonuniform, self.widespread) = color_variation(width, bgra);
         self.record_repeat();
@@ -445,7 +550,7 @@ impl Presenter {
         &mut self,
         kernel: &Arc<Kernel>,
         desc: &SurfaceDesc,
-        pixels: &[u8],
+        mapping: &SharedMapping,
         cursor: bool,
     ) -> Result<(), String> {
         let plane = desc.planes[0];
@@ -453,16 +558,36 @@ impl Presenter {
         if desc.format != crate::surface::BGRA {
             return Err(format!("unsupported scanout format {:#010x}", desc.format));
         }
-        let pitch = w as usize * 4;
-        let rows = pixels[plane.offset as usize..]
-            .chunks_exact(plane.stride as usize)
-            .take(h as usize)
-            .map(|row| &row[..pitch]);
-        if !cursor
-            && let Some(previous) = &self.desktop
-            && (w, h) == (previous.width, previous.height)
-            && rows.clone().eq(previous.source.chunks_exact(pitch))
-        {
+        if cursor && (w > MAX_CURSOR_EDGE || h > MAX_CURSOR_EDGE) {
+            return Err("cursor exceeds 256x256".into());
+        }
+        if cursor {
+            let previous = self
+                .cursor
+                .as_ref()
+                .filter(|(cw, ch, _)| (w, h) == (*cw, *ch))
+                .map(|(_, _, bytes)| bytes.as_slice());
+            let mut pixels = Vec::new();
+            if snapshot_plane(mapping, plane, previous, &mut pixels) {
+                if let Some((_, _, window)) = &mut self.window {
+                    window.cursor(w, h, &pixels)?;
+                }
+                self.cursor = Some((w, h, pixels));
+            } else if self
+                .window
+                .as_ref()
+                .is_some_and(|(_, _, window)| window.is_closed())
+            {
+                return Err("WSM window closed".into());
+            }
+            return Ok(());
+        }
+        let previous = self
+            .desktop
+            .as_ref()
+            .filter(|frame| (w, h) == (frame.width, frame.height))
+            .map(|frame| frame.source.as_slice());
+        if !snapshot_plane(mapping, plane, previous, &mut self.snapshot) {
             // Byte-identical desktop frames need no GPU upload or conversion.
             // The cached output still belongs to this successful guest submission.
             if self.window.as_ref().is_none_or(|(_, _, window)| window.is_closed()) {
@@ -472,20 +597,6 @@ impl Presenter {
             self.capture_desktop(kernel);
             return Ok(());
         }
-        let mut packed = vec![0; pitch * h as usize];
-        for (dst, src) in packed.chunks_exact_mut(pitch).zip(rows) {
-            dst.copy_from_slice(src);
-        }
-        if cursor {
-            if w > MAX_CURSOR_EDGE || h > MAX_CURSOR_EDGE {
-                return Err("cursor exceeds 256x256".into());
-            }
-            if let Some((_, _, window)) = &mut self.window {
-                window.cursor(w, h, &packed)?;
-            }
-            self.cursor = Some((w, h, packed));
-            return Ok(());
-        }
         if self.gpu.is_none() {
             self.gpu = wsm_vgpu::Reims::from_env()?;
         }
@@ -493,8 +604,8 @@ impl Presenter {
             .gpu
             .as_mut()
             .ok_or("set WSM_REIMS_DLL for Phase 5 display")?;
-        let mut rendered = vec![0; packed.len()];
-        gpu.blit(w, h, w * 4, &packed, &mut rendered)?;
+        self.readback.resize(self.snapshot.len(), 0);
+        gpu.blit(w, h, w * 4, &self.snapshot, &mut self.readback)?;
         if !matches!(self.window,Some((a,b,_)) if (a,b)==(w,h)) {
             let weak = Arc::downgrade(kernel);
             let mut window = wsm_display::Window::open(w, h, move |event| {
@@ -507,14 +618,30 @@ impl Presenter {
             }
             self.window = Some((w, h, window));
         }
-        self.window.as_mut().unwrap().2.present(&rendered)?;
+        let (rendered, presented) = self
+            .window
+            .as_mut()
+            .unwrap()
+            .2
+            .present_owned(std::mem::take(&mut self.readback))?;
         self.record_desktop(w, &rendered);
-        self.desktop = Some(DesktopFrame {
+        let frame = DesktopFrame {
             width: w,
             height: h,
-            source: packed,
+            source: std::mem::take(&mut self.snapshot),
             rendered,
-        });
+        };
+        if let Some(watch) = &self.watch
+            && watch.changed(&frame)
+        {
+            self.change_qpc = presented;
+            self.watch = None;
+        }
+        // Keep the last successful pair intact until both GPU stages succeed.
+        if let Some(old) = self.desktop.replace(frame) {
+            self.snapshot = old.source;
+            self.readback = old.rendered;
+        }
         self.capture_desktop(kernel);
         Ok(())
     }
@@ -565,7 +692,7 @@ impl Kernel {
                 .record_cursor(task, 0, destination);
             return Ok(());
         }
-        let (desc, pixels, image) = {
+        let (desc, mapping, image) = {
             let mut state = self.state.lock().unwrap();
             let image = state
                 .tasks
@@ -580,26 +707,10 @@ impl Kernel {
                 return Err(TIMED_OUT);
             }
             entry.pending = true;
-            let mut pixels = if cursor {
-                Vec::new()
-            } else {
-                std::mem::take(&mut presenter.snapshot)
-            };
-            pixels.resize(entry.mapping.len(), 0);
-            // The guest retains writable aliases. Only present the snapshot.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    entry.mapping.page_ptr(0),
-                    pixels.as_mut_ptr(),
-                    pixels.len(),
-                );
-            }
-            (entry.desc.clone(), pixels, image)
+            (entry.desc.clone(), Arc::clone(&entry.mapping), image)
         };
-        let result = presenter.submit(self, &desc, &pixels, cursor);
-        if !cursor {
-            presenter.snapshot = pixels;
-        }
+        // Neither input delivery nor other Mach traffic waits on the copy.
+        let result = presenter.submit(self, &desc, &mapping, cursor);
         let mut state = self.state.lock().unwrap();
         // Pending keeps the backing alive even on simultaneous disconnect.
         let entry = state.display.surfaces.get_mut(&id).unwrap();
@@ -646,6 +757,75 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanout_copies_only_live_pixels_and_reuses_storage() {
+        let mapping = SharedMapping::create(64).unwrap();
+        let bytes: Vec<u8> = (0..64).collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.page_ptr(0), bytes.len()) };
+        let mut plane = SurfaceDesc::bgra(2, 2).planes[0];
+        plane.offset = 4;
+        plane.stride = 12;
+        let mut packed = Vec::new();
+        assert!(snapshot_plane(&mapping, plane, None, &mut packed));
+        assert_eq!(packed, [&bytes[4..12], &bytes[16..24]].concat());
+        let mut scratch = vec![0xcc; 16];
+        unsafe { *mapping.page_ptr(0).add(12) = 0xff }; // padding
+        assert!(!snapshot_plane(
+            &mapping,
+            plane,
+            Some(&packed),
+            &mut scratch
+        ));
+        assert_eq!(scratch, [0xcc; 16]);
+        unsafe { *mapping.page_ptr(0).add(12) = 12 };
+        let ptr = packed.as_ptr();
+        plane.stride = 8;
+        assert!(snapshot_plane(&mapping, plane, Some(&scratch), &mut packed));
+        assert_eq!(ptr, packed.as_ptr());
+        assert_eq!(packed, bytes[4..20]);
+        assert!(!snapshot_plane(
+            &mapping,
+            plane,
+            Some(&packed),
+            &mut scratch
+        ));
+        unsafe { *mapping.page_ptr(0).add(19) = 0xfe };
+        assert!(snapshot_plane(&mapping, plane, Some(&packed), &mut scratch));
+        assert_eq!(scratch[15], 0xfe);
+    }
+
+    #[test]
+    fn frame_watch_only_counts_distinct_changed_pixels_in_the_requested_area() {
+        let mut presenter = Presenter {
+            desktop: Some(DesktopFrame {
+                width: 4,
+                height: 3,
+                source: vec![],
+                rendered: vec![0; 48],
+            }),
+            ..Default::default()
+        };
+        let rect = [1, 1, 2, 2];
+        assert_eq!(presenter.watch(rect, 2), Err(INVALID_RIGHT));
+        presenter.capture_dir = Some(PathBuf::new());
+        for bad in [[u32::MAX, 0, 2, 1], [0, 2, 1, 2], [1, 1, 0, 2]] {
+            assert_eq!(presenter.watch(bad, 1), Err(INVALID_VALUE));
+        }
+        for pixels in [0, 5] {
+            assert_eq!(presenter.watch(rect, pixels), Err(INVALID_VALUE));
+        }
+        presenter.watch(rect, 2).unwrap();
+        let frame = presenter.desktop.as_mut().unwrap();
+        let watch = presenter.watch.as_ref().unwrap();
+        frame.rendered[..20].fill(255); // outside the rectangle
+        frame.rendered[20..24].fill(255); // one pixel, all four channels
+        frame.rendered[40..43].fill(32);
+        frame.rendered[43] = 255; // alpha
+        assert!(!watch.changed(frame));
+        frame.rendered[42] += 1;
+        assert!(watch.changed(frame));
+    }
 
     #[test]
     fn color_variation_ignores_alpha_and_excludes_a_cursor_covering_either_corner() {

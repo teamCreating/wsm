@@ -141,7 +141,7 @@ impl State {
         };
         let id = self.port(Port::default());
         self.fileports.insert(id, Fileport { info, file });
-        Ok(self.space(t).grant(Transfer { id, kind: 17 }))
+        Ok(self.grant(t, Transfer { id, kind: 17 }))
     }
 
     pub(super) fn open_fileport(&self, t: Id, name: u32) -> Kr<Reply> {
@@ -181,26 +181,11 @@ impl State {
             .chain(self.io_ports.iter())
             .chain(self.display.port_ids())
             .copied()
+            .filter(|&id| !self.known_sender(id))
             .collect();
-        for task in self.tasks.values() {
-            for id in task.stashed() {
-                dead.remove(id);
-            }
-            for id in task.space.names.values().filter_map(Right::object) {
-                dead.remove(&id);
-            }
-            if dead.is_empty() {
-                return;
-            }
-        }
-        for msg in self.ports.values().flat_map(|p| &p.queue) {
-            for (_, right) in &msg.transfers {
-                dead.remove(&right.id);
-            }
-            if dead.is_empty() {
-                return;
-            }
-        }
+        // These kernel objects only issue ordinary sends. Queued sends are
+        // already counted on the port, including out-of-line arrays.
+        self.exclude_senders(&mut dead);
         self.kill(dead);
     }
 }

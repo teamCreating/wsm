@@ -31,6 +31,7 @@ wsm_replace(emit_header "u32& head = heads[target.Value()];" [=[if (auto* c = Ws
 file(READ "${backend}/a64_emit_x64.h" emitter)
 wsm_replace(emitter "BlockDescriptor Emit(IR::Block& block);" [=[BlockDescriptor Emit(IR::Block& block);
     CodePtr RestoreBlock(IR::LocationDescriptor location, const WsmBlocks::Entry& entry);
+    size_t counted_link_cycles = 0;
     CodePtr pointer_auth_thunk = nullptr;
     CodePtr auth_fault_thunk = nullptr;]=])
 file(GENERATE OUTPUT "${WSM_DYNARMIC_OVERLAY}/dynarmic/backend/x64/a64_emit_x64.h" CONTENT "${emitter}")
@@ -90,6 +91,7 @@ foreach(access IN ITEMS "result, qword[r15 + JSO(tpidr_el0_ptr)]"
     wsm_replace(emit_impl "if (conf.shared_translations) {\n        code.mov(${access});"
         "if (conf.shared_translations || WsmBlocks::recording) {\n        code.mov(${access});")
 endforeach()
+include(counted_links.cmake)
 file(CONFIGURE OUTPUT "${WSM_DYNARMIC_OVERLAY}/a64_emit_x64.cpp" CONTENT "${emit_impl}" @ONLY)
 set_source_files_properties("${backend}/a64_emit_x64.cpp" TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY ON)
 target_sources(dynarmic PRIVATE "${WSM_DYNARMIC_OVERLAY}/a64_emit_x64.cpp")

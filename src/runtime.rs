@@ -343,6 +343,8 @@ impl DarwinProcess {
         if self.ipc.pid() == 1 && self.loaded.canonical_exe_path == "/sbin/launchd" {
             crate::session::precompile(&self.vm);
             self.prepare_workers();
+        } else if !self.boot_priority {
+            self.desktop_priority();
         }
         let mut diagnostics = boot_diagnostics::Sampler::start(self);
         let mut idle = crate::session::IdleWindow::new();
@@ -391,6 +393,9 @@ impl DarwinProcess {
                         return Ok(code);
                     }
                     if std::mem::take(&mut self.exec_pending) {
+                        if !self.boot_priority {
+                            self.desktop_priority();
+                        }
                         diagnostics = boot_diagnostics::Sampler::start(self);
                         if !cpu.reuse_after_exec(&mut self.vm)? {
                             cpu = DynarmicCpu::new(&mut self.vm, &self.clock, 0)?;
@@ -511,12 +516,8 @@ impl DarwinProcess {
     fn update_commpage_on_svc(&mut self) {
         let (now_ticks, quiescent) = self.clock.tick_quiescent();
         if self.boot_priority && now_ticks >= 90 * crate::commpage::APPLE_TIMEBASE_HZ {
-            use windows_sys::Win32::System::Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
-            };
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
             self.boot_priority = false;
-            self.standby = None;
+            self.desktop_priority();
         }
         self.vm.write_bytes_force(
             COMMPAGE_RW_BASE + COMM_PAGE_APPROX_TIME_OFF as u64,
@@ -888,23 +889,9 @@ impl DarwinProcess {
             216 if a2 as i32 == -1 && a3 as u32 == 0 => {
                 self.sys_openat(DARWIN_AT_FDCWD, a0, a1 as u32, a4 as u32)
             }
-            // Data ownership is derived from the installed home. A writer
-            // can reaffirm that owner and group, but cannot reassign them.
-            123 => match self.fds.get(&(a0 as i32)).map(FdEntry::stat) {
-                None => self.set_bsd_err(EBADF),
-                Some(Err(e)) => self.set_bsd_err(e),
-                Some(Ok(st)) if st.dev != crate::vfs::GUEST_DEV_DATA => self.set_bsd_err(EROFS),
-                Some(Ok(st)) => {
-                    let uid = self.credentials.user[1];
-                    if (uid == 0 || uid == st.uid)
-                        && (a1 as u32 == u32::MAX || a1 as u32 == st.uid)
-                        && (a2 as u32 == u32::MAX || a2 as u32 == st.gid)
-                    {
-                        self.set_bsd_ok(0)
-                    } else {
-                        self.set_bsd_err(EPERM)
-                    }
-                }
+            123 => match self.fchown(a0 as i32, a1 as u32, a2 as u32) {
+                Ok(()) => self.set_bsd_ok(0),
+                Err(e) => self.set_bsd_err(e),
             },
             // close(fd) / close_nocancel
             6 | 399 | 442 => {

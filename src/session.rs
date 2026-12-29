@@ -25,6 +25,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 // descriptors refer to file mappings, independent of this frame limit.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
+// A successful copyout only releases temporary resources. The next request
+// on this pipe will be dispatched after that cleanup. Failed copyout must
+// still wait for the kernel to undo its grants and deliver notifications.
+fn one_way(request: &Request) -> bool {
+    matches!(request, Request::FinishReceive(true))
+}
+
 fn write_frame(
     stream: &mut impl Write,
     frame: &mut Vec<u8>,
@@ -121,8 +128,13 @@ impl Connection {
             .transport
             .as_mut()
             .ok_or("wsm-sessiond: disconnected")?;
-        let result = write_frame(&mut io.requests, &mut io.frame, &request)
-            .and_then(|_| read_frame(&mut io.replies, &mut io.frame));
+        let result = write_frame(&mut io.requests, &mut io.frame, &request).and_then(|_| {
+            if one_way(&request) {
+                Ok(Reply::Value(Ok(0)))
+            } else {
+                read_frame(&mut io.replies, &mut io.frame)
+            }
+        });
         result.map_err(|err| {
             // Never retry a request that may have moved rights. Both the
             // control monitor and an idle pipe reader need to see EOF now.
@@ -132,6 +144,19 @@ impl Connection {
             format!("wsm-sessiond: {err}")
         })
     }
+}
+
+pub(crate) fn desktop_service(path: &str) -> bool {
+    matches!(
+        path,
+        "/sbin/launchd"
+            | "/usr/libexec/lsd"
+            | "/usr/libexec/runningboardd"
+            | "/System/Library/CoreServices/launchservicesd"
+            | "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer"
+            | "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+            | "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+    )
 }
 
 fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> io::Result<()> {
@@ -156,9 +181,27 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
         let dispatcher = thread::Builder::new().spawn_scoped(scope, move || {
             let mut frame = Vec::new();
             let mut rx = BufReader::new(rx);
+            let graphical = env::var_os("WSM_REIMS_DLL").is_some();
             while let Ok(request) = read_frame(&mut rx, &mut frame) {
+                // The emulation thread blocks on this dedicated pipe for
+                // every synchronous request. Match its scheduling priority
+                // for desktop services, resetting it on each subsequent exec.
+                if graphical && let Request::SetImage(path, ..) = &request {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        THREAD_PRIORITY_NORMAL,
+                    };
+                    let priority = if desktop_service(path) {
+                        THREAD_PRIORITY_ABOVE_NORMAL
+                    } else {
+                        THREAD_PRIORITY_NORMAL
+                    };
+                    // SAFETY: this pseudo handle denotes the current dispatcher.
+                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                }
+                let reply_needed = !one_way(&request);
                 let reply = dispatch.dispatch(task, request);
-                if write_frame(&mut tx, &mut frame, &reply).is_err() {
+                if reply_needed && write_frame(&mut tx, &mut frame, &reply).is_err() {
                     break;
                 }
             }
@@ -354,15 +397,26 @@ mod tests {
     #[test]
     fn compact_wait_frames_preserve_fields_and_reject_trailing_bytes() {
         use crate::ipc::WaitSource;
-        let request = Request::WaitForSources(vec![
-            WaitSource::Process { pid: 42, exec: Some(7), exit: true },
-            WaitSource::Send { name: 0xffff_0003, disposition: 19 },
-            WaitSource::FsEvents(5),
-        ], 50_000);
+        let request = Request::WaitForSources(
+            vec![
+                WaitSource::Process {
+                    pid: 42,
+                    exec: Some(7),
+                    exit: true,
+                },
+                WaitSource::Send {
+                    name: 0xffff_0003,
+                    disposition: 19,
+                },
+                WaitSource::FsEvents(5),
+            ],
+            50_000,
+            3,
+        );
         let mut bytes = Vec::new();
         let mut scratch = Vec::new();
         write_frame(&mut bytes, &mut scratch, &request).unwrap();
-        let Request::WaitForSources(sources, 50_000) =
+        let Request::WaitForSources(sources, 50_000, 3) =
             read_frame(&mut &bytes[..], &mut scratch).unwrap() else { panic!() };
         assert!(matches!(sources.as_slice(), [
             WaitSource::Process { pid: 42, exec: Some(7), exit: true },
@@ -426,6 +480,14 @@ mod tests {
             done.send(()).unwrap();
         });
         let mut client = Connection::connect(&endpoint).unwrap();
+        // A one-way cleanup must not leave a reply for the next call.
+        for success in [true, true, false, true] {
+            assert!(matches!(
+                client.call(Request::FinishReceive(success)),
+                Ok(Reply::Value(Ok(0)))
+            ));
+            assert!(matches!(client.call(Request::Stats), Ok(Reply::Stats(_))));
+        }
         assert!(matches!(client.call(Request::Pid), Ok(Reply::Value(Ok(_)))));
         // Encoding fails before writing a byte, with the dispatcher still
         // waiting for the next request header.

@@ -115,8 +115,34 @@ pub fn run_child() -> Result<i32, String> {
     result
 }
 
-// Process-local worker thread only. The first trap after the initial boot
-// window restores normal priority using the session's shared clock.
+// A full Aqua boot faults in hundreds of daemons' startup code. Make those
+// pages cheaper for Windows to reclaim than the active desktop's working
+// set. This is a per-thread hint. Reapply it after exec in either direction.
+fn graphics_memory_priority(interactive: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, MEMORY_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_INFORMATION,
+        MEMORY_PRIORITY_NORMAL, SetThreadInformation, ThreadMemoryPriority,
+    };
+    let info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: if interactive {
+            MEMORY_PRIORITY_NORMAL
+        } else {
+            MEMORY_PRIORITY_BELOW_NORMAL
+        },
+    };
+    // SAFETY: the call reads only this fixed-size record, synchronously.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadMemoryPriority,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        );
+    }
+}
+
+// Process-local worker thread only. Once login starts, use the actual
+// executable image rather than the proxy's initial service label.
 fn graphics_priority(label: &str) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -147,12 +173,37 @@ fn graphics_priority(label: &str) {
     } else {
         THREAD_PRIORITY_BELOW_NORMAL
     };
+    graphics_memory_priority(priority == THREAD_PRIORITY_ABOVE_NORMAL);
     unsafe {
         SetThreadPriority(GetCurrentThread(), priority);
     }
 }
 
 impl DarwinProcess {
+    pub(super) fn desktop_priority(&self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        if crate::session::worker_cache().is_none() {
+            return;
+        }
+        let path = self.loaded.canonical_exe_path.as_str();
+        // WindowServer consults LaunchServices and RunningBoard synchronously
+        // during input routing. Keep these providers and the system GUI apps
+        // responsive while many other services translate their startup code.
+        let interactive = crate::session::desktop_service(path)
+            || path.starts_with("/System/Applications/") && path.contains(".app/Contents/MacOS/");
+        let priority = if interactive && self.vfs.data_overlay_host_path(path).is_none() {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        graphics_memory_priority(priority == THREAD_PRIORITY_ABOVE_NORMAL);
+        // SAFETY: the pseudo handle refers to this worker's emulation thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+
     fn spawn_string(&self, ptr: u64, max: usize) -> Result<String, i32> {
         ptr.checked_add(max as u64).ok_or(EFAULT)?;
         let value = self.vm.read_cstring(ptr, max).ok_or(EFAULT)?;
@@ -520,6 +571,8 @@ impl DarwinProcess {
     // Overlap Windows process creation with the preceding launchd job. The
     // next worker blocks on its private stdin, without a guest task, PID,
     // ports, credentials or descriptors until launchd submits the spawn.
+    // Keep the producer alive after login too. Aqua continues to launch
+    // services while WindowServer is waiting for bootstrap lookups.
     pub(super) fn prepare_workers(&mut self) {
         if crate::session::worker_cache().is_none() || std::env::var_os("WSM_REIMS_DLL").is_none() {
             return;

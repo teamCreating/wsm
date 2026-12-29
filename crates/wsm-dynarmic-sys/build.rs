@@ -20,6 +20,7 @@ fn find_vs_ninja() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=CMakeLists.txt");
     println!("cargo:rerun-if-changed=block_cache.cmake");
+    println!("cargo:rerun-if-changed=counted_links.cmake");
     println!("cargo:rerun-if-changed=cpp/block_cache.inc");
     println!("cargo:rerun-if-changed=cpp/block_capture.h");
     println!("cargo:rerun-if-changed=../../vendor/dynarmic/externals/xbyak/xbyak/xbyak.h");

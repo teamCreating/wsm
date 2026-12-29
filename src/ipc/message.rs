@@ -45,11 +45,11 @@ pub(super) fn descriptors(bytes: &[u8]) -> Kr<Vec<usize>> {
     Ok(result)
 }
 
-pub(super) fn open(packet: &Packet) -> Kr<Vec<SharedMapping>> {
+pub(super) fn open(packet: &Packet, offsets: &[usize]) -> Kr<Vec<SharedMapping>> {
     let mut names = packet.mappings.iter();
     let mut views = vec![];
     let mut ports = 0;
-    for off in descriptors(&packet.bytes)? {
+    for &off in offsets {
         if packet.bytes[off + 11] == 0 {
             continue;
         }
@@ -73,11 +73,12 @@ pub(super) fn copy_out(
     mut packet: Packet,
     trailer: Vec<u8>,
 ) -> Kr<()> {
-    let mut views = open(&packet)?.into_iter();
+    let offsets = descriptors(&packet.bytes)?;
+    let mut views = open(&packet, &offsets)?.into_iter();
     let mut mapped = vec![];
     let mut ports = packet.ports.into_iter();
     let result = (|| {
-        for off in descriptors(&packet.bytes)? {
+        for off in offsets {
             if packet.bytes[off + 11] == 0 {
                 continue;
             }

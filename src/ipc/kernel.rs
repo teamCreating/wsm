@@ -48,6 +48,23 @@ struct SourceWait {
     wake: Arc<Condvar>,
 }
 
+impl SourceWait {
+    fn unregister(&self, state: &mut State) {
+        // Object and task IDs are never reused. A destroyed object has
+        // already dropped its list, including this registration.
+        for id in &self.ports {
+            if let Some(port) = state.ports.get_mut(id) {
+                port.watchers.remove(&self.wake);
+            }
+        }
+        for id in &self.processes {
+            if let Some(task) = state.tasks.get_mut(id) {
+                task.observers.remove(&self.wake);
+            }
+        }
+    }
+}
+
 // Windows can round the scheduler's 1–4 ms Condvar timeouts up to a
 // 15.6 ms tick. Request millisecond resolution for the kernel's lifetime
 // so notifications can still wake waits before their absolute deadline.
@@ -84,9 +101,9 @@ struct State {
     termination_epoch: Option<SharedMapping>,
     exit_status: BTreeMap<u32, u32>,
     timers: BTreeMap<Id, Option<(Instant, u64)>>,
-    // Lower bound on the earliest armed timer. Cancel, rearm and destroy
-    // may leave an earlier value, which costs at most one extra scan.
-    next_timer: Option<Instant>,
+    // A display timer can fire every frame. Visit only due ports while
+    // holding the session lock, even with hundreds of sleeping processes.
+    deadlines: BTreeSet<(Instant, Id)>,
     fileports: BTreeMap<Id, fileport::Fileport>,
     memory_entries: BTreeMap<Id, (SharedMapping, u32, u64)>,
     shm: BTreeMap<String, std::fs::File>,
@@ -102,6 +119,9 @@ struct State {
 struct Task {
     // Local namespace changes, termination and remote mapping requests.
     waiting: Watchers,
+    // Reuse the last scheduler registration, never its readiness result.
+    // An idle worker typically waits on the same set thousands of times.
+    last_wait: Option<SourceWait>,
     // Other tasks waiting for NOTE_EXEC or NOTE_EXIT on this task.
     observers: Watchers,
     deny_attach: bool,
@@ -161,6 +181,12 @@ struct Space {
     // One coalesced send/receive name and possibly many send-once
     // names per object. Port death must visit all of them, in name order.
     by_object: BTreeSet<(Id, u32)>,
+    // Object IDs increase monotonically. Most sleeping tasks predate the
+    // reply port being torn down, so avoid touching their namespace trees.
+    newest_object: Id,
+    // WindowServer polls the same receive sets thousands of times. Keep
+    // members in name order so a poll never visits unrelated send rights.
+    members: BTreeMap<(u32, u32), Id>,
     notifications: BTreeMap<u32, Notification>,
     reserved: BTreeMap<u32, Id>,
 }
@@ -190,11 +216,54 @@ enum NotificationKind {
     SendPossible { armed: bool },
 }
 
+// Most reply ports never leave a pair of tasks. Track a conservative set of
+// namespaces which have ever acquired a name or a stashed right. Task IDs
+// are nonzero and never reused. A third holder permanently selects a full
+// scan, so history stays bounded even for long-lived service ports.
+#[derive(Clone, Copy, Default)]
+struct Holders {
+    pair: [Id; 2],
+    shared: bool,
+}
+
+impl Holders {
+    fn include(&mut self, t: Id) {
+        debug_assert_ne!(t, 0);
+        if self.shared || self.pair.contains(&t) {
+            return;
+        }
+        if self.pair[1] != 0 {
+            self.shared = true;
+        } else if self.pair[0] == 0 {
+            self.pair[0] = t;
+        } else {
+            self.pair[1] = t;
+            self.pair.sort_unstable();
+        }
+    }
+
+    fn candidates(self, tasks: &BTreeMap<Id, Task>) -> impl Iterator<Item = (&Id, &Task)> {
+        self.pair
+            .into_iter()
+            .filter(move |&id| !self.shared && id != 0)
+            .filter_map(|id| tasks.get_key_value(&id))
+            .chain(self.shared.then(|| tasks.iter()).into_iter().flatten())
+    }
+}
+
 #[derive(Default)]
 struct Port {
+    holders: Holders,
     watchers: Watchers,
+    // A weak hint for repeated no-senders checks. A task-local name may
+    // disappear, lose its last uref, or be reused between two checks.
+    last_sender: Option<(Id, u32)>,
     // Send rights held in other ports' queues still pin this object.
     queued_sends: usize,
+    // Only tasks that registered a notification can refer to this target.
+    // A cancelled registration may leave a harmless extra lookup.
+    notification_tasks: BTreeSet<Id>,
+    armed_senders: bool,
     // A port-destroyed notification restores the service manager's strict
     // guard. The running service installs its own context in the meantime.
     backup: Option<(Id, Option<u64>)>,
@@ -293,7 +362,15 @@ impl Space {
     fn get(&self, n: u32) -> Kr<&Right> {
         self.names.get(&n).ok_or(INVALID_NAME)
     }
+    fn leave_sets(&mut self, n: u32) {
+        if let Some(Right::Port { sets, .. }) = self.names.get_mut(&n) {
+            for set in std::mem::take(sets) {
+                self.members.remove(&(set, n));
+            }
+        }
+    }
     fn remove(&mut self, n: u32) {
+        self.leave_sets(n);
         if let Some(id) = self.names.remove(&n).and_then(|r| r.object()) {
             self.by_object.remove(&(id, n));
         }
@@ -303,13 +380,20 @@ impl Space {
         self.by_object.range((id, 0)..=(id, u32::MAX)).map(|&(_, n)| n)
     }
     fn first_object_name(&self, id: Id) -> Option<u32> {
+        if id > self.newest_object {
+            return None;
+        }
         self.object_names(id).next()
     }
     fn port_name(&self, id: Id) -> Option<u32> {
+        if id > self.newest_object {
+            return None;
+        }
         self.object_names(id).find(|n| matches!(self.names[n], Right::Port { .. }))
     }
     fn install(&mut self, name: u32, right: Right) {
         if let Some(id) = right.object() {
+            self.newest_object = self.newest_object.max(id);
             self.by_object.insert((id, name));
         }
         debug_assert!(!self.names.contains_key(&name));
@@ -325,7 +409,9 @@ impl Space {
             }
         }
     }
-    fn grant(&mut self, t: Transfer) -> u32 {
+    // Only for a right already held by this task. New owners enter via
+    // State::grant or the cross-task receive/inherit paths.
+    fn grant_local(&mut self, t: Transfer) -> u32 {
         if t.kind == 18 {
             return self.add(Right::Once(t.id));
         }
@@ -357,9 +443,9 @@ impl Space {
         let right = self.names.get_mut(&n).ok_or(INVALID_NAME)?;
         let id = right.object().ok_or(INVALID_RIGHT)?;
         let kind = match (disposition, right) {
-            (16, Right::Port { receive, sets, .. }) if *receive => {
+            (16, Right::Port { receive, .. }) if *receive => {
                 *receive = false;
-                sets.clear();
+                self.leave_sets(n);
                 16
             }
             (17 | 19, Right::Port { sends, .. }) if *sends > 0 => {
@@ -415,7 +501,7 @@ impl Space {
         // collide and has no move to roll back if validation fails.
         if n == source && matches!(d, 19 | 20) {
             let transfer = self.take(source, d)?;
-            let name = self.grant(transfer);
+            let name = self.grant_local(transfer);
             debug_assert_eq!(name, n);
             return Ok(0);
         }
@@ -432,7 +518,7 @@ impl Space {
             if other != n {
                 return Err(13);
             }
-            if space.grant(t) != n {
+            if space.grant_local(t) != n {
                 return Err(13);
             }
         } else {
@@ -461,6 +547,7 @@ impl Space {
         let Right::Port {
             receive: true,
             sets,
+            object,
             ..
         } = self.names.get_mut(&n).ok_or(INVALID_NAME)?
         else {
@@ -471,20 +558,25 @@ impl Space {
                 if set == 0 && sets.is_empty() {
                     return Err(12);
                 }
-                sets.clear();
+                for old in std::mem::take(sets) {
+                    self.members.remove(&(old, n));
+                }
                 if set != 0 {
                     sets.insert(set);
+                    self.members.insert((set, n), *object);
                 }
             }
             -22 => {
                 if !sets.insert(set) {
                     return Err(11);
                 }
+                self.members.insert((set, n), *object);
             }
             -23 => {
                 if !sets.remove(&set) {
                     return Err(12);
                 }
+                self.members.remove(&(set, n));
             }
             _ => return Err(4),
         }
@@ -505,7 +597,7 @@ impl Space {
                 .insert(n, Notification { target: t.id, kind })
         };
         Ok(old.map_or(0, |old| {
-            self.grant(Transfer {
+            self.grant_local(Transfer {
                 id: old.target,
                 kind: 18,
             })
@@ -522,6 +614,14 @@ impl State {
         let id = self.serial();
         self.ports.insert(id, p);
         id
+    }
+    fn grant(&mut self, task: Id, right: Transfer) -> u32 {
+        // Cancelling a no-senders request can return a stale notification
+        // target. Preserve the existing local copyout in that case.
+        if let Some(port) = self.ports.get_mut(&right.id) {
+            port.holders.include(task);
+        }
+        self.space(task).grant_local(right)
     }
     fn space(&mut self, task: Id) -> &mut Space {
         &mut self.tasks.get_mut(&task).unwrap().space
@@ -547,6 +647,7 @@ impl State {
     }
     fn kill(&mut self, ids: impl IntoIterator<Item = Id>) {
         let mut todo: Vec<_> = ids.into_iter().collect();
+        let mut released = BTreeSet::new();
         while let Some(id) = todo.pop() {
             if let Some(port) = self.ports.get(&id) {
                 // Both destruction and transfer to a backup invalidate a receive.
@@ -582,21 +683,35 @@ impl State {
             self.hid.drop_port(id);
             self.display.drop_port(id);
             self.memory_entries.remove(&id);
-            self.timers.remove(&id);
+            if let Some(Some((when, _))) = self.timers.remove(&id) {
+                self.deadlines.remove(&(when, id));
+            }
             self.no_senders.remove(&id);
             let Some(p) = self.ports.remove(&id) else {
                 continue;
             };
             self.services.retain(|_, v| *v != id);
             for msg in p.queue {
+                for (_, right) in &msg.transfers {
+                    if right.kind == 17 {
+                        released.insert(right.id);
+                    }
+                }
                 self.discard_transfers(&msg);
                 todo.extend(msg.receivers())
             }
             let mut notices = Vec::new();
-            for task in self.tasks.values_mut() {
+            for owner in p.notification_tasks {
+                if let Some(task) = self.tasks.get_mut(&owner) {
+                    task.space
+                        .notifications
+                        .retain(|_, request| request.target != id);
+                }
+            }
+            let mut retire = |task: &mut Task| {
                 let s = &mut task.space;
-                s.notifications.retain(|_, request| request.target != id);
                 while let Some(n) = s.first_object_name(id) {
+                    s.leave_sets(n);
                     s.by_object.remove(&(id, n));
                     let mut refs = match s.names[&n] {
                         Right::Port { sends, .. } => sends,
@@ -612,12 +727,31 @@ impl State {
                         s.names.insert(n, Right::Dead(refs));
                     }
                 }
+            };
+            if p.holders.shared {
+                self.tasks.values_mut().for_each(retire);
+            } else {
+                for owner in p.holders.pair {
+                    if owner != 0
+                        && let Some(task) = self.tasks.get_mut(&owner)
+                    {
+                        retire(task);
+                    }
+                }
             }
             for (target, n) in notices {
                 let sequence = self.serial();
                 if let Some(dest) = self.ports.get_mut(&target) {
                     dest.enqueue(Message::dead_name(sequence, n));
                 }
+            }
+        }
+        // Only sends in discarded messages can lose a reference to a
+        // different object. Finish cascading receive deaths before checking
+        // those sends, including sends from a queue to its own receiver.
+        for id in released {
+            if self.ports.contains_key(&id) {
+                self.release_sender(id);
             }
         }
     }
@@ -655,8 +789,9 @@ impl State {
             }
             (3, Right::Set) => {
                 s.remove(n);
-                for r in s.names.values_mut() {
-                    if let Right::Port { sets, .. } = r {
+                while let Some((&key, _)) = s.members.range((n, 0)..=(n, u32::MAX)).next() {
+                    s.members.remove(&key);
+                    if let Some(Right::Port { sets, .. }) = s.names.get_mut(&key.1) {
                         sets.remove(&n);
                     }
                 }
@@ -676,7 +811,7 @@ impl State {
         } else if !self.ports.contains_key(&id) {
             Ok(u32::MAX)
         } else {
-            Ok(self.space(t).grant(Transfer { id, kind: 17 }))
+            Ok(self.grant(t, Transfer { id, kind: 17 }))
         }
     }
 
@@ -726,42 +861,39 @@ impl State {
     // The kernel emits at most one outstanding mk_timer_expire_msg_t per
     // timer. Delivery uses the ordinary receive queue, including port sets.
     fn expire_timers(&mut self) {
-        let Some(next) = self.next_timer else { return };
-        let now = Instant::now();
-        if next > now {
+        if self.deadlines.is_empty() {
             return;
         }
-        self.next_timer = None;
-        for (&id, arm) in &mut self.timers {
-            if let Some((when, _)) = *arm {
-                if when > now {
-                    self.next_timer = Some(self.next_timer.map_or(when, |at| at.min(when)));
-                    continue;
-                }
-                *arm = None;
-                let port = self.ports.get_mut(&id).unwrap();
-                if port.queue
-                    .iter()
-                    .any(|msg| msg.sender_pid == 0 && msg.packet.bytes.len() == 48)
-                {
-                    continue;
-                }
-                let mut bytes = vec![0; 48];
-                message::put(&mut bytes, 0, 17 << 8);
-                message::put(&mut bytes, 4, 48);
-                self.next_id += 1;
-                port.enqueue(Message {
-                    sender_pid: 0,
-                    credentials: Credentials::default(),
-                    packet: Packet {
-                        bytes,
-                        ..Default::default()
-                    },
-                    transfers: vec![],
-                    mappings: vec![],
-                    sequence: self.next_id,
-                });
+        let now = Instant::now();
+        while let Some(&(when, id)) = self.deadlines.first() {
+            if when > now {
+                break;
             }
+            self.deadlines.pop_first();
+            *self.timers.get_mut(&id).unwrap() = None;
+            let port = self.ports.get_mut(&id).unwrap();
+            if port
+                .queue
+                .iter()
+                .any(|msg| msg.sender_pid == 0 && msg.packet.bytes.len() == 48)
+            {
+                continue;
+            }
+            let mut bytes = vec![0; 48];
+            message::put(&mut bytes, 0, 17 << 8);
+            message::put(&mut bytes, 4, 48);
+            self.next_id += 1;
+            port.enqueue(Message {
+                sender_pid: 0,
+                credentials: Credentials::default(),
+                packet: Packet {
+                    bytes,
+                    ..Default::default()
+                },
+                transfers: vec![],
+                mappings: vec![],
+                sequence: self.next_id,
+            });
         }
     }
 
@@ -896,10 +1028,26 @@ impl State {
     }
 
     fn peek(&self, t: Id, name: u32) -> Kr<Option<(u32, u32)>> {
-        Ok(self.ready(t, name)?.map(|(member, id)| {
+        self.peek_in(&self.tasks[&t], name)
+    }
+    fn peek_in(&self, task: &Task, name: u32) -> Kr<Option<(u32, u32)>> {
+        Ok(self.ready_in(task, name, |_| {})?.map(|(member, id)| {
             let msg = self.ports[&id].queue.front().unwrap();
             (member, msg.packet.bytes.len() as u32)
         }))
+    }
+
+    fn poll(&self, task: &Task, query: Poll) -> Readiness {
+        match query {
+            Poll::Port(name) => Readiness::Port(self.peek_in(task, name)),
+            Poll::SendRight(name) => Readiness::SendRight(matches!(
+                task.space.get(name),
+                Ok(Right::Port { sends: 1.., .. })
+            )),
+            Poll::Process(pid) => {
+                Readiness::Process(self.task_for_pid(pid).map(|task| task.exec_generation))
+            }
+        }
     }
 
     fn task_id_for_pid(&self, pid: u32) -> Option<Id> {
@@ -1013,7 +1161,7 @@ impl State {
                     .iter_mut()
                     .find(|(_, task)| task.staged.is_some_and(|(key, _, _)| key == ticket))
                     .ok_or(INVALID_VALUE)?;
-                let (_, ports, target) = task.staged.take().unwrap();
+                let (_, ports, target) = task.staged.unwrap();
                 let mut audit = task.credentials.audit;
                 if let Some(id) = target {
                     let info = self.audit_ports.get(&id).ok_or(INVALID_RIGHT)?;
@@ -1021,9 +1169,20 @@ impl State {
                         audit = *info;
                     }
                 }
+                task.staged = None;
                 let child = self.tasks.get_mut(&t).unwrap();
+                for &id in ports.objects().filter(|&&id| id != 0) {
+                    if let Some(port) = self.ports.get_mut(&id) {
+                        port.holders.include(t);
+                    }
+                }
                 child.ports = ports;
                 child.credentials.audit = audit;
+                // The other staged rights moved into the child. Only the
+                // temporary audit reference was consumed by inheritance.
+                if let Some(id) = target {
+                    self.release_sender(id);
+                }
                 Ok(if self.init == Some(parent) {
                     1
                 } else {
@@ -1112,7 +1271,7 @@ impl State {
             }
             Request::SelfPort(name) => {
                 let id = *s.reserved.get(&name).ok_or(INVALID_NAME)?;
-                Ok(s.grant(Transfer { id, kind: 17 }))
+                Ok(s.grant_local(Transfer { id, kind: 17 }))
             }
             Request::ThreadPort(tid) => {
                 let id = match self.tasks[&t].threads.get(&tid) {
@@ -1126,7 +1285,7 @@ impl State {
                         id
                     }
                 };
-                Ok(self.space(t).grant(Transfer { id, kind: 17 }))
+                Ok(self.grant(t, Transfer { id, kind: 17 }))
             }
             Request::RetireThread(tid) => {
                 let id = self
@@ -1140,21 +1299,6 @@ impl State {
                 Ok(0)
             }
             Request::IsSemaphore(n) => Ok(self.sem_id(t, n).is_ok() as u32),
-            Request::BindService(connection, service) => {
-                let id = s.get(connection)?.receiver()?;
-                let Right::Port {
-                    object, sends: 1.., ..
-                } = *s.get(service)?
-                else {
-                    return Err(INVALID_RIGHT);
-                };
-                let port = self.ports.get_mut(&id).ok_or(INVALID_RIGHT)?;
-                if port.service.is_some() || object == id {
-                    return Err(INVALID_RIGHT);
-                }
-                port.service = Some(object);
-                Ok(0)
-            }
             Request::CheckService(connection, service) => {
                 let id = s.get(connection)?.receiver()?;
                 let service = s.get(service)?.receiver()?;
@@ -1227,7 +1371,7 @@ impl State {
             Request::TimerCreate => {
                 let id = self.port(Port::default());
                 self.timers.insert(id, None);
-                Ok(self.space(t).grant(Transfer { id, kind: 16 }))
+                Ok(self.grant(t, Transfer { id, kind: 16 }))
             }
             Request::TimerDestroy(name) => {
                 let id = s.get(name)?.receiver()?;
@@ -1247,13 +1391,46 @@ impl State {
                         as u32,
                 );
                 let when = Instant::now().checked_add(delay).ok_or(4u32)?;
-                *timer = Some((when, deadline));
-                self.next_timer = Some(self.next_timer.map_or(when, |at| at.min(when)));
+                if let Some((old, _)) = timer.replace((when, deadline)) {
+                    self.deadlines.remove(&(old, id));
+                }
+                self.deadlines.insert((when, id));
                 Ok(0)
+            }
+            // Construct a connection in one trip to the session. Validate
+            // all fallible options before publishing the receive name.
+            Request::Construct(flags, limit, context, service) => {
+                let limit = (flags & 2 != 0).then_some(limit);
+                if limit.is_some_and(|n| n > 1024) {
+                    return Err(4);
+                }
+                let service = service
+                    .map(|name| match s.get(name)? {
+                        Right::Port {
+                            object, sends: 1.., ..
+                        } => Ok(*object),
+                        _ => Err(INVALID_RIGHT),
+                    })
+                    .transpose()?;
+                let make_send = flags & 0x10 != 0;
+                let id = self.port(Port {
+                    limit,
+                    context,
+                    guarded: flags & 1 != 0,
+                    strict_guard: flags & 0x21 == 0x21,
+                    service,
+                    make_send_count: u32::from(make_send),
+                    ..Default::default()
+                });
+                let name = self.grant(t, Transfer { id, kind: 16 });
+                if make_send {
+                    self.grant(t, Transfer { id, kind: 17 });
+                }
+                Ok(name)
             }
             Request::Allocate(1) => {
                 let id = self.port(Port::default());
-                Ok(self.space(t).grant(Transfer { id, kind: 16 }))
+                Ok(self.grant(t, Transfer { id, kind: 16 }))
             }
             Request::Allocate(3) => Ok(s.add(Right::Set)),
             Request::Allocate(4) => Ok(s.add(Right::Dead(1))),
@@ -1317,9 +1494,7 @@ impl State {
                     Some(request) => self.no_senders.insert(id, request),
                     None => self.no_senders.remove(&id),
                 };
-                Ok(old.map_or(0, |(old, _)| {
-                    self.space(t).grant(Transfer { id: old, kind: 18 })
-                }))
+                Ok(old.map_or(0, |(old, _)| self.grant(t, Transfer { id: old, kind: 18 })))
             }
             Request::Backup(n, target, d) => {
                 let id = s.get(n)?.receiver()?;
@@ -1362,14 +1537,24 @@ impl State {
                     NotificationKind::DeadName
                 };
                 let prev = s.notify(n, target, d, kind)?;
+                if target != 0 {
+                    let target_id = s.notifications[&n].target;
+                    self.ports
+                        .get_mut(&target_id)
+                        .unwrap()
+                        .notification_tasks
+                        .insert(t);
+                }
                 if possible && immediate && target != 0 {
-                    let right = s.get(n)?;
+                    let right = self.space(t).get(n)?;
                     let id = right.object().ok_or(INVALID_RIGHT)?;
                     let once = matches!(right, Right::Once(_));
                     let port = &self.ports[&id];
                     if once || port.kernel_owner.is_some() || !port.full() {
                         let request = self.space(t).notifications.remove(&n).unwrap();
                         self.send_possible(request.target, n);
+                    } else {
+                        self.ports.get_mut(&id).unwrap().armed_senders = true;
                     }
                 }
                 Ok(prev)
@@ -1384,7 +1569,7 @@ impl State {
             }
             Request::Lookup(key) => {
                 let id = *self.services.get(&key).ok_or(INVALID_NAME)?;
-                Ok(self.space(t).grant(Transfer { id, kind: 17 }))
+                Ok(self.grant(t, Transfer { id, kind: 17 }))
             }
             Request::MakeFileport(info, raw) => self.make_fileport(t, info, raw),
             Request::MakeMemoryEntry(name, size, prot, data_offset) => {
@@ -1394,7 +1579,7 @@ impl State {
                 let mapping = SharedMapping::open(&name, size).map_err(|_| INVALID_VALUE)?;
                 let id = self.port(Port::default());
                 self.memory_entries.insert(id, (mapping, prot, data_offset));
-                Ok(self.space(t).grant(Transfer { id, kind: 17 }))
+                Ok(self.grant(t, Transfer { id, kind: 17 }))
             }
             Request::ShmUnlink(name) => self.shm.remove(&name).map(|_| 0).ok_or(2),
             Request::CreateSemaphore(policy, value) => {
@@ -1410,7 +1595,7 @@ impl State {
                     }),
                     ..Default::default()
                 });
-                Ok(self.space(t).grant(Transfer { id, kind: 17 }))
+                Ok(self.grant(t, Transfer { id, kind: 17 }))
             }
             Request::DestroySemaphore(n) => {
                 let id = self
@@ -1490,8 +1675,9 @@ impl Kernel {
                 kernel_owner: Some(t),
                 ..Default::default()
             });
+            state.ports.get_mut(&id).unwrap().holders.include(t);
             task.space.reserved.insert(name, id);
-            task.space.grant(Transfer { id, kind: 17 });
+            task.space.grant_local(Transfer { id, kind: 17 });
         }
         // A worker attached directly by the session host joins init's
         // bootstrap namespace. spawn subsequently installs the parent's snapshot.
@@ -1505,6 +1691,9 @@ impl Kernel {
                 task.ports.special[4] = ports.registered[0];
             }
         }
+        if let Some(port) = state.ports.get_mut(&task.ports.special[4]) {
+            port.holders.include(t);
+        }
         task.space.next = 0x1003;
         state.tasks.insert(t, task);
         t
@@ -1512,6 +1701,9 @@ impl Kernel {
     pub(crate) fn detach(&self, t: Id) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {
+            if let Some(wait) = &task.last_wait {
+                wait.unregister(&mut state);
+            }
             task.waiting.notify();
             task.observers.notify();
             let pid = if state.init == Some(t) { 1 } else { t as u32 };
@@ -1551,14 +1743,22 @@ impl Kernel {
     }
     pub(crate) fn dispatch(self: &Arc<Self>, t: Id, req: Request) -> Reply {
         let req = match req {
+            Request::Send(packet, timeout, notify) => {
+                return Reply::Value(self.send(t, packet, timeout, notify).map(|_| 0));
+            }
             Request::Exchange(packet, notify, poll) => {
-                return match self.dispatch(t, Request::Send(packet, Some(0), notify)) {
-                    Reply::Value(Ok(_)) => Reply::Exchanged(Box::new(self.dispatch(
-                        t,
-                        Request::Receive(poll.name, poll.capacity, Some(0), poll.options),
-                    ))),
-                    error => error,
+                // A nonblocking receive can inspect the queue under the
+                // send's lock. Preserve the distinction between a failed
+                // send and a successful send whose reply is still pending.
+                let mut state = match self.send(t, packet, Some(0), notify) {
+                    Ok(state) => state,
+                    Err(error) => return Reply::Value(Err(error)),
                 };
+                state.expire_timers();
+                let reply = self
+                    .receive(state, t, poll.name, poll.capacity, Some(0), poll.options)
+                    .unwrap_or_else(|error| Reply::Value(Err(error)));
+                return Reply::Exchanged(Box::new(reply));
             }
             req => req,
         };
@@ -1613,20 +1813,9 @@ impl Kernel {
                 if queries.len() > MAX_POLL {
                     return Reply::Value(Err(INVALID_VALUE));
                 }
+                let task = &state.tasks[&t];
                 return Reply::Readiness(
-                    queries
-                        .into_iter()
-                        .map(|query| match query {
-                            Poll::Port(name) => Readiness::Port(state.peek(t, name)),
-                            Poll::SendRight(name) => Readiness::SendRight(matches!(
-                                state.tasks[&t].space.get(name),
-                                Ok(Right::Port { sends: 1.., .. })
-                            )),
-                            Poll::Process(pid) => Readiness::Process(
-                                state.task_for_pid(pid).map(|task| task.exec_generation),
-                            ),
-                        })
-                        .collect(),
+                    queries.into_iter().map(|q| state.poll(task, q)).collect(),
                 );
             }
             Request::Peek(name) => {
@@ -1637,8 +1826,15 @@ impl Kernel {
             }
             // Successful copyout only releases temporary mappings and grant
             // bookkeeping. Failed copyout drops rights and needs the full sweep.
-            Request::FinishReceive(true)
-            | Request::Ready(_)
+            Request::FinishReceive(true) => {
+                let task = state.tasks.get_mut(&t).unwrap();
+                task.grants.clear();
+                let mappings = std::mem::take(&mut task.pending);
+                drop(state);
+                drop(mappings);
+                return Reply::Value(Ok(0));
+            }
+            Request::Ready(_)
             | Request::ProcessGeneration(_)
             | Request::Pid
             | Request::IsSemaphore(_)
@@ -1657,13 +1853,23 @@ impl Kernel {
                 };
             }
             Request::TimerCancel(name) => {
-                let deadline = state
+                let timer = state
                     .space(t)
                     .get(name)
                     .and_then(Right::receiver)
-                    .and_then(|id| state.timers.get_mut(&id).ok_or(4u32));
-                return match deadline {
-                    Ok(timer) => Reply::TimerDeadline(timer.take().map_or(0, |(_, ticks)| ticks)),
+                    .and_then(|id| {
+                        state
+                            .timers
+                            .get_mut(&id)
+                            .map(|arm| (id, arm.take()))
+                            .ok_or(4u32)
+                    });
+                return match timer {
+                    Ok((id, Some((when, ticks)))) => {
+                        state.deadlines.remove(&(when, id));
+                        Reply::TimerDeadline(ticks)
+                    }
+                    Ok((_, None)) => Reply::TimerDeadline(0),
                     Err(kr) => Reply::Value(Err(kr)),
                 };
             }
@@ -1685,7 +1891,7 @@ impl Kernel {
                             let port = state.ports.get_mut(&transfer.id).unwrap();
                             port.make_send_count = port.make_send_count.wrapping_add(1);
                         }
-                        let extracted = state.space(t).grant(transfer);
+                        let extracted = state.space(t).grant_local(transfer);
                         Reply::Extracted(extracted, transfer.kind)
                     }
                     Err(e) => Reply::Value(Err(e)),
@@ -1714,6 +1920,14 @@ impl Kernel {
                 self.capture_next
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Reply::Value(Ok(0));
+            }
+            Request::WatchFrame(rect, pixels) => {
+                drop(state);
+                return Reply::Value(self.presenter.lock().unwrap().watch(rect, pixels));
+            }
+            Request::FrameChange => {
+                drop(state);
+                return Reply::Serial(self.presenter.lock().unwrap().change_qpc);
             }
             Request::LastPresentation => {
                 return Reply::LastPresentation(state.display.last.clone());
@@ -1862,26 +2076,43 @@ impl Kernel {
                 if state.ports[object].importance_donation {
                     words[9] |= 0x08; // MACH_PORT_STATUS_FLAG_IMP_DONATION
                 }
-                words[6] = (state.hid.notifies(*object)
-                    || state.has_senders(*object)) as u32;
+                let id = *object;
+                words[6] = (state.hid.notifies(id) || state.has_senders(id)) as u32;
                 return Reply::Status(words);
             }
             // Signals notify before a combined signal/wait can block.
             Request::Semaphore(trap, args) => {
                 return Reply::Value(self.semaphore(state, t, trap, args));
             }
-            Request::Send(packet, timeout, notify) => {
-                // Send notifies only after committing the staged rights and
-                // enqueueing the message. An armed SEND_POSSIBLE is deferred.
-                return Reply::Value(self.send(state, t, packet, timeout, notify));
-            }
             Request::Receive(n, size, timeout, options) => {
                 return self
                     .receive(state, t, n, size, timeout, options)
                     .unwrap_or_else(|e| Reply::Value(Err(e)));
             }
-            Request::WaitForSources(sources, micros) => {
-                return Reply::Value(self.wait_for_sources(state, t, &sources, micros));
+            Request::WaitForSources(sources, micros, workq) => {
+                return self
+                    .wait_for_sources(state, t, &sources, micros, workq as usize)
+                    .unwrap_or_else(|e| Reply::Value(Err(e)));
+            }
+            Request::Destruct(name, delta) => {
+                // Apply the send adjustment first, including a possible
+                // no-senders notification before the receive right moves.
+                let result = (|| {
+                    let right = state.tasks[&t].space.get(name)?;
+                    let id = right.receiver()?;
+                    if delta != 0 {
+                        let last = delta == -(right.counts()[0] as i32);
+                        state.modify(t, name, 0, delta)?;
+                        if last {
+                            state.release_sender(id);
+                        }
+                    }
+                    state.modify(t, name, 1, -1)
+                })();
+                if result.is_ok() {
+                    state.tasks[&t].waiting.notify();
+                }
+                return Reply::Value(result);
             }
             // Changing urefs can release at most one object. Only dropping
             // the last local send reference can affect another task. This
@@ -1901,37 +2132,55 @@ impl Kernel {
                 };
                 let result = state.simple(t, req);
                 if let Some(id) = object.filter(|_| result.is_ok()) {
-                    state.notify_if_last_sender(id);
+                    state.release_sender(id);
                     state.tasks[&t].waiting.notify();
-                    if (state.io_ports.contains(&id)
-                        || state.fileports.contains_key(&id)
-                        || state.audit_ports.contains_key(&id)
-                        || state.memory_entries.contains_key(&id)
-                        || state.display.is_surface_port(id))
-                        && !state.has_senders(id)
-                    {
-                        state.kill([id]);
-                    }
                 }
                 return Reply::Value(result);
             }
             // Dead names have no object. A send-once release posts its
             // notification directly and cannot discard queued transfers.
             Request::Modify(_, 2 | 4, _) => return Reply::Value(state.simple(t, req)),
-            Request::SetSpecial(slot, _)
-                if state.tasks[&t].ports.special.get(slot as usize) == Some(&0) =>
-            {
-                return Reply::Value(state.simple(t, req));
+            // Spawn, exec and registration replace small fixed tables. Only
+            // their former entries can lose the last reference, even in a
+            // session with thousands of unrelated send and surface rights.
+            Request::Register(_)
+            | Request::SetSpecial(..)
+            | Request::StagePorts(None, _)
+            | Request::InheritPorts(_) => {
+                let old = state.tasks[&t].ports;
+                let result = state.simple(t, req);
+                if result.is_ok() {
+                    let new = state.tasks[&t].ports;
+                    for (&before, &after) in old.objects().zip(new.objects()) {
+                        if before != 0 && before != after {
+                            state.release_sender(before);
+                        }
+                    }
+                }
+                return Reply::Value(result);
+            }
+            Request::StagePorts(Some(_), _) | Request::CancelPorts => {
+                let old = state.tasks[&t].staged;
+                let result = state.simple(t, req);
+                if result.is_ok()
+                    && let Some((_, ports, audit)) = old
+                {
+                    for &id in ports.objects().chain(&audit) {
+                        if id != 0 {
+                            state.release_sender(id);
+                        }
+                    }
+                }
+                return Reply::Value(result);
             }
             // These requests cannot make an existing receive or semaphore
             // wait ready. In particular, creating a new port should not
             // awaken every idle guest process.
-            Request::StagePorts(Some(_), _) if state.tasks[&t].staged.is_none() => {
-                // The initial snapshot can only acquire references. Replacing a
-                // pending one still goes through the normal cleanup below.
-                return Reply::Value(state.simple(t, req));
-            }
             Request::AuditPort(_)
+            | Request::DenyAttach
+            | Request::DebugAttach(_)
+            | Request::Publish(..)
+            | Request::ShmUnlink(_)
             | Request::Credentials(_)
             | Request::Registered(_)
             | Request::Backup(..)
@@ -1939,6 +2188,7 @@ impl Kernel {
             | Request::ThreadPort(_)
             | Request::SelfPort(_)
             | Request::Allocate(_)
+            | Request::Construct(..)
             | Request::IoPort
             | Request::MakeFileport(..)
             | Request::MakeMemoryEntry(..)
@@ -1951,7 +2201,6 @@ impl Kernel {
             | Request::TaskName(_)
             | Request::CreateIdentity
             | Request::ResolveIdentity(_)
-            | Request::BindService(..)
             | Request::CreateSemaphore(..)
             | Request::Lookup(_)
             | Request::Special(_) => return Reply::Value(state.simple(t, req)),
@@ -1963,28 +2212,32 @@ impl Kernel {
                 }
                 return Reply::Value(result);
             }
-            // An empty, unbacked receive port cannot release any queued
-            // transfers. Its own no-senders registration dies with the port.
-            Request::Destroy(name) | Request::Modify(name, 1, -1)
-                if state.tasks[&t].space.get(name).and_then(Right::receiver)
-                    .is_ok_and(|id| {
-                        let port = &state.ports[&id];
-                        port.queue.is_empty() && port.backup.is_none()
-                    }) => {
+            // A receive-only release preserves any coalesced sends when a
+            // backup exists. Destroy also releases sends under this name.
+            // kill() accounts for sends discarded from queues in both cases.
+            Request::Destroy(name) | Request::TimerDestroy(name) => {
+                let released = match state.tasks[&t].space.get(name) {
+                    Ok(Right::Port {
+                        object, sends: 1.., ..
+                    }) => Some(*object),
+                    _ => None,
+                };
                 let result = state.simple(t, req);
-                // A blocked sender may be waiting for space on this port.
-                self.changed.notify_all();
+                if let Some(id) = released
+                    && result.is_ok()
+                    && state.ports.contains_key(&id)
+                {
+                    state.release_sender(id);
+                }
+                state.tasks[&t].waiting.notify();
                 return Reply::Value(result);
             }
-            Request::Notify(..) | Request::NotifySendPossible(..) => {
+            Request::Limit(..) | Request::Notify(..) | Request::NotifySendPossible(..) => {
                 return Reply::Value(state.simple(t, req));
             }
-            Request::Limit(..) => {
-                let result = state.simple(t, req);
-                self.changed.notify_all();
-                return Reply::Value(result);
-            }
-            Request::RetireThread(_) | Request::DestroySemaphore(_)
+            Request::RetireThread(_)
+            | Request::DestroySemaphore(_)
+            | Request::Modify(..)
             | Request::Member(..) => Reply::Value(state.simple(t, req)),
             _ => {
                 let reply = state.simple(t, req);
@@ -1996,7 +2249,6 @@ impl Kernel {
         // Membership or a local name may have changed, even for an
         // empty port set which had no member to register with.
         state.tasks[&t].waiting.notify();
-        self.changed.notify_all();
         result
     }
     fn wait<'a>(
@@ -2041,28 +2293,45 @@ impl Kernel {
             .filter_map(|id| state.timers.get(id).copied().flatten().map(|(when, _)| when))
             .chain(deadline)
             .min();
-        state.tasks.get_mut(&owner).unwrap().waiting.add(&waiter.wake);
-        for id in &waiter.ports {
-            state.ports.get_mut(id).unwrap().watchers.add(&waiter.wake);
-        }
-        for id in &waiter.processes {
-            state.tasks.get_mut(id).unwrap().observers.add(&waiter.wake);
-        }
-        let mut state = Self::wait_on(&waiter.wake, state, until);
-        // Object IDs are never reused. Deletion already dropped that list.
+        // Compare the actual objects resolved by this poll, not the local
+        // names. A set may have changed, or a name may have been recycled.
+        // Keep only one registration per worker between waits. During an
+        // active wait this slot is empty and detach wakes the owner below.
+        let previous = state.tasks.get_mut(&owner).unwrap().last_wait.take();
+        let registered = match previous {
+            Some(old) if old.ports == waiter.ports && old.processes == waiter.processes => {
+                waiter.ports.clear();
+                waiter.processes.clear();
+                old
+            }
+            other => {
+                if let Some(old) = other {
+                    old.unregister(&mut state);
+                }
+                for id in &waiter.ports {
+                    state.ports.get_mut(id).unwrap().watchers.add(&waiter.wake);
+                }
+                for id in &waiter.processes {
+                    state.tasks.get_mut(id).unwrap().observers.add(&waiter.wake);
+                }
+                std::mem::take(waiter)
+            }
+        };
+        state
+            .tasks
+            .get_mut(&owner)
+            .unwrap()
+            .waiting
+            .add(&registered.wake);
+        let mut state = Self::wait_on(&registered.wake, state, until);
         if let Some(task) = state.tasks.get_mut(&owner) {
-            task.waiting.remove(&waiter.wake);
-        }
-        for id in waiter.ports.drain(..) {
-            if let Some(port) = state.ports.get_mut(&id) {
-                port.watchers.remove(&waiter.wake);
+            task.waiting.remove(&registered.wake);
+            if task.last_wait.is_none() {
+                task.last_wait = Some(registered);
+                return state;
             }
         }
-        for id in waiter.processes.drain(..) {
-            if let Some(task) = state.tasks.get_mut(&id) {
-                task.observers.remove(&waiter.wake);
-            }
-        }
+        registered.unregister(&mut state);
         state
     }
 
@@ -2072,16 +2341,23 @@ impl Kernel {
         task: Id,
         sources: &[WaitSource],
         micros: u32,
-    ) -> Kr<u32> {
-        if sources.is_empty() || sources.len() > MAX_WAIT_SOURCES || micros > MAX_SOURCE_WAIT_US {
+        workq: usize,
+    ) -> Kr<Reply> {
+        if sources.is_empty()
+            || sources.len() > MAX_WAIT_SOURCES
+            || micros > MAX_SOURCE_WAIT_US
+            || workq > sources.len()
+        {
             return Err(INVALID_VALUE);
         }
         let deadline = Instant::now() + Duration::from_micros(u64::from(micros));
-        let mut waiter = SourceWait::default();
+        // A zero-time scheduler probe cannot park. Avoid allocating a
+        // condition variable and collecting every port it would watch.
+        let mut waiter = (micros != 0).then(SourceWait::default);
         loop {
             let entry = state.tasks.get(&task).ok_or(INVALID_NAME)?;
             if entry.terminated.is_some() {
-                return Ok(0);
+                return Ok(Reply::Value(Ok(0)));
             }
             let map_ready = entry
                 .remote_map
@@ -2094,7 +2370,9 @@ impl Kernel {
                         match state.task_id_for_pid(pid).and_then(|id| state.tasks.get_key_value(&id)) {
                             None => exit,
                             Some((&id, process)) => {
-                                waiter.processes.push(id);
+                                if let Some(w) = &mut waiter {
+                                    w.processes.push(id);
+                                }
                                 exec.is_some_and(|old| old != process.exec_generation)
                             }
                         }
@@ -2110,29 +2388,59 @@ impl Kernel {
                             20 => entry.space.get(name).and_then(Right::receiver),
                             _ => Err(INVALID_RIGHT),
                         };
-                        id.ok().and_then(|id| state.ports.get(&id).map(|p| (id, p))).is_none_or(|(id, port)| {
-                            waiter.ports.push(id);
-                            !port.full()
-                        })
+                        id.ok()
+                            .and_then(|id| state.ports.get(&id).map(|p| (id, p)))
+                            .is_none_or(|(id, port)| {
+                                if let Some(w) = &mut waiter {
+                                    w.ports.push(id);
+                                }
+                                !port.full()
+                            })
                     }
                     WaitSource::Receive(name) | WaitSource::MachPort(name) => {
-                        let result = state.ready_tracking(task, name, |id| waiter.ports.push(id));
+                        let result = match &mut waiter {
+                            Some(w) => state.ready_in(entry, name, |id| w.ports.push(id)),
+                            None => state.ready_in(entry, name, |_| {}),
+                        };
                         !matches!(result, Ok(None))
                     }
                     WaitSource::Semaphore(name) => state.sem_id(task, name).map_or(true, |id| {
-                        waiter.ports.push(id);
+                        if let Some(w) = &mut waiter {
+                            w.ports.push(id);
+                        }
                         let sem = state.ports[&id].semaphore.as_ref().unwrap();
                         sem.count != 0 || sem.ready.contains(&task)
                     }),
                 };
                 if ready {
-                    return Ok(index as u32 + 1);
+                    if index >= workq {
+                        // The preceding Mach queues were empty under this same
+                        // lock. Preserve process generations and the actual set
+                        // member at the head without dequeuing the message.
+                        let mut prefix = Vec::with_capacity(index + 1 - workq);
+                        for &source in &sources[workq..=index] {
+                            let query = match source {
+                                WaitSource::MachPort(name) => Poll::Port(name),
+                                WaitSource::Process { pid, .. } => Poll::Process(pid),
+                                _ => return Err(INVALID_VALUE),
+                            };
+                            let ready =
+                                if prefix.len() + workq < index && matches!(query, Poll::Port(_)) {
+                                    Readiness::Port(Ok(None))
+                                } else {
+                                    state.poll(entry, query)
+                                };
+                            prefix.push((query, ready));
+                        }
+                        return Ok(Reply::Workq(prefix));
+                    }
+                    return Ok(Reply::Value(Ok(index as u32 + 1)));
                 }
             }
             if Instant::now() >= deadline {
-                return Ok(0);
+                return Ok(Reply::Value(Ok(0)));
             }
-            state = self.wait_on_ports(state, task, &mut waiter, Some(deadline));
+            state = self.wait_on_ports(state, task, waiter.as_mut().unwrap(), Some(deadline));
         }
     }
     fn semaphore(&self, mut state: MutexGuard<State>, t: Id, trap: i32, a: [u32; 4]) -> Kr<u32> {
@@ -2201,10 +2509,6 @@ impl Kernel {
                 sem.count = sem.count.saturating_add(1)
             }
             state.ports[&id].watchers.notify();
-            // Blocking semaphore traps use the general condition variable.
-            if !state.ports[&id].semaphore.as_ref().unwrap().ready.is_empty() {
-                self.changed.notify_all();
-            }
         }
         let Some(id) = wait else { return Ok(0) };
         if acquired {
@@ -2214,6 +2518,7 @@ impl Kernel {
             return Err(49);
         }
         state.sem(id)?.waiters.push_back(t);
+        let mut waiter = SourceWait::default();
         loop {
             if state
                 .tasks
@@ -2225,7 +2530,8 @@ impl Kernel {
                 }
                 return Err(14); // KERN_ABORTED
             }
-            state = self.wait(state, deadline);
+            waiter.ports.push(id);
+            state = self.wait_on_ports(state, t, &mut waiter, deadline);
             if !state.tasks.contains_key(&t) {
                 return Err(37);
             }

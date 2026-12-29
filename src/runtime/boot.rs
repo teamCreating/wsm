@@ -55,9 +55,6 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
                 make_dir(vfs, &format!("/private/var/root/Library/{kind}"))?;
             }
         }
-        88 => make_dir(vfs, "/private/var/empty")?,
-        92 => make_dir(vfs, "/private/var/db/securityagent")?,
-        200 => make_dir(vfs, "/private/var/db/softwareupdate")?,
         282 => {
             make_dir(vfs, "/private/var/empty")?;
             // System trustd stores its databases here. Leave each per-user
@@ -80,7 +77,9 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
                 make_dir(vfs, &format!("{}/Library/{kind}", user.home))?;
             }
         }
-        _ => {}
+        // installed_user matched an exact fixed service home. The extracted
+        // system volume lacks these directories on the writable volume.
+        _ => make_dir(vfs, &format!("/private{}", user.home))?,
     }
     if let Some(folder) = user
         .generated_uid
@@ -206,7 +205,8 @@ impl Profile {
         if self == Self::Unfiltered
             || (path != REGISTRY
                 && !(self == Self::Core && path == NOTIFYD_PLIST)
-                && !(graphical && (eager_graphics_job(path) || graphics_retry_backoff(path))))
+                && !(graphical
+                    && (eager_graphics_job(path) || graphics_retry_backoff(path).is_some())))
         {
             return Ok(file);
         }
@@ -242,15 +242,19 @@ impl Profile {
         } else if !core_job(root) {
             return Err(EINVAL);
         }
-        let mut view = tempfile::tempfile().map_err(errno)?;
-        let mut writer = BufWriter::new(&mut view);
-        plist.to_writer_binary(&mut writer).map_err(|_| EINVAL)?;
-        writer.flush().map_err(errno)?;
-        drop(writer);
-        *size = view.stream_position().map_err(errno)?;
-        view.rewind().map_err(errno)?;
-        Ok(view)
+        plist_view(&plist, size)
     }
+}
+
+fn plist_view(plist: &Value, size: &mut u64) -> Result<File, i32> {
+    let mut view = tempfile::tempfile().map_err(errno)?;
+    let mut writer = BufWriter::new(&mut view);
+    plist.to_writer_binary(&mut writer).map_err(|_| EINVAL)?;
+    writer.flush().map_err(errno)?;
+    drop(writer);
+    *size = view.stream_position().map_err(errno)?;
+    view.rewind().map_err(errno)?;
+    Ok(view)
 }
 
 fn configure_graphics_job(path: &str, job: &mut plist::Dictionary) {
@@ -266,19 +270,45 @@ fn configure_graphics_job(path: &str, job: &mut plist::Dictionary) {
     // On 26C62 these jobs repeatedly exit during boot. Keep the initial
     // launch, endpoints and KeepAlive, but space out subsequent launches.
     // Do not shorten a longer interval supplied by the firmware.
-    if graphics_retry_backoff(path)
+    if let Some(minimum) = graphics_retry_backoff(path)
         && job
             .get("ThrottleInterval")
-            .is_none_or(|v| v.as_unsigned_integer().is_some_and(|s| s < 30))
+            .is_none_or(|v| v.as_unsigned_integer().is_some_and(|s| s < minimum))
     {
-        job.insert("ThrottleInterval".into(), 30u64.into());
+        job.insert("ThrottleInterval".into(), minimum.into());
     }
 }
 
-fn graphics_retry_backoff(path: &str) -> bool {
-    matches!(
-        path.strip_prefix("/System/Library/LaunchDaemons/"),
-        Some(
+fn graphics_retry_backoff(path: &str) -> Option<u64> {
+    // The registry's LaunchDaemons dictionary also contains GUI agents.
+    // Only space out jobs with repeated nonzero exits on 26C62. Keep the
+    // firmware interval for successful, short-lived on-demand helpers.
+    match path.strip_prefix("/System/Library/")?.split_once('/')? {
+        (
+            "LaunchAgents",
+            "com.apple.suggestd.plist"
+            | "com.apple.AMPDeviceDiscoveryAgent.plist"
+            | "com.apple.triald.plist"
+            | "com.apple.corespotlightd.plist"
+            | "com.apple.siriactionsd.plist"
+            | "com.apple.FileProvider.plist"
+            | "com.apple.pluginkit.pkd.plist"
+            | "com.apple.nsurlsessiond.plist"
+            | "com.apple.cloudd.plist",
+        ) => Some(60),
+        (
+            "LaunchDaemons",
+            "com.apple.audiomxd.plist"
+            | "com.apple.security.xprotectd.plist"
+            | "com.apple.Kerberos.digest-service.plist"
+            | "com.apple.mobileactivationd.plist"
+            | "com.apple.seld.plist"
+            | "com.apple.GameController.gamecontrollerd.plist"
+            | "com.apple.installcoordinationd.plist"
+            | "com.apple.endpointsecurity.endpointsecurityd.plist",
+        ) => Some(60),
+        (
+            "LaunchDaemons",
             "com.apple.locationd.plist"
                 | "com.apple.uarpd.plist"
                 | "com.apple.uarpassetmanagerd.plist"
@@ -293,8 +323,9 @@ fn graphics_retry_backoff(path: &str) -> bool {
                 | "com.apple.cloudd.plist"
                 | "com.apple.nsurlsessiond.plist"
                 | "com.apple.mDNSResponder.plist"
-        )
-    )
+        ) => Some(30),
+        _ => None,
+    }
 }
 
 fn eager_graphics_job(path: &str) -> bool {
@@ -342,6 +373,25 @@ fn core_job(job: &mut plist::Dictionary) -> bool {
 mod tests {
     use super::*;
     use plist::Dictionary;
+
+    #[test]
+    fn retries_preserve_the_agent_domain_and_successful_helpers() {
+        let mut job = Dictionary::new();
+        job.insert("ThrottleInterval".into(), 3u64.into());
+        for path in [
+            "/System/Library/LaunchDaemons/com.apple.suggestd.plist",
+            "/System/Library/LaunchDaemons/com.apple.triald.system.plist",
+            "/Library/LaunchAgents/com.apple.suggestd.plist",
+        ] {
+            configure_graphics_job(path, &mut job);
+            assert_eq!(job["ThrottleInterval"].as_unsigned_integer(), Some(3));
+        }
+        configure_graphics_job(
+            "/System/Library/LaunchAgents/com.apple.suggestd.plist",
+            &mut job,
+        );
+        assert_eq!(job["ThrottleInterval"].as_unsigned_integer(), Some(60));
+    }
 
     #[test]
     fn directory_names_use_the_installed_uuid_and_uid() {
@@ -422,6 +472,59 @@ mod tests {
             "200",
             "FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C8",
         );
+        let services = [
+            (
+                205,
+                "_locationd",
+                "locationd",
+                "zyxvpxvq6csfxvn_n00000sm00006d",
+            ),
+            (
+                263,
+                "_analyticsd",
+                "analyticsd",
+                "zyxvpxvq6csfxvn_n000010w000087",
+            ),
+            (289, "_biome", "biome", "zyxvpxvq6csfxvn_n0000144000091"),
+            (
+                242,
+                "_nsurlsessiond",
+                "nsurlsessiond",
+                "zyxvpxvq6csfxvn_n00000y800007k",
+            ),
+            (
+                260,
+                "_applepay",
+                "applepay",
+                "zyxvpxvq6csfxvn_n000010h000084",
+            ),
+            (
+                274,
+                "_installcoordinationd",
+                "installcoordinationd",
+                "zyxvpxvq6csfxvn_n000012800008k",
+            ),
+            (
+                278,
+                "_accessoryupdater",
+                "accessoryupdater",
+                "zyxvpxvq6csfxvn_n000012r00008p",
+            ),
+            (
+                294,
+                "_audiomxd",
+                "audiomxd",
+                "zyxvpxvq6csfxvn_n000014r000096",
+            ),
+        ];
+        for (uid, name, home, _) in services {
+            write(
+                name,
+                &format!("/var/db/{home}"),
+                &uid.to_string(),
+                &format!("FFFFEEEE-DDDD-CCCC-BBBB-AAAA{uid:08X}"),
+            );
+        }
         write(
             "_trustd",
             "/var/empty",
@@ -491,6 +594,18 @@ mod tests {
             let path = format!("/var/folders/zz/zyxvpxvq6csfxvn_n00000s0000068/{kind}");
             let dir = vfs.stat("/", &path, true).unwrap();
             assert_eq!((dir.uid, dir.gid), (200, 200));
+        }
+        for (uid, _, home, key) in services {
+            let path = format!("/var/db/{home}");
+            assert!(!vfs.data_dir.join(format!("private{path}")).exists());
+            assert_eq!(prepare_user(&vfs, uid).unwrap().as_ref(), Some(&path));
+            let dir = vfs.stat("/", &path, true).unwrap();
+            assert_eq!((dir.uid, dir.gid), (uid, uid));
+            for kind in ["0", "T", "C"] {
+                let path = format!("/var/folders/zz/{key}/{kind}");
+                let dir = vfs.stat("/", &path, true).unwrap();
+                assert_eq!((dir.uid, dir.gid), (uid, uid));
+            }
         }
         // A matching uid suffix on a different UUID is insufficient.
         let unrelated = "zz/ayxvpxvq6csfxvn_n00000bh00002w/T";
@@ -770,8 +885,11 @@ mod tests {
                 assert_eq!(dict["RunAtLoad"].as_boolean(), Some(true));
                 "RunAtLoad"
             } else {
-                assert!(graphics_retry_backoff(path), "{path}");
-                assert_eq!(dict["ThrottleInterval"].as_unsigned_integer(), Some(30));
+                let minimum = graphics_retry_backoff(path).expect("unexpected job change");
+                assert_eq!(
+                    dict["ThrottleInterval"].as_unsigned_integer(),
+                    Some(minimum)
+                );
                 "ThrottleInterval"
             };
             match prior.as_dictionary().unwrap().get(key) {
