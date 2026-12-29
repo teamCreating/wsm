@@ -249,6 +249,7 @@ impl Kernel {
                     break;
                 }
                 Display::Lock(id, timeout) => {
+                    mark("lock", task, id as Id, 0, 0);
                     let entry = display.owned(task, id)?;
                     if entry.writer == Some(task) {
                         return Err(INVALID_RIGHT);
@@ -260,6 +261,7 @@ impl Kernel {
                     timeout
                 }
                 Display::Unlock(id, modified) => {
+                    mark("unlock", task, id as Id, modified as Id, 0);
                     let entry = display.owned(task, id)?;
                     if entry.writer != Some(task) {
                         return Err(INVALID_RIGHT);
@@ -559,6 +561,10 @@ impl Presenter {
         if watch.triggered(frame) {
             return Err(INVALID_VALUE);
         }
+        if std::env::var_os("WSM_TRACE_BUTTON").is_some() {
+            MARKS.lock().unwrap().clear();
+            TRACING.store(true, Ordering::Relaxed);
+        }
         self.watch = Some(watch);
         self.change_qpc = 0;
         Ok(0)
@@ -622,6 +628,7 @@ impl Presenter {
             .as_ref()
             .filter(|frame| (w, h) == (frame.width, frame.height))
             .map(|frame| frame.source.as_slice());
+        mark("scanout", 0, 0, 0, 0);
         if !snapshot_plane(mapping, plane, previous, &mut self.snapshot) {
             // Byte-identical desktop frames need no GPU upload or conversion.
             // The cached output still belongs to this successful guest submission.
@@ -640,6 +647,7 @@ impl Presenter {
             .as_mut()
             .ok_or("set WSM_REIMS_DLL for Phase 5 display")?;
         self.readback.resize(self.snapshot.len(), 0);
+        mark("blit", 0, 0, 0, 0);
         gpu.blit(w, h, w * 4, &self.snapshot, &mut self.readback)?;
         if !matches!(self.window,Some((a,b,_)) if (a,b)==(w,h)) {
             let weak = Arc::downgrade(kernel);
@@ -653,6 +661,7 @@ impl Presenter {
             }
             self.window = Some((w, h, window));
         }
+        mark("dxgi", 0, 0, 0, 0);
         let (rendered, presented) = self
             .window
             .as_mut()
@@ -669,6 +678,15 @@ impl Presenter {
         if let Some(watch) = &self.watch
             && watch.triggered(&frame)
         {
+            TRACING.store(false, Ordering::Relaxed);
+            let mut v = MARKS.lock().unwrap();
+            if !v.is_empty() {
+                let mut out = format!("timing: {presented}");
+                for (q,k,a,b,c,d) in v.drain(..) { out.push_str(&format!(" {q}/{k}/{a}/{b}/{c}/{d}")); }
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(std::env::var_os("WSM_TRACE_BUTTON").unwrap()).unwrap();
+                writeln!(file, "{out}").unwrap();
+            }
             self.change_qpc = presented;
             self.watch = None;
         }

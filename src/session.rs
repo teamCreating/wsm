@@ -16,6 +16,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::ipc::{Kernel, Reply, Request};
 
 mod blocks;
+mod mailbox;
+use mailbox::Mailbox;
 mod job;
 pub(crate) use blocks::{IdleWindow, precompile, worker_cache};
 
@@ -37,6 +39,11 @@ fn write_frame(
     frame: &mut Vec<u8>,
     value: &impl Serialize,
 ) -> io::Result<()> {
+    encode(frame, value)?;
+    stream.write_all(frame)
+}
+
+fn encode(frame: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
     frame.clear();
     frame.resize(4, 0);
     // Both ends of the private pipe run the same build. Compact enum tags
@@ -47,7 +54,7 @@ fn write_frame(
         return Err(io::Error::other("oversized session frame"));
     }
     frame[..4].copy_from_slice(&(size as u32).to_le_bytes());
-    stream.write_all(frame)
+    Ok(())
 }
 
 fn read_frame<T: DeserializeOwned>(stream: &mut impl Read, frame: &mut Vec<u8>) -> io::Result<T> {
@@ -59,6 +66,10 @@ fn read_frame<T: DeserializeOwned>(stream: &mut impl Read, frame: &mut Vec<u8>) 
     }
     frame.resize(size, 0);
     stream.read_exact(frame)?;
+    decode(frame)
+}
+
+fn decode<T: DeserializeOwned>(frame: &[u8]) -> io::Result<T> {
     let (value, trailing) = postcard::take_from_bytes(frame)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if !trailing.is_empty() {
@@ -68,6 +79,7 @@ fn read_frame<T: DeserializeOwned>(stream: &mut impl Read, frame: &mut Vec<u8>) 
 }
 
 struct Transport {
+    mailbox: Option<Mailbox>,
     control: TcpStream,
     requests: io::PipeWriter,
     replies: BufReader<io::PipeReader>,
@@ -112,6 +124,7 @@ impl Connection {
             }
             Ok(Self {
                 transport: Some(Transport {
+                    mailbox: None,
                     control: stream,
                     requests,
                     replies: BufReader::new(replies),
@@ -128,13 +141,24 @@ impl Connection {
             .transport
             .as_mut()
             .ok_or("wsm-sessiond: disconnected")?;
-        let result = write_frame(&mut io.requests, &mut io.frame, &request).and_then(|_| {
+        let result = (|| {
+            if let Some(mailbox) = &io.mailbox {
+                mailbox.send(&mut io.requests, &mut io.frame, &request)?;
+                return mailbox.recv(&mut io.replies, &mut io.frame);
+            }
+            write_frame(&mut io.requests, &mut io.frame, &request)?;
             if one_way(&request) {
                 Ok(Reply::Value(Ok(0)))
             } else {
-                read_frame(&mut io.replies, &mut io.frame)
+                match read_frame(&mut io.replies, &mut io.frame)? {
+                    Reply::Mailbox(name) => {
+                        io.mailbox = Some(Mailbox::open(&name)?);
+                        Ok(Reply::Value(Ok(0)))
+                    }
+                    reply => Ok(reply),
+                }
             }
-        });
+        })();
         result.map_err(|err| {
             // Never retry a request that may have moved rights. Both the
             // control monitor and an idle pipe reader need to see EOF now.
@@ -182,7 +206,13 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
             let mut frame = Vec::new();
             let mut rx = BufReader::new(rx);
             let graphical = env::var_os("WSM_REIMS_DLL").is_some();
-            while let Ok(request) = read_frame(&mut rx, &mut frame) {
+            let mut mailbox: Option<Mailbox> = None;
+            let fast = graphical && env::var_os("WSM_GRAPHICS_PROBE").as_deref() == Some("1".as_ref());
+            while let Ok(request) = match &mailbox {
+                Some(m) => m.recv(&mut rx, &mut frame),
+                None => read_frame(&mut rx, &mut frame),
+            } {
+                let mut upgrade = false;
                 // The emulation thread blocks on this dedicated pipe for
                 // every synchronous request. Match its scheduling priority
                 // for desktop services, resetting it on each subsequent exec.
@@ -191,6 +221,8 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
                         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         THREAD_PRIORITY_NORMAL,
                     };
+                    upgrade = fast && mailbox.is_none() && (path.ends_with("/WindowServer")
+                        || path.ends_with("/launchservicesd") || path.contains(".app/Contents/MacOS/"));
                     let priority = if desktop_service(path) {
                         THREAD_PRIORITY_ABOVE_NORMAL
                     } else {
@@ -201,7 +233,12 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
                 }
                 let reply_needed = !one_way(&request);
                 let reply = dispatch.dispatch(task, request);
-                if reply_needed && write_frame(&mut tx, &mut frame, &reply).is_err() {
+                if let Some(m) = &mailbox {
+                    if m.send(&mut tx, &mut frame, &reply).is_err() { break; }
+                } else if upgrade && matches!(reply, Reply::Value(Ok(0))) && let Ok(m) = Mailbox::new() {
+                    if write_frame(&mut tx, &mut frame, &Reply::Mailbox(m.name())).is_err() { break; }
+                    mailbox = Some(m);
+                } else if reply_needed && write_frame(&mut tx, &mut frame, &reply).is_err() {
                     break;
                 }
             }

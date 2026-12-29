@@ -59,6 +59,8 @@ pub fn report(name: &str, mut samples: Vec<Duration>) {
     );
     let within = samples.partition_point(|&elapsed| elapsed <= Duration::from_millis(500));
     eprintln!("latency: {name} <=500ms {within}/{SAMPLES}");
+    let under = samples.partition_point(|&elapsed| elapsed < Duration::from_secs(1));
+    eprintln!("latency: {name} <1000ms {under}/{SAMPLES}");
 }
 
 const WIDTH: usize = 1920;

@@ -69,6 +69,7 @@ struct Subscription {
     notify: Option<Id>,
     ring: Option<SharedMapping>,
     buttons: u32,
+    position: Option<(f64,f64)>,
     pending: VecDeque<(u64, Input)>,
 }
 
@@ -360,6 +361,7 @@ impl State {
             notify: None,
             ring: None,
             buttons: 0,
+            position: None,
             pending: VecDeque::new(),
         });
         if q.keyboard != keyboard {
@@ -447,6 +449,7 @@ impl State {
                     && message::word(&m.packet.bytes, 20) == 0
             })
         {
+            mark("wake", id, 0, sequence, 0);
             // mach_msg_header_t, id 0. Queue receive fills the local name.
             let mut bytes = vec![0; 24];
             message::put(&mut bytes, 0, 17 << 8);
@@ -476,6 +479,7 @@ impl State {
     pub(super) fn input(&mut self, event: Input) {
         let ticks = self.clock.now_ticks_24mhz();
         if let Input::Pointer { x, y, buttons } = event {
+            mark("hid", buttons as Id, 0, 0, 0);
             let (width, height) = self.display_size();
             let pixel = |v: f64, size: u32| {
                 (v.clamp(0., 1.) * size.saturating_sub(1) as f64).round() as u32
@@ -528,10 +532,17 @@ impl State {
                 continue;
             };
             while let Some(&(ticks, event)) = q.pending.front() {
-                let Some(was_empty) = enqueue(ring, &encode(ticks, event, q.buttons)) else {
+                let mut bytes = encode(ticks, event, q.buttons);
+                if let Input::Pointer{x,y,buttons} = event && buttons != q.buttons && q.position == Some((x,y)) {
+                    bytes[16..20].fill(0);
+                    bytes[36..40].copy_from_slice(&2u32.to_le_bytes());
+                    bytes[44..68].fill(0);
+                }
+                let Some(was_empty) = enqueue(ring, &bytes) else {
                     break;
                 };
-                if let Input::Pointer { buttons, .. } = event {
+                if let Input::Pointer { buttons, x, y } = event {
+                    q.position = Some((x,y));
                     q.buttons = buttons;
                 }
                 q.pending.pop_front();
@@ -723,6 +734,7 @@ mod tests {
             notify: None,
             ring: None,
             buttons: 0,
+            position: None,
             pending: VecDeque::new(),
         };
         let release = Input::Key {

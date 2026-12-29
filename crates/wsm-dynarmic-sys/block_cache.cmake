@@ -9,6 +9,41 @@ function(wsm_replace var before after)
 endfunction()
 
 set(backend "${DYNARMIC_ROOT}/src/dynarmic/backend/x64")
+# The prelude's worst-case reservation would otherwise stay committed even
+# in idle workers. Release only whole unused pages, then grow at the tail.
+# The base and every generated instruction address stay fixed.
+set(code_source "${backend}/block_of_code.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${code_source}")
+file(READ "${code_source}" code_impl)
+wsm_replace(code_impl [=[    code_begin = getCurr();
+    ClearCache();]=] [=[    code_begin = getCurr();
+#ifdef _WIN32
+    constexpr size_t chunk = 64 * 1024;
+    const size_t keep = (size_ + chunk - 1) & ~(chunk - 1);
+    if (keep < committed_size && VirtualFree(top_ + keep, committed_size - keep, MEM_DECOMMIT))
+        committed_size = keep;
+#endif
+    ClearCache();]=])
+wsm_replace(code_impl [=[        committed_size = std::min<size_t>(maxSize_, committed_size + codesize);
+#    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_READWRITE);
+#    else
+        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+#    endif]=] [=[        constexpr size_t chunk = 1024 * 1024;
+        const size_t end = std::min<size_t>(maxSize_, (size_ + codesize + chunk - 1) & ~(chunk - 1));
+#    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+        constexpr DWORD access = PAGE_READWRITE;
+#    else
+        constexpr DWORD access = PAGE_EXECUTE_READWRITE;
+#    endif
+        if (end > committed_size) {
+            if (!VirtualAlloc(top_ + committed_size, end - committed_size, MEM_COMMIT, access))
+                throw std::bad_alloc{};
+            committed_size = end;
+        }]=])
+file(CONFIGURE OUTPUT "${WSM_DYNARMIC_OVERLAY}/block_of_code.cpp" CONTENT "${code_impl}" @ONLY)
+set_source_files_properties("${code_source}" TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY ON)
+target_sources(dynarmic PRIVATE "${WSM_DYNARMIC_OVERLAY}/block_of_code.cpp")
 set(xbyak_dir "${DYNARMIC_ROOT}/externals/xbyak/xbyak")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${xbyak_dir}/xbyak.h" "${backend}/a64_emit_x64.h" "${backend}/a64_interface.cpp")
@@ -37,6 +72,23 @@ wsm_replace(emitter "BlockDescriptor Emit(IR::Block& block);" [=[BlockDescriptor
 file(GENERATE OUTPUT "${WSM_DYNARMIC_OVERLAY}/dynarmic/backend/x64/a64_emit_x64.h" CONTENT "${emitter}")
 
 file(READ "${backend}/a64_interface.cpp" interface)
+# The A64 pass forwards reads across a memory operation but keeps all writes
+# preceding it in case the access aborts. Give trapping callbacks the same
+# treatment. In particular, an AUT failure can leave the block before a later
+# write to the same register. This keeps precise faults with the pass enabled.
+set(get_set_source "${DYNARMIC_ROOT}/src/dynarmic/ir/opt/a64_get_set_elimination_pass.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${get_set_source}")
+file(READ "${get_set_source}" get_set)
+wsm_replace(get_set "if (inst->IsMemoryReadOrWrite()) {"
+    [=[if (inst->IsMemoryReadOrWrite() || inst->CausesCPUException() ||
+            inst->GetOpcode() == IR::Opcode::A64DataCacheOperationRaised ||
+            inst->GetOpcode() == IR::Opcode::A64InstructionCacheOperationRaised ||
+            inst->GetOpcode() == IR::Opcode::CallHostFunction) {]=])
+file(CONFIGURE OUTPUT "${WSM_DYNARMIC_OVERLAY}/a64_get_set_elimination_pass.cpp" CONTENT "${get_set}" @ONLY)
+set_source_files_properties("${get_set_source}" TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY ON)
+target_sources(dynarmic PRIVATE "${WSM_DYNARMIC_OVERLAY}/a64_get_set_elimination_pass.cpp")
+wsm_replace(interface "if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {"
+    "if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {")
 wsm_replace(interface "namespace Dynarmic::A64 {" [=[#include "block_cache.inc"
 namespace Dynarmic::A64 {]=])
 wsm_replace(interface "timespec t0, c0{};" [=[WsmBlocks::Capture capture;
@@ -92,6 +144,22 @@ foreach(access IN ITEMS "result, qword[r15 + JSO(tpidr_el0_ptr)]"
         "if (conf.shared_translations || WsmBlocks::recording) {\n        code.mov(${access});")
 endforeach()
 include(counted_links.cmake)
+# Use Dynarmic's per-site return predictor for private blocks too. All data
+# lives in the current r15 state. Only concurrent emitters have to compare
+# generations, as the private invalidation path clears its RSB synchronously.
+wsm_replace(emit_impl [=[    if (conf.shared_translations && conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+        if (block_sets_fpcr) {]=] [=[    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+        if (block_sets_fpcr) {]=])
+wsm_replace(emit_impl [=[        code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
+        code.mov(rcx, qword[rcx]);
+        code.cmp(rcx, qword[r15 + JSO(rsb_gen)]);
+        code.jne(terminal_handler_pop_rsb_hint);  // resets the RSB, then dispatches]=]
+    [=[        if (conf.shared_translations) {
+            code.mov(rcx, qword[r15 + JSO(invalidate_gen_ptr)]);
+            code.mov(rcx, qword[rcx]);
+            code.cmp(rcx, qword[r15 + JSO(rsb_gen)]);
+            code.jne(terminal_handler_pop_rsb_hint);
+        }]=])
 file(CONFIGURE OUTPUT "${WSM_DYNARMIC_OVERLAY}/a64_emit_x64.cpp" CONTENT "${emit_impl}" @ONLY)
 set_source_files_properties("${backend}/a64_emit_x64.cpp" TARGET_DIRECTORY dynarmic PROPERTIES HEADER_FILE_ONLY ON)
 target_sources(dynarmic PRIVATE "${WSM_DYNARMIC_OVERLAY}/a64_emit_x64.cpp")

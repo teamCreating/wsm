@@ -523,6 +523,7 @@ impl Kernel {
                     port.queued_sends += 1;
                 }
             }
+            mark("send", t, dest.id, msg.sequence, 0);
             rights.commit(state.space(t));
             state.ports.get_mut(&dest.id).unwrap().enqueue(msg);
             if matches!(remote, 17 | 20) {
@@ -586,6 +587,7 @@ impl Kernel {
         let context = port.context;
         let was_full = q.len() >= port.limit.unwrap_or(5) as usize;
         let msg = q.pop_front().unwrap();
+        mark("recv", msg.sender_pid as Id, t, msg.sequence, u32::from_le_bytes(msg.packet.bytes[20..24].try_into().unwrap()) as Id);
         // Only a formerly full queue can have blocked senders. A destructive
         // short receive can also produce port-death or send-once notifications.
         if was_full {

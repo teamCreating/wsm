@@ -772,6 +772,59 @@ fn inline_read_only_pages_reject_stores_and_observe_protection_changes() {
 }
 
 #[test]
+fn forwarded_registers_are_precise_on_memory_and_authentication_faults() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let pc = 0x1_0000_0000;
+    let data = pc + GUEST_PAGE_SIZE;
+    let rw = PROT_READ | PROT_WRITE;
+    vm.map_anon_fixed(data, GUEST_PAGE_SIZE, rw, rw).unwrap();
+    map_code(
+        &mut vm,
+        pc,
+        &[
+            0x5280_00e1, // mov w1, #7
+            0xf940_001f, // ldr xzr, [x0] must still fault
+            0x9100_0821, // add x1, x1, #2
+            0xd503_23ff, // autibsp
+            0x9100_1021, // add x1, x1, #4
+            SVC_80,
+            0xd503_237f, // pacibsp
+            SVC_80,
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        sp: wsm::vm::MAIN_STACK_TOP,
+        pc: pc + 24,
+        ..Default::default()
+    };
+    ctx.x[30] = pc;
+    assert_eq!(cpu.run_until_event(&mut vm, &clock, &mut ctx), StepExit::Svc(0x80));
+    let signed = ctx.x[30];
+    ctx.pc = pc;
+    ctx.x[1] = u64::MAX;
+    assert!(matches!(cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::MemFault { pc: at, .. } if at == pc + 4));
+    assert_eq!(ctx.x[1], 7);
+    ctx.pc = pc;
+    ctx.x[0] = data;
+    ctx.x[30] = signed ^ (1 << 48);
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::UndefinedInsn {
+            pc: pc + 12,
+            code: wsm_dynarmic_sys::EXC_POINTER_AUTHENTICATION_FAILURE,
+        }
+    );
+    assert_eq!(ctx.x[1], 9);
+    ctx.pc = pc;
+    ctx.x[30] = signed;
+    assert_eq!(cpu.run_until_event(&mut vm, &clock, &mut ctx), StepExit::Svc(0x80));
+    assert_eq!((ctx.x[1], ctx.x[30]), (13, pc));
+}
+
+#[test]
 fn precise_pagezero_and_commpage_ro_write_faults_preserve_prior_stores() {
     let mut vm = VmSpace::new();
     let clock = HostClock::new();

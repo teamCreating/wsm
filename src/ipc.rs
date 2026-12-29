@@ -368,6 +368,7 @@ pub(crate) enum Reply {
     Extracted(u32, u8),
     TerminationEpoch(String),
     ExitStatus(Option<u32>),
+    Mailbox(String),
 }
 
 enum Service {

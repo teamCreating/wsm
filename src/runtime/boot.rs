@@ -24,6 +24,95 @@ const LAUNCH_SERVICES: &[&str] = &[
     "com.apple.distnoted.xpc.daemon",
 ];
 
+// Use plist basenames in both launchd views, since e.g. the Dock's
+// Label is com.apple.Dock.agent.
+const GRAPHICS_DAEMONS: &[&str] = &[
+    "com.apple.WindowServer",
+    "com.apple.hidd",
+    "com.apple.securityd",
+    "com.apple.securityd.system",
+    "com.apple.CoreAuthentication.daemon",
+    "com.apple.LocalAuthentication.UIAgent.login",
+    "com.apple.LocalAuthentication.userauthd",
+    "com.apple.colorsyncd",
+    "com.apple.colorsync.displayservices",
+    "com.apple.clocksyncd",
+    "com.apple.ctkd",
+    "com.apple.biometrickitd",
+    "com.apple.iconservices.iconservicesd",
+    "com.apple.iconservices.iconservicesagent",
+    "com.apple.coreservices.sharedfilelistd",
+    "com.apple.AppSSODaemon",
+    // LoginUIKit resolves the desktop image's volume synchronously.
+    "com.apple.diskarbitrationd",
+    "com.apple.storagekitd",
+    "com.apple.logind",
+    "com.apple.secinitd",
+    "com.apple.trustd",
+    "com.apple.trustdFileHelper",
+    "com.apple.containermanagerd.system",
+    "com.apple.mobile.usermanagerd",
+    "com.apple.runningboardd",
+    "com.apple.security.agent.login",
+    "com.apple.security.authhost",
+    "com.apple.loginwindow",
+    "com.apple.softwareupdated",
+    "com.apple.suhelperd",
+    "com.apple.sessionlogoutd",
+    "com.apple.coreservices.appleevents",
+];
+
+const GRAPHICS_AGENTS: &[&str] = &[
+    "com.apple.UserEventAgent-LoginWindow",
+    "com.apple.UserEventAgent-Aqua",
+    "com.apple.MenuBarAgent",
+    "com.apple.fontd.useragent", // Provides com.apple.fonts in Aqua.
+    "com.apple.controlcenter.PreloginSystemBannerRenderer",
+    "com.apple.accessibility.AXVisualSupportAgent",
+    "com.apple.universalaccessd",
+    "com.apple.imklaunchagent",
+    "com.apple.distnoted.xpc.agent",
+    "com.apple.cfprefsd.xpc.agent",
+    "com.apple.lsd",
+    "com.apple.pluginkit.pkd",
+    "com.apple.secinitd",
+    "com.apple.secd",
+    "com.apple.trustd.agent",
+    "com.apple.containermanagerd",
+    "com.apple.CoreAuthentication.agent",
+    "com.apple.pboard",
+    "com.apple.WindowManager",
+    "com.apple.SystemUIServer",
+    "com.apple.Dock",
+    "com.apple.Finder",
+    "com.apple.wallpaper",
+    "com.apple.security.agent",
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.controlcenter",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.talagent",
+    "com.apple.coreservices.sharedfilelistd",
+    "com.apple.coreservices.uiagent",
+    "com.apple.pbs",
+    "com.apple.uikitsystemapp",
+    "com.apple.iconservices.iconservicesagent",
+];
+
+fn graphics_plist(dir: &str, file: &str) -> bool {
+    let Some(name) = file.strip_suffix(".plist") else {
+        return false;
+    };
+    match dir.rsplit('/').next() {
+        Some("LaunchDaemons") => {
+            CORE.contains(&name)
+                || LAUNCH_SERVICES.contains(&name)
+                || GRAPHICS_DAEMONS.contains(&name)
+        }
+        Some("LaunchAgents") => GRAPHICS_AGENTS.contains(&name),
+        _ => false,
+    }
+}
+
 pub(super) fn prepare_data(vfs: &GuestVfs) -> io::Result<()> {
     seed_directory(vfs)?;
     if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref()) {
@@ -153,6 +242,7 @@ fn seed_directory(vfs: &GuestVfs) -> io::Result<()> {
 pub(super) enum Profile {
     Core,
     LaunchServicesProbe,
+    MinimalGraphics,
     FullGraphics,
     Unfiltered,
 }
@@ -167,12 +257,15 @@ impl Profile {
             enabled("WSM_PHASE5"),
             std::env::var_os("WSM_REIMS_DLL").is_some(),
             enabled("WSM_LAUNCHSERVICES_PROBE"),
+            enabled("WSM_GRAPHICS_PROBE"),
         )
     }
 
-    fn select(full: bool, graphics: bool, launch_services: bool) -> Self {
+    fn select(full: bool, graphics: bool, launch_services: bool, minimal: bool) -> Self {
         if !full {
             Self::Core
+        } else if graphics && minimal {
+            Self::MinimalGraphics
         } else if graphics {
             Self::FullGraphics
         } else if launch_services {
@@ -183,7 +276,12 @@ impl Profile {
     }
 
     pub(super) fn filter_directory(self, path: &str, entries: &mut Vec<GuestDirEntry>) {
-        if !matches!(self, Self::Unfiltered | Self::FullGraphics)
+        if self == Self::MinimalGraphics
+            && (path.ends_with("/LaunchAgents") || path.ends_with("/LaunchDaemons"))
+        {
+            entries
+                .retain(|e| matches!(e.name.as_str(), "." | "..") || graphics_plist(path, &e.name));
+        } else if !matches!(self, Self::Unfiltered | Self::FullGraphics)
             && path.ends_with("/LaunchDaemons")
         {
             entries.retain(|e| {
@@ -201,7 +299,7 @@ impl Profile {
     }
 
     pub(super) fn open(self, path: &str, file: File, size: &mut u64) -> Result<File, i32> {
-        let graphical = self == Self::FullGraphics;
+        let graphical = matches!(self, Self::FullGraphics | Self::MinimalGraphics);
         if self == Self::Unfiltered
             || (path != REGISTRY
                 && !(self == Self::Core && path == NOTIFYD_PLIST)
@@ -221,7 +319,10 @@ impl Profile {
                 .get_mut("LaunchDaemons")
                 .and_then(Value::as_dictionary_mut)
                 .ok_or(EINVAL)?;
-            jobs.retain(|_, job| match self {
+            jobs.retain(|path, job| match self {
+                Self::MinimalGraphics => path
+                    .rsplit_once('/')
+                    .is_some_and(|(dir, file)| graphics_plist(dir, file)),
                 Self::Core => job.as_dictionary_mut().is_some_and(core_job),
                 Self::LaunchServicesProbe => job
                     .as_dictionary()
@@ -310,19 +411,19 @@ fn graphics_retry_backoff(path: &str) -> Option<u64> {
         (
             "LaunchDaemons",
             "com.apple.locationd.plist"
-                | "com.apple.uarpd.plist"
-                | "com.apple.uarpassetmanagerd.plist"
-                | "com.apple.sysextd.plist"
-                | "com.apple.KernelEventAgent.plist"
-                | "com.apple.revisiond.plist"
-                | "com.apple.metadata.mds.plist"
-                | "com.apple.watchdogd.plist"
-                | "com.apple.UserEventAgent-System.plist"
-                | "com.apple.analyticsd.plist"
-                | "com.apple.biomed.plist"
-                | "com.apple.cloudd.plist"
-                | "com.apple.nsurlsessiond.plist"
-                | "com.apple.mDNSResponder.plist"
+            | "com.apple.uarpd.plist"
+            | "com.apple.uarpassetmanagerd.plist"
+            | "com.apple.sysextd.plist"
+            | "com.apple.KernelEventAgent.plist"
+            | "com.apple.revisiond.plist"
+            | "com.apple.metadata.mds.plist"
+            | "com.apple.watchdogd.plist"
+            | "com.apple.UserEventAgent-System.plist"
+            | "com.apple.analyticsd.plist"
+            | "com.apple.biomed.plist"
+            | "com.apple.cloudd.plist"
+            | "com.apple.nsurlsessiond.plist"
+            | "com.apple.mDNSResponder.plist",
         ) => Some(30),
         _ => None,
     }
@@ -752,15 +853,21 @@ mod tests {
     #[test]
     fn only_the_init_image_gets_the_boot_profile() {
         for ls in [false, true] {
-            assert_eq!(Profile::select(false, false, ls), Profile::Core);
-            assert_eq!(Profile::select(false, true, ls), Profile::Core);
-            assert_eq!(Profile::select(true, true, ls), Profile::FullGraphics);
+            assert_eq!(Profile::select(false, false, ls, false), Profile::Core);
+            assert_eq!(Profile::select(false, true, ls, false), Profile::Core);
+            assert_eq!(
+                Profile::select(true, true, ls, false),
+                Profile::FullGraphics
+            );
         }
         assert_eq!(
-            Profile::select(true, false, true),
+            Profile::select(true, false, true, false),
             Profile::LaunchServicesProbe
         );
-        assert_eq!(Profile::select(true, false, false), Profile::Unfiltered);
+        assert_eq!(
+            Profile::select(true, false, false, false),
+            Profile::Unfiltered
+        );
         assert_eq!(
             Profile::for_process(101, "/sbin/launchd"),
             Profile::Unfiltered

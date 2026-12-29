@@ -5,6 +5,16 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 
 type Id = u64;
+static TRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MARKS: Mutex<Vec<(i64, &'static str, Id, Id, Id, Id)>> = Mutex::new(Vec::new());
+fn mark(kind: &'static str, a: Id, b: Id, c: Id, d: Id) {
+    if TRACING.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut q = 0;
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut q) };
+        let mut v = MARKS.lock().unwrap();
+        if v.len() < 50000 { v.push((q, kind, a, b, c, d)); }
+    }
+}
 mod display;
 mod fileport;
 mod fsevents;
@@ -1996,6 +2006,9 @@ impl Kernel {
                 return Reply::BootUuid(uuid);
             }
             Request::SetImage(path, parent, group) => {
+                if std::env::var_os("WSM_TRACE_BUTTON").is_some() && (path.ends_with("/WindowServer") || path.ends_with("/probe") || path.ends_with("/hidd")) {
+                    eprintln!("tracking: {t} {path}");
+                }
                 state.tasks.get_mut(&t).unwrap().image = Some((path, parent, group));
                 return Reply::Value(Ok(0));
             }

@@ -2,6 +2,8 @@
 
 [总体架构](02-design.md) · [执行器取舍](05-tradeoffs.md) · [参考版本 834398f](https://github.com/tiann/iDroid/tree/834398f123d02d449437b4c7cfeef511346d1b64)
 
+[苹果菜单与 Finder 菜单延迟研究](phase5-menu-latency.md#3-从-idroid-核对匿名页回收)对照了 iDroid 与 WSM 的 `madvise` 处理，列出 26C62 固件实际发出的回收请求和 Windows 上的实现边界。
+
 **最大收益在于提前知道要观察什么、哪些边界最容易出错，以及什么结果可以拿来验收。** WSM 可以把一部分开放式排查改成有明确输入和预期结果的工作。这里按独立实现估算收益，不假设直接搬入 iDroid 的 GPL 代码、脚本或测试数据。没有足够依据把这些收益换算成项目完成百分比。
 
 ## 1. 可沿用的研究成果
