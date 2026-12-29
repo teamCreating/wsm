@@ -23,7 +23,8 @@ jobs:
           xcrun clang -O2 -arch arm64 -mmacosx-version-min=15.0 \
             -fobjc-arc -framework AppKit probe.m -o probe
           file probe
-          xcrun lipo -verify_arch arm64 probe
+          xcrun lipo probe -verify_arch arm64
+          codesign --force --sign - --identifier org.wsm.probe probe
           codesign --verify --strict probe
           tar -czf probe-arm64.tar.gz probe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
