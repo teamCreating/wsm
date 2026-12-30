@@ -143,7 +143,7 @@ impl VmRegion {
 
 /// Object boundaries are independent of demand paging. Keep one entry per
 /// mapping or protection run, including reservations without individual PTEs.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RegionMap {
     entries: BTreeMap<u64, VmRegion>,
     next_id: u64,
@@ -583,7 +583,7 @@ unsafe impl Send for PageTable {}
 impl PageTable {
     fn new() -> Self {
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref())
+        if crate::system_services_enabled()
             && let Some(table) = zero_table::ZeroTable::create()
         {
             return table;
@@ -741,6 +741,61 @@ impl VmSpace {
 
     pub fn page_table_ptr(&self) -> *mut *mut c_void {
         self.page_table.base
+    }
+
+    /// Snapshot private guest pages while the caller is stopped at fork.
+    /// Build the JIT page table on the new worker. Device pointers and
+    /// cached translations must never cross the thread boundary.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn fork_image(&self) -> Result<impl FnOnce() -> Self + Send + 'static, i32> {
+        enum Backing {
+            Zero,
+            Private(Arc<AlignedPage16K>),
+            File(Arc<MappedFile>, usize, usize),
+            Shared(Arc<SharedMapping>, usize),
+        }
+        let mut copies = HashMap::new();
+        let mut pages = Vec::with_capacity(self.pages.len());
+        for (&vpn, page) in &self.pages {
+            let backing = match &page.backing {
+                PageBacking::LazyZero => Backing::Zero,
+                PageBacking::Device(_) => return Err(45),
+                PageBacking::Anon(p) => {
+                    let copy = copies.entry(p.as_ptr()).or_insert_with(|| AlignedPage16K::from_slice(p.as_slice()));
+                    Backing::Private(copy.clone())
+                }
+                PageBacking::FileView { file, file_offset, valid_len } => Backing::File(file.clone(), *file_offset, *valid_len),
+                PageBacking::Shared { mapping, offset } => Backing::Shared(mapping.clone(), *offset),
+            };
+            pages.push((vpn, page.prot, page.max_prot, page.cow, backing));
+        }
+        let regions = self.regions.clone();
+        let lazy_files = self.lazy_files.clone();
+        let guards = self.guards.clone();
+        let keys = self.pointer_auth_keys.clone();
+        let hints = (self.next_default_hint, self.next_heap_hint, self.next_high_hint);
+        Ok(move || {
+            let mut vm = Self::new();
+            vm.regions = regions;
+            vm.lazy_files = lazy_files;
+            vm.guards = guards;
+            vm.pointer_auth_keys = keys;
+            (vm.next_default_hint, vm.next_heap_hint, vm.next_high_hint) = hints;
+            vm.pages.reserve(pages.len());
+            for (vpn, prot, max_prot, cow, backing) in pages {
+                let backing = match backing {
+                    Backing::Zero => PageBacking::LazyZero,
+                    Backing::Private(p) => PageBacking::Anon(p),
+                    Backing::File(file, file_offset, valid_len) => PageBacking::FileView { file, file_offset, valid_len },
+                    Backing::Shared(mapping, offset) => PageBacking::Shared { mapping, offset },
+                };
+                let page = PageEntry { prot, max_prot, cow, backing };
+                let ptr = page.fast_rw_ptr();
+                if !ptr.is_null() { vm.update_page_table_entry(vpn, ptr); }
+                vm.pages.insert(vpn, page);
+            }
+            vm
+        })
     }
 
     pub(crate) fn page_table_address_bits(&self) -> usize {
@@ -2276,6 +2331,26 @@ mod region_tests {
         assert_eq!(vm.read_u64(B), Some(0));
         assert!(vm.write_u64(A + P, 43));
         assert_eq!(vm.read_u64(B), Some(43));
+    }
+
+    #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn fork_image_keeps_aliases_private_and_lazy_regions_intact() {
+        let mut parent = VmSpace::new();
+        parent.map_anon_fixed(A, 64 * P, RW, RW).unwrap();
+        parent.map_shared_alias(A, B, P, RW).unwrap();
+        assert!(parent.write_u64(A, 17));
+        let image = parent.fork_image().unwrap();
+        assert!(parent.write_u64(B, 23));
+        std::thread::spawn(move || {
+            let mut child = image();
+            assert_eq!(child.read_u64(A), Some(17));
+            assert!(child.write_u64(B, 30));
+            assert_eq!(child.read_u64(A), Some(30));
+            assert!(child.write_u64(A + 32 * P, 12));
+        }).join().unwrap();
+        assert_eq!(parent.read_u64(A), Some(23));
+        assert_eq!(parent.read_u64(A + 32 * P), Some(0));
     }
 
     #[test]

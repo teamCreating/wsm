@@ -17,6 +17,26 @@ fn call(p: &mut DarwinProcess, number: i32, args: &[u64]) -> Result<u64, i32> {
 }
 
 #[test]
+fn pipe_readv_returns_progress_before_an_empty_second_vector() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = p.loaded.initial_sp - 512;
+    let read = call(&mut p, 42, &[]).unwrap();
+    let write = p.ctx.x[1];
+    assert_ne!(read, write);
+    assert!(p.vm.guest_write_bytes(base, b"pipe"));
+    assert_eq!(call(&mut p, 4, &[write, base, 4]), Ok(4));
+    let vectors = base + 64;
+    for (i, word) in [base + 16, 4, base + 32, 4].into_iter().enumerate() {
+        assert!(p.vm.write_u64(vectors + i as u64 * 8, word));
+    }
+    assert_eq!(call(&mut p, 120, &[read, vectors, 2]), Ok(4));
+    assert_eq!(p.vm.read_u32(base + 16), Some(u32::from_le_bytes(*b"pipe")));
+    assert_eq!(call(&mut p, 6, &[write]), Ok(0));
+    assert_eq!(call(&mut p, 3, &[read, base, 4]), Ok(0));
+}
+
+#[test]
 fn access_extended_reports_each_path_and_reuses_the_previous_name() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();

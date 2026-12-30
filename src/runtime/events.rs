@@ -13,6 +13,8 @@ use windows_sys::Win32::System::Threading::{
 const READ: i16 = -1;
 const WRITE: i16 = -2;
 const PROC: i16 = -5;
+const SIGNAL: i16 = -6;
+const SIGCHLD: u64 = 20;
 const TIMER: i16 = -7;
 const MACHPORT: i16 = -8;
 const WORKLOOP_FILTER: i16 = -17;
@@ -189,6 +191,7 @@ impl Timer {
 #[derive(Clone, Debug, Default)]
 struct Registration {
     exec_generation: u32,
+    reported_children: std::collections::BTreeSet<u32>,
     event: Event,
     disabled: bool,
     triggered: bool,
@@ -740,6 +743,25 @@ impl DarwinProcess {
                 ev.data = note.timer.as_mut()?.take(Instant::now())?;
                 ev.fflags = 0;
             }
+            SIGNAL if ev.id == SIGCHLD => {
+                // A dispatch signal source expects a count, then reaps all
+                // children with waitpid(WNOHANG). Keep their wait status.
+                note.reported_children
+                    .retain(|pid| self.children.contains_key(pid));
+                ev.data = 0;
+                for (&pid, child) in &mut self.children {
+                    if !note.reported_children.contains(&pid)
+                        && matches!(child.try_wait(), Ok(Some(_)))
+                    {
+                        note.reported_children.insert(pid);
+                        ev.data += 1;
+                    }
+                }
+                if ev.data == 0 {
+                    return None;
+                }
+                ev.fflags = 0;
+            }
             PROC => {
                 let generation = match scan.next(&mut self.ipc) {
                     Some(Readiness::Process(generation)) => generation,
@@ -765,6 +787,16 @@ impl DarwinProcess {
             READ | WRITE => {
                 let entry = self.fds.get_mut(&(ev.id as i32))?;
                 let available = match (&mut entry.kind, ev.filter) {
+                    (FdKind::Pipe(file), READ) if entry.flags & 3 == 0 => {
+                        match pipe::available(file) {
+                            Some(n) => i64::from(n),
+                            None => {
+                                ev.flags |= EOF;
+                                0
+                            }
+                        }
+                    }
+                    (FdKind::Pipe(_), WRITE) if entry.flags & 3 == 1 => 1,
                     (FdKind::File { file, .. }, READ) => {
                         let len = file.metadata().ok()?.len();
                         len.saturating_sub(file.stream_position().ok()?) as i64
@@ -986,6 +1018,14 @@ impl DarwinProcess {
                     let desc = self.fds.get(&fd).ok_or(EBADF)?;
                     if matches!(desc.kind, FdKind::Kqueue(_)) {
                         return Err(EINVAL);
+                    }
+                }
+                SIGNAL if ev.id == SIGCHLD => {
+                    ev.flags |= CLEAR;
+                    for (&pid, child) in &mut self.children {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            note.reported_children.insert(pid);
+                        }
                     }
                 }
                 PROC => {

@@ -207,7 +207,9 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
             let mut rx = BufReader::new(rx);
             let graphical = env::var_os("WSM_REIMS_DLL").is_some();
             let mut mailbox: Option<Mailbox> = None;
-            let fast = graphical && env::var_os("WSM_GRAPHICS_PROBE").as_deref() == Some("1".as_ref());
+            // Compare service profiles with the same transport by default.
+            let mailbox_enabled = graphical
+                && env::var_os("WSM_GRAPHICS_MAILBOX").as_deref() != Some(OsStr::new("0"));
             while let Ok(request) = match &mailbox {
                 Some(m) => m.recv(&mut rx, &mut frame),
                 None => read_frame(&mut rx, &mut frame),
@@ -221,8 +223,11 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
                         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         THREAD_PRIORITY_NORMAL,
                     };
-                    upgrade = fast && mailbox.is_none() && (path.ends_with("/WindowServer")
-                        || path.ends_with("/launchservicesd") || path.contains(".app/Contents/MacOS/"));
+                    upgrade = mailbox_enabled
+                        && mailbox.is_none()
+                        && (path.ends_with("/WindowServer")
+                            || path.ends_with("/launchservicesd")
+                            || path.contains(".app/Contents/MacOS/"));
                     let priority = if desktop_service(path) {
                         THREAD_PRIORITY_ABOVE_NORMAL
                     } else {
@@ -326,29 +331,105 @@ pub fn launch_worker() -> io::Result<Option<i32>> {
     launch_worker_with_profile(false)
 }
 
-pub fn launch_worker_with_profile(phase5: bool) -> io::Result<Option<i32>> {
+pub fn launch_worker_with_profile(system_services: bool) -> io::Result<Option<i32>> {
+    launch_session(system_services, None)
+}
+
+/// The desktop volume is independent of firmware extraction and cargo clean.
+pub fn launch_desktop(runtime: &Path) -> io::Result<Option<i32>> {
+    launch_session(true, Some(runtime))
+}
+
+fn desktop_volume(runtime: &Path) -> io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::path::PathBuf;
+    let data = env::var_os("WSM_DATA_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("WSM/DesktopData"))
+        })
+        .ok_or_else(|| io::Error::other("set WSM_DATA_DIR to a writable desktop directory"))?;
+    let runtime = runtime.canonicalize()?;
+    let mut parent = data.as_path();
+    while !parent.try_exists()? {
+        parent = parent
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid WSM_DATA_DIR"))?;
+    }
+    if parent.canonicalize()?.starts_with(&runtime) {
+        return Err(io::Error::other(
+            "choose WSM_DATA_DIR outside the prepared runtime",
+        ));
+    }
+    std::fs::create_dir_all(&data)?;
+    let data = data.canonicalize()?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data.join(".wsm-session.lock"))?;
+    lock.try_lock().map_err(|e| {
+        io::Error::other(format!(
+            "cannot lock {} for exclusive desktop use: {e}",
+            data.display()
+        ))
+    })?;
+    Ok((data, lock))
+}
+
+fn launch_session(system_services: bool, desktop: Option<&Path>) -> io::Result<Option<i32>> {
     if env::var_os(SESSION_ENV).is_some() {
-        if phase5 && env::var_os("WSM_PHASE5").as_deref() != Some(OsStr::new("1")) {
+        if system_services && !crate::system_services_enabled() {
             return Err(io::Error::other(
-                "use Session::start_phase5 for --phase5 workers",
+                "this session was started without system services",
             ));
         }
         job::join_from_env()?;
         return Ok(None);
     }
+    let volume = desktop.map(desktop_volume).transpose()?;
+    // The supervisor owns the mount namespace for exactly one boot. Drop
+    // the worker job before cleaning up its temporary files.
+    let mounts = desktop
+        .map(|_| tempfile::Builder::new().prefix("wsm-mounts-").tempdir())
+        .transpose()?;
     let job = job::WorkerJob::new()?;
     let kernel = Arc::new(Kernel::default());
     let mut worker = Command::new(env::current_exe()?);
-    let cache = blocks::Cache::new(phase5);
+    if let Some((dir, _lock)) = &volume {
+        worker.env("WSM_DATA_DIR", dir);
+    }
+    worker.env_remove("WSM_MOUNTS_DIR");
+    if let Some(mounts) = &mounts {
+        std::fs::create_dir(mounts.path().join("Volumes"))?;
+        worker.env("WSM_MOUNTS_DIR", mounts.path());
+    }
+    let cache = blocks::Cache::new(system_services);
     cache.configure(&mut worker);
-    if phase5 {
-        worker.env("WSM_PHASE5", "1");
+    if system_services {
+        worker.env("WSM_SYSTEM_SERVICES", "1");
     }
     job.configure(&mut worker);
-    let status = worker
+    let mut child = worker
         .args(env::args_os().skip(1))
         .env(SESSION_ENV, listen_with(&kernel)?)
-        .status()?;
+        .spawn()?;
+    if desktop.is_some() {
+        while child.try_wait()?.is_none() {
+            if kernel.setup_failed_repeatedly() {
+                return Err(io::Error::other(
+                    "Apple Setup Assistant failed twice. Desktop stopped to prevent a loginwindow restart loop.",
+                ));
+            }
+            if kernel.display_closed() {
+                // Dropping the session job also stops launchd's descendants.
+                return Ok(Some(0));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let status = child.wait()?;
     Ok(Some(status.code().unwrap_or(1)))
 }
 
@@ -381,7 +462,7 @@ impl Session {
         let job = job::WorkerJob::new()?;
         let mut cmd = Command::new(program);
         if phase5 {
-            cmd.env("WSM_PHASE5", "1");
+            cmd.env("WSM_SYSTEM_SERVICES", "1");
         }
         if let Some(dir) = capture {
             cmd.env("WSM_CAPTURE_FRAMES_DIR", dir);
@@ -405,7 +486,7 @@ impl Session {
     pub fn configure<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
         self.cache.configure(cmd);
         if self.phase5 {
-            cmd.env("WSM_PHASE5", "1");
+            cmd.env("WSM_SYSTEM_SERVICES", "1");
         }
         self.job.configure(cmd);
         cmd.env(SESSION_ENV, &self.endpoint)

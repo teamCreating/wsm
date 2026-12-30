@@ -740,6 +740,15 @@ impl Presenter {
 }
 
 impl Kernel {
+    pub(crate) fn display_closed(&self) -> bool {
+        self.presenter
+            .lock()
+            .unwrap()
+            .window
+            .as_ref()
+            .is_some_and(|(_, _, window)| window.is_closed())
+    }
+
     pub(super) fn present(
         self: &Arc<Self>,
         task: Id,

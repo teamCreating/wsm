@@ -2,8 +2,10 @@
 
 mod boot;
 mod boot_diagnostics;
+mod disk;
 mod mach;
 mod mktimer;
+mod pipe;
 mod signature;
 mod spawn;
 pub use spawn::run_child;
@@ -89,6 +91,8 @@ enum FdKind {
     DevNull,
     DevZero,
     DevRandom,
+    Disk(GuestStat, u64),
+    Pipe(File),
     Shm {
         file: File,
         stat: GuestStat,
@@ -149,7 +153,7 @@ pub struct DarwinProcess {
     sid: u32,
     pgid: u32,
     ppid: u32,
-    children: BTreeMap<u32, std::process::Child>,
+    children: BTreeMap<u32, spawn::Child>,
     standby: Option<std::sync::mpsc::Receiver<std::process::Child>>,
     boot_priority: bool,
     exec_pending: bool,
@@ -298,7 +302,33 @@ impl DarwinProcess {
             if ipc.pid() == 1 { 0 } else { GUEST_PPID },
             ipc.pid(),
         );
-        Ok(Self {
+        Ok(Self::from_image(
+            vm,
+            vfs,
+            clock,
+            ctx,
+            loaded,
+            canonical_cwd,
+            ipc,
+            fds,
+            capture_stdio,
+            trace_syscalls,
+        ))
+    }
+
+    fn from_image(
+        vm: VmSpace,
+        vfs: GuestVfs,
+        clock: HostClock,
+        ctx: ThreadContext,
+        loaded: LoadedImage,
+        canonical_cwd: String,
+        ipc: Client,
+        fds: BTreeMap<i32, FdEntry>,
+        capture_stdio: bool,
+        trace_syscalls: bool,
+    ) -> Self {
+        Self {
             vm,
             vfs,
             clock,
@@ -335,7 +365,7 @@ impl DarwinProcess {
             sandboxed: false,
             rng_state: 0x8812_3456_789A_BCDE,
             exit_code: None,
-        })
+        }
     }
 
     /// Execute the loaded macOS binary on `x86sim/dynarmic` until it exits or faults.
@@ -593,7 +623,6 @@ impl DarwinProcess {
 
         let x16 = self.ctx.x[16];
         let w16 = x16 as i32;
-
         // Machine-dependent fast trap (`x16 == 0x8000_0000`):
         //   x3 == 0: sys_icache_invalidate(addr, len)
         //   x3 == 1: sys_dcache_flush(addr, len)
@@ -877,6 +906,11 @@ impl DarwinProcess {
             }
             // exit(status)
             1 => return Ok(Some(a0 as i32)),
+            2 => self.sys_fork(),
+            167 | 159 => match self.ram_mount_call(num, a0, a1, a2, a3) {
+                Ok(()) => self.set_bsd_ok(0),
+                Err(err) => self.set_bsd_err(err),
+            },
             // read(fd, buf, count) / read_nocancel
             3 | 396 => self.sys_read(a0 as i32, a1, a2 as usize),
             // write(fd, buf, count) / write_nocancel
@@ -1059,9 +1093,11 @@ impl DarwinProcess {
             }),
             // dup / dup2
             41 => self.sys_dup(a0 as i32, None),
+            42 => self.sys_pipe(),
             90 => self.sys_dup(a0 as i32, Some(a1 as i32)),
             // sigaction / sigprocmask / sigaltstack / __disable_threadsignal
             46 | 48 | 53 | 331 => self.set_bsd_ok(0),
+            54 if self.is_disk(a0 as i32) => self.disk_ioctl(a0 as i32, a1 as u32, a2),
             // ioctl, socket, getsockopt, setsockopt
             54 if matches!(
                 self.fds.get(&(a0 as i32)).map(|e| &e.kind),
@@ -1129,8 +1165,8 @@ impl DarwinProcess {
                 self.set_bsd_ok(0);
             }
             // readv / writev and their nocancel variants
-            120 | 411 => self.sys_readv(a0 as i32, a1, a2 as usize),
-            121 | 412 => self.sys_writev(a0 as i32, a1, a2 as usize),
+            120 | 411 => self.sys_iov(a0 as i32, a1, a2 as usize, false),
+            121 | 412 => self.sys_iov(a0 as i32, a1, a2 as usize, true),
             // pread / pread_nocancel
             153 | 414 => self.sys_pread(a0 as i32, a1, a2 as usize, a3 as i64),
             // csops / csops_audittoken
@@ -1267,7 +1303,14 @@ impl DarwinProcess {
                     .and_then(|(cwd, path)| self.vfs.stat(&cwd, &path, a2 & 1 == 0));
                 match result {
                     Err(errno) => self.set_bsd_err(errno),
-                    Ok(st) if st.dev != crate::vfs::GUEST_DEV_DATA => self.set_bsd_err(EROFS),
+                    Ok(st)
+                        if !matches!(
+                            st.dev,
+                            crate::vfs::GUEST_DEV_DATA | crate::vfs::GUEST_DEV_RAM
+                        ) =>
+                    {
+                        self.set_bsd_err(EROFS)
+                    }
                     Ok(_) if self.vm.read_cstring(a1, 128).is_none() => self.set_bsd_err(EFAULT),
                     Ok(_) => self.set_bsd_err(ENOATTR),
                 }
@@ -1402,7 +1445,7 @@ impl DarwinProcess {
             // As with guarded_open_np, guard IDs aren't enforced yet.
             485 => self.sys_write(a0 as i32, a2, a3 as usize),
             486 => self.sys_file_io(154, [a0, a2, a3, a4], 0),
-            487 => self.sys_writev(a0 as i32, a2, a3 as usize),
+            487 => self.sys_iov(a0 as i32, a2, a3 as usize, true),
             // change_fdguard_np
             444 => self.set_bsd_ok(0),
             // openat(fd, path, flags, mode) / openat_nocancel (464)
@@ -1675,6 +1718,9 @@ impl DarwinProcess {
     }
 
     fn sys_read(&mut self, fd: i32, buf_va: u64, count: usize) {
+        if self.is_disk(fd) {
+            return self.disk_transfer(fd, buf_va, count, None, false);
+        }
         if let Some(FdEntry {
             kind: FdKind::FsEvents(_, watch),
             flags,
@@ -1695,6 +1741,10 @@ impl DarwinProcess {
                 }
                 FdKind::DevNull | FdKind::Stdin | FdKind::Console(_) => Ok(0),
                 FdKind::KernelEvent(_) => Err(35), // EAGAIN, no events pending
+                FdKind::Pipe(file) => match pipe::read(file, &mut tmp) {
+                    Err(35) if entry.flags & 4 == 0 => return self.yield_wait(),
+                    r => r,
+                },
                 FdKind::DevZero => Ok(tmp.len()),
                 FdKind::DevRandom => {
                     for chunk in tmp.chunks_mut(8) {
@@ -1721,6 +1771,9 @@ impl DarwinProcess {
     }
 
     fn sys_pread(&mut self, fd: i32, buf_va: u64, count: usize, offset: i64) {
+        if self.is_disk(fd) {
+            return self.disk_transfer(fd, buf_va, count, Some(offset as u64), false);
+        }
         if offset < 0 {
             self.set_bsd_err(EINVAL);
             return;
@@ -1732,7 +1785,10 @@ impl DarwinProcess {
             ..
         }) = self.fds.get(&fd)
             && flags & 3 == 0
-            && stat.dev != crate::vfs::GUEST_DEV_DATA
+            && !matches!(
+                stat.dev,
+                crate::vfs::GUEST_DEV_DATA | crate::vfs::GUEST_DEV_RAM
+            )
             && stat.size >= GUEST_PAGE_SIZE
             && count != 0
             && let Some(mapping) = read_view.get_or_init(|| {
@@ -1781,6 +1837,9 @@ impl DarwinProcess {
     }
 
     fn sys_write(&mut self, fd: i32, buf_va: u64, count: usize) {
+        if self.is_disk(fd) {
+            return self.disk_transfer(fd, buf_va, count, None, true);
+        }
         let mut data = vec![0u8; count.min(16 * 1024 * 1024)];
         if !data.is_empty() && !self.vm.guest_read_bytes(buf_va, &mut data) {
             self.set_bsd_err(EFAULT);
@@ -1808,6 +1867,11 @@ impl DarwinProcess {
                     self.set_bsd_ok(data.len() as u64);
                 }
                 FdKind::DevNull => self.set_bsd_ok(data.len() as u64),
+                FdKind::Pipe(file) => match pipe::write(file, &data) {
+                    Err(35) if entry.flags & 4 == 0 => self.yield_wait(),
+                    Err(e) => self.set_bsd_err(e),
+                    Ok(n) => self.set_bsd_ok(n as u64),
+                },
                 FdKind::File { file, .. } => match if entry.flags & 8 != 0 {
                     file.seek(SeekFrom::End(0)).and_then(|_| file.write(&data))
                 } else {
@@ -1821,45 +1885,55 @@ impl DarwinProcess {
         }
     }
 
-    fn sys_readv(&mut self, fd: i32, iov_va: u64, iovcnt: usize) {
-        let mut total = 0usize;
-        for i in 0..iovcnt.min(1024) {
-            let base = self.vm.read_u64(iov_va + (i * 16) as u64).unwrap_or(0);
-            let len = self.vm.read_u64(iov_va + (i * 16 + 8) as u64).unwrap_or(0) as usize;
+    fn sys_iov(&mut self, fd: i32, iov_va: u64, iovcnt: usize, write: bool) {
+        if iovcnt > 1024 {
+            return self.set_bsd_err(EINVAL);
+        }
+        let mut total = 0u64;
+        let pc = self.ctx.pc;
+        for i in 0..iovcnt {
+            let Some(pair) = iov_va.checked_add((i * 16) as u64) else {
+                return self.set_bsd_err(EFAULT);
+            };
+            let (Some(base), Some(len)) = (
+                self.vm.read_u64(pair),
+                pair.checked_add(8).and_then(|p| self.vm.read_u64(p)),
+            ) else {
+                if total > 0 {
+                    break;
+                }
+                return self.set_bsd_err(EFAULT);
+            };
             if len == 0 {
                 continue;
             }
-            self.sys_read(fd, base, len);
-            if (self.ctx.nzcv & (1 << 29)) != 0 {
-                if total > 0 {
-                    self.set_bsd_ok(total as u64);
-                }
-                return;
+            if write {
+                self.sys_write(fd, base, len as usize);
+            } else {
+                self.sys_read(fd, base, len as usize);
             }
-            let got = self.ctx.x[0] as usize;
-            total += got;
-            if got < len {
+            // A blocked pipe rewinds the SVC. Retry only while nothing has
+            // moved. Replaying a completed vector duplicates or loses data.
+            if self.ctx.pc != pc {
+                if total == 0 {
+                    return;
+                }
+                self.ctx.pc = pc;
+                self.begin_syscall();
+                break;
+            }
+            if self.ctx.nzcv & (1 << 29) != 0 {
+                if total == 0 {
+                    return;
+                }
+                break;
+            }
+            total += self.ctx.x[0];
+            if self.ctx.x[0] < len {
                 break;
             }
         }
-        self.set_bsd_ok(total as u64);
-    }
-
-    fn sys_writev(&mut self, fd: i32, iov_va: u64, iovcnt: usize) {
-        let mut total = 0usize;
-        for i in 0..iovcnt.min(1024) {
-            let base = self.vm.read_u64(iov_va + (i * 16) as u64).unwrap_or(0);
-            let len = self.vm.read_u64(iov_va + (i * 16 + 8) as u64).unwrap_or(0) as usize;
-            if len == 0 {
-                continue;
-            }
-            self.sys_write(fd, base, len);
-            if (self.ctx.nzcv & (1 << 29)) != 0 {
-                return;
-            }
-            total += self.ctx.x[0] as usize;
-        }
-        self.set_bsd_ok(total as u64);
+        self.set_bsd_ok(total);
     }
 
     fn sys_lseek(&mut self, fd: i32, offset: i64, whence: i32) {
@@ -1868,6 +1942,20 @@ impl DarwinProcess {
             return;
         };
         let pos = match &mut entry.kind {
+            FdKind::Disk(_, pos) => {
+                let end = u64::from(crate::ipc::disk::CAPACITY);
+                let base = match whence {
+                    0 => 0,
+                    1 => *pos,
+                    2 => end,
+                    _ => return self.set_bsd_err(EINVAL),
+                };
+                let Some(next) = base.checked_add_signed(offset).filter(|&p| p <= end) else {
+                    return self.set_bsd_err(EINVAL);
+                };
+                *pos = next;
+                Ok(next)
+            }
             FdKind::File { file, .. } => {
                 let sf = match whence {
                     0 if offset >= 0 => SeekFrom::Start(offset as u64),
@@ -2057,9 +2145,9 @@ impl DarwinProcess {
             Ok(args) => args,
             Err(e) => return self.set_bsd_err(e),
         };
-        match self.vfs.stat_metadata(&base_dir, &raw_path, follow) {
+        match self.path_metadata(&base_dir, &raw_path, follow) {
             Ok(st) => {
-                let buf = encode_stat64(&st, real_dev);
+                let buf = encode_stat64(&st, real_dev, self.vfs.directory_mtime(&st));
                 if self.vm.guest_write_bytes(stat_va, &buf) {
                     self.set_bsd_ok(0);
                 } else {
@@ -2081,6 +2169,7 @@ impl DarwinProcess {
                 | FdKind::Shm { .. }
                 | FdKind::Dir { .. }
                 | FdKind::FsEvents(..)
+                | FdKind::Disk(..)
                 | FdKind::Console(_) => match entry.stat() {
                     Ok(st) => st,
                     Err(e) => return self.set_bsd_err(e),
@@ -2090,7 +2179,11 @@ impl DarwinProcess {
                     host_path: None,
                     dev: 1,
                     ino: (fd as u64) + 1,
-                    mode: 0o020666,
+                    mode: if matches!(entry.kind, FdKind::Pipe(_)) {
+                        0o010600
+                    } else {
+                        0o020666
+                    },
                     uid: 0,
                     gid: 0,
                     size: 0,
@@ -2100,7 +2193,7 @@ impl DarwinProcess {
                 },
             },
         };
-        let buf = encode_stat64(&st, real_dev);
+        let buf = encode_stat64(&st, real_dev, self.vfs.directory_mtime(&st));
         if self.vm.guest_write_bytes(stat_va, &buf) {
             self.set_bsd_ok(0);
         } else {
@@ -2653,10 +2746,14 @@ impl DarwinProcess {
 
 /// Encode Darwin ARM64 `struct stat64` (144 bytes).
 pub fn encode_darwin_stat64(st: &GuestStat) -> [u8; 144] {
-    encode_stat64(st, false)
+    encode_stat64(st, false, None)
 }
 
-fn encode_stat64(st: &GuestStat, real_dev: bool) -> [u8; 144] {
+fn encode_stat64(
+    st: &GuestStat,
+    real_dev: bool,
+    modified: Option<std::time::SystemTime>,
+) -> [u8; 144] {
     let mut b = [0u8; 144];
     let dev = if real_dev {
         st.dev
@@ -2669,7 +2766,17 @@ fn encode_stat64(st: &GuestStat, real_dev: bool) -> [u8; 144] {
     b[8..16].copy_from_slice(&st.ino.to_le_bytes()); // st_ino
     b[16..20].copy_from_slice(&st.uid.to_le_bytes()); // st_uid
     b[20..24].copy_from_slice(&st.gid.to_le_bytes()); // st_gid
-    b[24..28].copy_from_slice(&0u32.to_le_bytes()); // st_rdev
+    let rdev: u32 = match st.canonical_path.as_str() {
+        "/dev/disk3" => 0x0100_0003,
+        "/dev/rdisk3" => 0x0e00_0003,
+        "/dev/disk4" => 0x0100_0004,
+        "/dev/rdisk4" => 0x0e00_0004,
+        "/dev/disk4s1" => 0x0100_0005,
+        "/dev/rdisk4s1" => 0x0e00_0005,
+        _ => 0,
+    };
+    b[24..28].copy_from_slice(&rdev.to_le_bytes()); // st_rdev
+    b[48..64].copy_from_slice(&encode_timespec(modified));
     b[80..96].copy_from_slice(&encode_birth_time(st));
     b[96..104].copy_from_slice(&st.size.to_le_bytes()); // st_size
     let blocks = st.size.div_ceil(512);
@@ -2680,8 +2787,12 @@ fn encode_stat64(st: &GuestStat, real_dev: bool) -> [u8; 144] {
 }
 
 fn encode_birth_time(st: &GuestStat) -> [u8; 16] {
+    encode_timespec(st.birth_time)
+}
+
+fn encode_timespec(time: Option<std::time::SystemTime>) -> [u8; 16] {
     let mut bytes = [0; 16];
-    if let Some(time) = st.birth_time {
+    if let Some(time) = time {
         let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
             Ok(delta) => delta.as_nanos() as i128,
             Err(error) => -(error.duration().as_nanos() as i128),

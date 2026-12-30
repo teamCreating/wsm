@@ -1,6 +1,7 @@
 //! The Phase 5 IOService plane. Entry IDs match io_registry_entry_get_registry_entry_id
 //! and the sender IDs carried by HID event queues.
 use super::*;
+use crate::ipc::disk::Container;
 use plist::{Dictionary, Value, XmlWriteOptions};
 
 pub(super) fn available(i: usize) -> bool {
@@ -11,15 +12,43 @@ pub(super) fn node_name(i: usize) -> &'static str {
     NODES[i]
 }
 
+// IORegistryEntryCreateIterator can walk toward the providers. The disk
+// service finds its own media by comparing the IDs of its ancestors.
+pub(super) fn disk_relatives(i: usize, stage: u32, parents: bool, recursive: bool) -> Vec<usize> {
+    let chain = [
+        0,
+        DISK_IMAGES,
+        DISK_DEVICE,
+        DISK_MEDIA,
+        APFS_SCHEME,
+        APFS_MEDIA,
+        APFS_CONTAINER,
+        APFS_VOLUME,
+    ];
+    let chain = &chain[..2 + stage.min(6) as usize];
+    let Some(pos) = chain.iter().position(|&node| node == i) else {
+        return vec![];
+    };
+    let limit = if recursive { chain.len() } else { 1 };
+    if parents {
+        chain[..pos].iter().rev().take(limit).copied().collect()
+    } else {
+        chain[pos + 1..].iter().take(limit).copied().collect()
+    }
+}
+
 pub(super) fn conforms(i: usize, class: &str) -> bool {
     available(i)
         && (class == node_name(i)
             || matches!(class, "IORegistryEntry" | "OSObject")
-            || (class == "IOService" && SERVICES.contains(&i))
+            || (class == "IOService" && (SERVICES.contains(&i) || i >= DISK_DEVICE))
             || (class == "IOTimeSyncService" && matches!(i, CLOCK_MANAGER | GPTP_MANAGER | LOCAL_CLOCK))
             || matches!(
                 (i, class),
-                (1 | 2, "IOHIDEventService" | "IOHIDDevice")
+                (DISK_DEVICE, "IOBlockStorageDevice")
+                    | (APFS_MEDIA | APFS_VOLUME, "IOMedia")
+                    | (APFS_SCHEME, "IOPartitionScheme")
+                    | (1 | 2, "IOHIDEventService" | "IOHIDDevice")
                     | (
                         4,
                         "IOMobileFramebuffer"
@@ -48,6 +77,80 @@ fn snapshot(i: usize) -> Dictionary {
         ("IORegistryEntryID", (0x1_0000_0000u64 + i as u64).into()),
     ]);
     match i {
+        DISK_IMAGES => {
+            d.insert(
+                "IOUserClientClass".into(),
+                "DIDeviceCreatorUserClient".into(),
+            );
+        }
+        DISK_DEVICE => {
+            d.insert("IOUnit".into(), 3.into());
+            d.insert(
+                "Protocol Characteristics".into(),
+                dict([
+                    ("Physical Interconnect", "Virtual Interface".into()),
+                    ("Physical Interconnect Location", "File".into()),
+                ])
+                .into(),
+            );
+            d.insert(
+                "Device Characteristics".into(),
+                dict([("Product Name", "RAM Disk".into())]).into(),
+            );
+            d.insert("DiskImageURL".into(), "ram://512m".into());
+            d.insert("IOProviderClass".into(), "AppleDiskImagesController".into());
+        }
+        DISK_MEDIA | APFS_MEDIA | APFS_VOLUME => {
+            // Disk Arbitration requires the icon dictionary even for a
+            // transient device without a mounted filesystem.
+            d.insert(
+                "IOMediaIcon".into(),
+                dict([
+                    ("CFBundleIdentifier", "com.apple.coretypes".into()),
+                    ("IOBundleResourceFile", "SidebarExternalDisk.icns".into()),
+                ])
+                .into(),
+            );
+            d.insert("BSD Name".into(), "disk3".into());
+            d.insert("BSD Major".into(), 1.into());
+            d.insert("BSD Minor".into(), 3.into());
+            d.insert("BSD Unit".into(), 3.into());
+            d.insert("Size".into(), u64::from(crate::ipc::disk::CAPACITY).into());
+            d.insert("Preferred Block Size".into(), 512.into());
+            d.insert("Whole".into(), true.into());
+            d.insert("Writable".into(), true.into());
+            d.insert("Ejectable".into(), true.into());
+            d.insert("Removable".into(), true.into());
+            d.insert("Leaf".into(), true.into());
+            d.insert("Content".into(), "".into());
+            d.insert("Content Hint".into(), "".into());
+            if i == APFS_VOLUME {
+                d.insert("BSD Name".into(), "disk4s1".into());
+                d.insert("BSD Unit".into(), 4.into());
+                d.insert("BSD Minor".into(), 5.into());
+                d.insert("Preferred Block Size".into(), 4096.into());
+                d.insert("Whole".into(), false.into());
+                let content = "41504653-0000-11AA-AA11-00306543ECAC";
+                d.insert("Content".into(), content.into());
+                d.insert("Content Hint".into(), content.into());
+                d.insert("Role".into(), Value::Array(vec![]));
+                d.insert("RoleValue".into(), 0.into());
+                d.insert("CaseSensitive".into(), false.into());
+                d.insert("FSIndex".into(), 0.into());
+                d.insert("Encrypted".into(), false.into());
+            } else if i == APFS_MEDIA {
+                d.insert("BSD Name".into(), "disk4".into());
+                d.insert("BSD Unit".into(), 4.into());
+                d.insert("BSD Minor".into(), 4.into());
+                d.insert("Preferred Block Size".into(), 4096.into());
+                // The synthesized whole disk has the APFS container media
+                // type UUID. The physical store has its own content type.
+                let content = "EF57347C-0000-11AA-AA11-00306543ECAC";
+                d.insert("Content".into(), content.into());
+                d.insert("Content Hint".into(), content.into());
+                d.insert("Leaf".into(), false.into());
+            }
+        }
         LOCAL_CLOCK => {
             d.insert("ClockIdentifier".into(), 1u64.into());
         }
@@ -237,10 +340,43 @@ fn any(v: &Value, check: impl Fn(&Value) -> bool) -> bool {
     }
 }
 
-pub(super) fn accepts(i: usize, query: &Dictionary) -> bool {
+fn current_properties(i: usize, container: Option<&Container>) -> Dictionary {
+    let mut props = snapshot(i);
+    if let Some(container) = container {
+        if i == DISK_MEDIA {
+            props.insert("Content".into(), "Apple_APFS".into());
+            props.insert("Leaf".into(), false.into());
+        } else if matches!(i, APFS_MEDIA | APFS_CONTAINER) {
+            props.insert("UUID".into(), container.uuid.clone().into());
+        } else if i == APFS_VOLUME
+            && let Some(volume) = &container.volume
+        {
+            let uuid = wsm_fwprep::cache::dsc::format_uuid(&volume.uuid).to_ascii_uppercase();
+            props.insert("UUID".into(), uuid.into());
+            props.insert("VolName".into(), volume.name.clone().into());
+        }
+    }
+    props
+}
+
+fn accepts(i: usize, query: &Dictionary) -> bool {
+    accepts_with_container(i, query, &|| None)
+}
+
+pub(super) fn accepts_with_container(
+    i: usize,
+    query: &Dictionary,
+    container: &impl Fn() -> Option<Container>,
+) -> bool {
     // Service discovery usually only checks class and name. Avoid building
     // full timing and colour dictionaries for those queries.
-    let props = std::cell::LazyCell::new(|| snapshot(i));
+    let props = std::cell::LazyCell::new(|| {
+        if i >= DISK_MEDIA {
+            current_properties(i, container().as_ref())
+        } else {
+            snapshot(i)
+        }
+    });
     query.iter().all(|(key, v)| match key.as_str() {
         "IOProviderClass" | "IOClass" => v.as_string().is_some_and(|class| conforms(i, class)),
         "IONameMatch" => any(v, |s| {
@@ -252,7 +388,16 @@ pub(super) fn accepts(i: usize, query: &Dictionary) -> bool {
         "IOPathMatch" => {
             v.as_string().and_then(|s| s.strip_prefix("IOService:/")) == Some(node_name(i))
         }
-        "IOParentMatch" => i != 0 && v.as_dictionary().is_some_and(|parent| accepts(0, parent)),
+        "IOParentMatch" => {
+            i != 0
+                && v.as_dictionary().is_some_and(|parent| {
+                    accepts_with_container(
+                        if i >= DISK_DEVICE { i - 1 } else { 0 },
+                        parent,
+                        container,
+                    )
+                })
+        }
         "IOPropertyMatch" => any(v, |p| {
             p.as_dictionary()
                 .is_some_and(|d| d.iter().all(|(k, expected)| props.get(k) == Some(expected)))
@@ -312,11 +457,21 @@ fn write_object(out: &mut Vec<u8>, value: &Value, last: bool) -> Result<(), u32>
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn properties(i: usize, key: Option<&str>, binary: bool) -> Result<Vec<u8>, u32> {
+    entry_properties(i, key, binary, None)
+}
+
+pub(super) fn entry_properties(
+    i: usize,
+    key: Option<&str>,
+    binary: bool,
+    container: Option<&Container>,
+) -> Result<Vec<u8>, u32> {
     if !available(i) {
         return Err(NOT_FOUND);
     }
-    let mut props = snapshot(i);
+    let mut props = current_properties(i, container);
     let value = match key {
         None => Value::Dictionary(props),
         Some(k) => props.remove(k).ok_or(NOT_FOUND)?,
@@ -337,6 +492,56 @@ pub(super) fn properties(i: usize, key: Option<&str>, binary: bool) -> Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apfs_property_matching_uses_the_same_values_as_registry_reads() {
+        let uuid = || {
+            Some(Container {
+                uuid: "test-container".to_owned(),
+                volume: None,
+            })
+        };
+        let formatted = dict([("Content", "Apple_APFS".into()), ("Leaf", false.into())]);
+        let query = dict([("IOPropertyMatch", formatted.into())]);
+        assert!(!accepts(DISK_MEDIA, &query));
+        assert!(accepts_with_container(DISK_MEDIA, &query, &uuid));
+        let parent = dict([("UUID", "test-container".into())]);
+        let query = dict([("IOParentMatch", parent.into())]);
+        assert!(accepts_with_container(APFS_CONTAINER, &query, &uuid));
+        assert!(!accepts(APFS_CONTAINER, &query));
+        let container = uuid().unwrap();
+        let media = current_properties(APFS_MEDIA, Some(&container));
+        assert_eq!(media["UUID"].as_string(), Some("test-container"));
+        assert_eq!(media["Whole"].as_boolean(), Some(true));
+        assert_eq!(media["Leaf"].as_boolean(), Some(false));
+        assert_eq!(
+            media["Content"].as_string(),
+            Some("EF57347C-0000-11AA-AA11-00306543ECAC")
+        );
+        assert_eq!(
+            disk_relatives(APFS_CONTAINER, 6, false, false),
+            [APFS_VOLUME]
+        );
+        assert!(conforms(APFS_VOLUME, "IOMedia"));
+    }
+
+    #[test]
+    fn disk_images_walks_from_media_to_its_provider() {
+        assert!(disk_relatives(DISK_IMAGES, 0, false, true).is_empty());
+        assert_eq!(disk_relatives(DISK_IMAGES, 1, false, true), [DISK_DEVICE]);
+        assert_eq!(disk_relatives(DISK_DEVICE, 2, false, false), [DISK_MEDIA]);
+        assert_eq!(
+            disk_relatives(DISK_MEDIA, 2, true, true),
+            [DISK_DEVICE, DISK_IMAGES, 0]
+        );
+        assert!(conforms(DISK_DEVICE, "IOBlockStorageDevice"));
+        assert!(accepts(DISK_MEDIA, &dict([("BSD Name", "disk3".into())])));
+        assert!(
+            snapshot(DISK_MEDIA)["IOMediaIcon"]
+                .as_dictionary()
+                .is_some()
+        );
+    }
 
     #[test]
     fn clcd_match_exposes_one_preferred_bgra_mode() {

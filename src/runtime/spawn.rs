@@ -14,6 +14,30 @@ const ECHILD: i32 = 10;
 const E2BIG: i32 = 7;
 const ENOEXEC: i32 = 8;
 
+pub(super) enum Child {
+    Worker(std::process::Child),
+    Fork(std::thread::JoinHandle<i32>),
+    Exited(i32),
+}
+
+impl Child {
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        match self {
+            Self::Worker(worker) => Ok(worker.try_wait()?.map(|s| s.code().unwrap_or(1))),
+            Self::Exited(code) => Ok(Some(*code)),
+            Self::Fork(thread) if !thread.is_finished() => Ok(None),
+            Self::Fork(_) => {
+                let Self::Fork(thread) = std::mem::replace(self, Self::Exited(1)) else {
+                    unreachable!()
+                };
+                let code = thread.join().unwrap_or(1);
+                *self = Self::Exited(code);
+                Ok(Some(code))
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Start {
     boot_priority: bool,
@@ -104,6 +128,15 @@ pub fn run_child() -> Result<i32, String> {
         .map_err(|e| e.to_string())?;
     drop(out);
     let result = child.run();
+    if child.loaded.canonical_exe_path
+        == "/System/Library/CoreServices/Setup Assistant.app/Contents/SharedSupport/SetupAssistantSpringboard"
+    {
+        let code = result.as_ref().copied().unwrap_or(-1);
+        if code != 0 {
+            eprintln!("[wsm] SetupAssistantSpringboard exited with status {code}");
+        }
+        child.ipc.setup_exit(code);
+    }
     if child.trace_exec {
         eprintln!(
             "[wsm] exit pid={} path={} status={:?}",
@@ -493,11 +526,6 @@ impl DarwinProcess {
             self.ipc
                 .set_image(&self.loaded.canonical_exe_path, self.ppid, self.pgid);
             self.exec_pending = true;
-            if let Ok(name) = std::env::var("WSM_TRACE_IMAGE")
-                && program.rsplit('/').next() == Some(name.as_str())
-            {
-                self.trace_syscalls = true;
-            }
             if self.trace_exec {
                 let line = format!("[wsm] exec pid={} path={program}\n", self.ipc.pid());
                 let _ = io::stderr().write_all(line.as_bytes());
@@ -619,7 +647,7 @@ impl DarwinProcess {
         let inherited = start.descriptors.iter_mut().all(|(fd, (_, raw))| {
             use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let FdKind::File { file, .. } = &fds[fd].kind else {
+            let (FdKind::File { file, .. } | FdKind::Pipe(file)) = &fds[fd].kind else {
                 return true;
             };
             let mut handle = std::ptr::null_mut();
@@ -669,8 +697,137 @@ impl DarwinProcess {
         std::thread::spawn(move || {
             let _ = io::copy(&mut out, &mut io::stdout());
         });
-        self.children.insert(pid, child);
+        self.children.insert(pid, Child::Worker(child));
         Ok(())
+    }
+
+    pub(super) fn sys_fork(&mut self) {
+        match self.fork_worker() {
+            Ok((pid, child)) => {
+                self.children.insert(pid, Child::Fork(child));
+                self.set_bsd_ok(pid as u64);
+                self.ctx.x[1] = 0;
+            }
+            Err(e) => {
+                if self.trace_exec {
+                    eprintln!("[wsm] fork failed errno={e}");
+                }
+                self.set_bsd_err(e);
+            }
+        }
+    }
+
+    // fork resumes only the calling guest thread. Each task has its own
+    // Mach namespace and CPU. In particular, the child can exec while the
+    // parent continues to drain the child's output pipe.
+    fn fork_worker(&mut self) -> Result<(u32, std::thread::JoinHandle<i32>), i32> {
+        if self.children.len() >= 2048 {
+            return Err(35);
+        }
+        let mut descriptors = Vec::new();
+        for (&fd, entry) in &self.fds {
+            // Darwin kqueues aren't inherited across fork.
+            if matches!(entry.kind, FdKind::Kqueue(_)) {
+                continue;
+            }
+            let file = match &entry.kind {
+                FdKind::File { file, .. } | FdKind::Pipe(file) => {
+                    Some(file.try_clone().map_err(files::errno)?)
+                }
+                _ => None,
+            };
+            descriptors.push((fd, entry.snapshot()?, file, entry.cloexec));
+        }
+        let image = self.vm.fork_image()?;
+        let mut vfs = self.vfs.for_exec();
+        vfs.storage_classes.clone_from(&self.vfs.storage_classes);
+        let (clock, ctx, loaded, cwd) = (
+            self.clock.clone(),
+            self.ctx.clone(),
+            self.loaded.clone(),
+            self.cwd.clone(),
+        );
+        let (credentials, groups) = (self.credentials, self.supplementary_groups.clone());
+        let (nice, umask, pgid, sid) = (self.nice, self.umask, self.pgid, self.sid);
+        let (login, policy, limits) = (
+            self.login.clone(),
+            self.io_policy.clone(),
+            self.rlimit_control.clone(),
+        );
+        let (sandboxed, trace, trace_exec) = (self.sandboxed, self.trace_syscalls, self.trace_exec);
+        let mut ipc = self.ipc.fork_client().map_err(|_| 35)?;
+        let pid = ipc.pid();
+        let mut ticket = [0; 16];
+        getrandom::fill(&mut ticket).map_err(|_| 35)?;
+        ipc.credentials(credentials).map_err(|_| EINVAL)?;
+        self.ipc
+            .stage_ports(Some(ticket), PortActions::default())
+            .map_err(|_| EINVAL)?;
+        let ppid = ipc.inherit_ports(ticket).map_err(|_| {
+            self.ipc.cancel_ports();
+            EINVAL
+        })?;
+        ipc.set_image(&loaded.canonical_exe_path, ppid, pgid);
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::Builder::new()
+            .name(format!("guest-fork-{pid}"))
+            .spawn(move || {
+                let mut child = Self::from_image(
+                    image(),
+                    vfs,
+                    clock,
+                    ctx,
+                    loaded,
+                    cwd,
+                    ipc,
+                    BTreeMap::new(),
+                    true,
+                    trace,
+                );
+                child.credentials = credentials;
+                child.supplementary_groups = groups;
+                child.trace_exec = trace_exec;
+                child.ppid = ppid;
+                child.pgid = pgid;
+                child.sid = sid;
+                child.umask = umask;
+                child.nice = nice;
+                child.login = login;
+                child.io_policy = policy;
+                child.rlimit_control = limits;
+                child.sandboxed = sandboxed;
+                for (fd, snapshot, file, cloexec) in descriptors {
+                    match child.import_handle(snapshot, file) {
+                        Ok(mut entry) => {
+                            entry.cloexec = cloexec;
+                            child.fds.insert(fd, entry);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return 1;
+                        }
+                    }
+                }
+                child.set_bsd_ok(ppid as u64);
+                child.ctx.x[1] = 1;
+                if tx.send(Ok(())).is_err() {
+                    return 1;
+                }
+                let status = child.run();
+                if trace_exec {
+                    eprintln!(
+                        "[wsm] fork exit pid={pid} path={} status={status:?}",
+                        child.loaded.canonical_exe_path
+                    );
+                }
+                status.unwrap_or(1)
+            })
+            .map_err(|_| 35)?;
+        rx.recv().map_err(|_| 35)??;
+        if trace_exec {
+            eprintln!("[wsm] fork pid={pid} ppid={ppid}");
+        }
+        Ok((pid, worker))
     }
 
     pub(super) fn sys_wait4(&mut self, requested: i32, status: u64, options: u32, usage: u64) {
@@ -686,7 +843,7 @@ impl DarwinProcess {
                         let code = self
                             .ipc
                             .exit_status(pid)
-                            .unwrap_or_else(|| (result.code().unwrap_or(1) as u32 & 255) << 8);
+                            .unwrap_or_else(|| (result as u32 & 255) << 8);
                         if status != 0 && !self.vm.write_u32(status, code)
                             || usage != 0 && !self.vm.guest_write_bytes(usage, &[0; 144])
                         {
@@ -707,6 +864,9 @@ impl DarwinProcess {
             }
             if self.ipc.pending_termination().is_some() {
                 return self.set_bsd_err(4); // EINTR
+            }
+            if self.has_pending_threads() {
+                return self.yield_wait();
             }
             std::thread::sleep(Duration::from_millis(1));
         }

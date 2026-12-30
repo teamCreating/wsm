@@ -27,6 +27,13 @@ const NODES: &[&str] = &[
     "IOTimeSyncClockManager",
     "IOTimeSyncgPTPManager",
     "IOTimeSyncLocalClock",
+    "AppleDiskImagesController",
+    "AppleDiskImageDevice",
+    "IOMedia",
+    "AppleAPFSContainerScheme",
+    "AppleAPFSMedia",
+    "AppleAPFSContainer",
+    "AppleAPFSVolume",
 ];
 const POWER_ROOT: usize = 11;
 const TIME_SYNC: usize = 12;
@@ -34,13 +41,35 @@ const CLOCK_MANAGER: usize = 13;
 const GPTP_MANAGER: usize = 14;
 const LOCAL_CLOCK: usize = 15;
 const POWER_PATH: &str = "IOPower:/IOPowerConnection/IOPMrootDomain";
-const SERVICES: [usize; 12] = [1, 2, 3, 4, 5, 6, 7, POWER_ROOT, TIME_SYNC, CLOCK_MANAGER, GPTP_MANAGER, LOCAL_CLOCK];
+const DISK_IMAGES: usize = 16;
+const DISK_DEVICE: usize = 17;
+const DISK_MEDIA: usize = 18;
+const APFS_SCHEME: usize = 19;
+const APFS_MEDIA: usize = 20;
+const APFS_CONTAINER: usize = 21;
+const APFS_VOLUME: usize = 22;
+const SERVICES: [usize; 13] = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    POWER_ROOT,
+    TIME_SYNC,
+    CLOCK_MANAGER,
+    GPTP_MANAGER,
+    LOCAL_CLOCK,
+    DISK_IMAGES,
+];
 
 #[derive(Clone)]
 enum Object {
     Main,
     Entry(usize),
     Iterator(Vec<usize>, usize),
+    Matching(Vec<usize>, usize, Vec<crate::ipc::disk::Match>),
     Connection(usize, u32),
     // Static services do not detach. Keep registrations until the caller
     // drops the notification right, without issuing synthetic events.
@@ -87,6 +116,7 @@ pub(in crate::runtime) struct IoKit {
     surfaces: BTreeMap<u32, Local>,
     accelerator: rgfx::Accelerator,
     queues: BTreeMap<u32, (u64, u64)>,
+    disk_queues: BTreeMap<(u32, u32), (u32, Option<u64>)>,
     next_swap: u32,
     panel_on: bool,
     pending_swaps: BTreeMap<u32, methods::PendingSwap>,
@@ -99,10 +129,11 @@ pub(in crate::runtime) struct IoKit {
 impl Default for IoKit {
     fn default() -> Self {
         Self {
-            enabled: std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref()),
+            enabled: crate::system_services_enabled(),
             surfaces: Default::default(),
             accelerator: Default::default(),
             queues: Default::default(),
+            disk_queues: Default::default(),
             next_swap: 0,
             panel_on: true,
             pending_swaps: Default::default(),
@@ -162,6 +193,17 @@ impl DarwinProcess {
     }
 
     fn io_object(&mut self, obj: Object) -> Result<u32, u32> {
+        // A second lookup of a live registry entry grants another user
+        // reference to the same name. IOObjectIsEqualTo compares port names.
+        if let Object::Entry(index) = &obj {
+            for (&port, entry) in &self.iokit.objects {
+                if matches!(entry, Object::Entry(other) if other == index)
+                    && self.ipc.modify(port, 0, 1) == 0
+                {
+                    return Ok(port);
+                }
+            }
+        }
         if self.iokit.objects.len() >= 64 {
             // A registry walk can create hundreds of temporary objects.
             // Check the caller's rights in bounded snapshots, without an
@@ -221,7 +263,9 @@ impl DarwinProcess {
                     args.blob()?
                 };
                 let query = codec::dictionary(data)?;
-                Ok(Value(registry::accepts(*i, &query) as u32))
+                let container = std::cell::LazyCell::new(|| self.ipc.disk_container());
+                let result = registry::accepts_with_container(*i, &query, &|| container.clone());
+                Ok(Value(result as u32))
             }
             (2869, Entry(i)) => {
                 let interest = self::Interest::parse(*i, b)?;
@@ -244,15 +288,8 @@ impl DarwinProcess {
                 } else {
                     args.blob()?
                 };
-                let query = codec::dictionary(query).inspect_err(|_| {
-                    if self.trace_exec {
-                        eprintln!(
-                            "[wsm] invalid IOServiceMatch id={id} {notification:?} bytes={:02x?}",
-                            &query[..query.len().min(256)]
-                        );
-                    }
-                })?;
-                let items = match notification {
+                let query = codec::dictionary(query)?;
+                let mut items = match notification {
                     None
                     | Some(
                         "IOServiceFirstPublish"
@@ -264,6 +301,46 @@ impl DarwinProcess {
                     Some("IOServiceTerminate") => Vec::new(),
                     Some(_) => return Err(BAD),
                 };
+                let mut pending = Vec::new();
+                if notification != Some("IOServiceTerminate") {
+                    let mut current = None;
+                    let candidates = {
+                        let container = std::cell::LazyCell::new(|| self.ipc.disk_container());
+                        (DISK_DEVICE..=APFS_VOLUME)
+                            .filter(|&idx| {
+                                registry::accepts_with_container(idx, &query, &|| container.clone())
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    for idx in candidates {
+                        let stage = (idx - DISK_IMAGES) as u32;
+                        if *current.get_or_insert_with(|| self.ipc.disk_stage()) >= stage {
+                            items.push(idx);
+                        } else if let Some(kind) = notification {
+                            let mut refs = Reader(args.0);
+                            let count = refs.u32()?;
+                            if count > 8 || word(b, 24) != 1 || b[38] != 20 || b[39] != 0 {
+                                return Err(BAD);
+                            }
+                            let wide = matches!(id, 2884 | 2868);
+                            let reference = (0..count)
+                                .map(|_| {
+                                    if wide {
+                                        refs.u64()
+                                    } else {
+                                        refs.u32().map(u64::from)
+                                    }
+                                })
+                                .collect::<Result<_, _>>()?;
+                            pending.push(crate::ipc::disk::Match {
+                                stage,
+                                wake: word(b, 28),
+                                publish: kind.ends_with("Publish"),
+                                reference,
+                            });
+                        }
+                    }
+                }
                 if self.trace_exec {
                     eprintln!(
                         "[wsm] IOServiceMatch pid={} class={:?} entries={items:?} notification={notification:?}",
@@ -277,6 +354,9 @@ impl DarwinProcess {
                         None => 0,
                     };
                     Ok(Port(port, 17))
+                } else if !pending.is_empty() {
+                    pending.reverse();
+                    Ok(Port(self.io_object(Matching(items, 0, pending))?, 17))
                 } else {
                     Ok(Port(self.io_object(Iterator(items, 0))?, 17))
                 }
@@ -295,7 +375,17 @@ impl DarwinProcess {
                 if self.trace_exec && *i == 4 {
                     eprintln!("[wsm] framebuffer property {key:?}");
                 }
-                let data = registry::properties(*i, key, !matches!(id, 2811 | 2805 | 2855))?;
+                let container = if *i >= DISK_MEDIA {
+                    self.ipc.disk_container()
+                } else {
+                    None
+                };
+                let data = registry::entry_properties(
+                    *i,
+                    key,
+                    !matches!(id, 2811 | 2805 | 2855),
+                    container.as_ref(),
+                )?;
                 let size = data.len() as u64;
                 let buffered = matches!(id, 2888 | 2889);
                 if buffered {
@@ -338,6 +428,13 @@ impl DarwinProcess {
                     };
                     return Ok(Port(self.io_object(Entry(idx))?, 17));
                 }
+                for node in DISK_DEVICE..=APFS_VOLUME {
+                    if path == disk_path(node)
+                        && self.ipc.disk_stage() >= (node - DISK_IMAGES) as u32
+                    {
+                        return Ok(Port(self.io_object(Entry(node))?, 17));
+                    }
+                }
                 let class = path.rsplit(['/', ':']).next().unwrap_or_default();
                 let idx = if class.is_empty() {
                     0
@@ -357,6 +454,22 @@ impl DarwinProcess {
                 };
                 Ok(Port(self.io_object(Iterator(items, 0))?, 17))
             }
+            (2802, Matching(items, i, pending)) => {
+                if *i == items.len()
+                    && let Some(reg) = pending.last()
+                {
+                    let ready = self.ipc.arm_disk_match(name, reg)?;
+                    if ready {
+                        items.push(DISK_IMAGES + reg.stage as usize);
+                        pending.pop();
+                    }
+                }
+                let Some(&idx) = items.get(*i) else {
+                    return Ok(Port(0, 17));
+                };
+                *i += 1;
+                Ok(Port(self.io_object(Entry(idx))?, 17))
+            }
             (2802, Iterator(items, i)) => {
                 let Some(&idx) = items.get(*i) else {
                     return Ok(Port(0, 17));
@@ -364,19 +477,24 @@ impl DarwinProcess {
                 *i += 1;
                 Ok(Port(self.io_object(Entry(idx))?, 17))
             }
-            (2803, Iterator(_, i)) => {
+            (2803, Iterator(_, i) | Matching(_, i, _)) => {
                 *i = 0;
                 Ok(Code(0))
             }
-            (2834, Iterator(..)) => Ok(Value(1)),
+            (2834, Iterator(..) | Matching(..)) => Ok(Value(1)),
+            (2800, Matching(..)) => Ok(cstring("IOServiceUserNotification")),
+            (2830, Matching(..)) => Ok(Value(self.ipc.refs(name, 0)?)),
             (2813 | 2814 | 2833, Entry(idx)) => {
-                let items = if string_arg(b)? == "IOPower" {
+                let plane = args.string()?;
+                let options = if id == 2833 { args.u32()? } else { 0 };
+                let id = if options & 2 != 0 { 2814 } else { id };
+                let items = if plane == "IOPower" {
                     match (id, *idx) {
                         (2814, POWER_ROOT) => vec![0],
                         (2813 | 2833, 0) => vec![POWER_ROOT],
                         _ => vec![],
                     }
-                } else if string_arg(b)? == "IODeviceTree" {
+                } else if plane == "IODeviceTree" {
                     match (id, *idx) {
                         (2814, 8 | 10) => vec![0],
                         (2814, 9) => vec![8],
@@ -384,6 +502,9 @@ impl DarwinProcess {
                         (2813 | 2833, 8) => vec![9],
                         _ => vec![],
                     }
+                } else if plane == "IOService" && *idx >= DISK_IMAGES {
+                    let stage = self.ipc.disk_stage();
+                    registry::disk_relatives(*idx, stage, id == 2814, options & 1 != 0)
                 } else {
                     match (id, *idx) {
                         (_, 8..=10) => vec![],
@@ -393,6 +514,14 @@ impl DarwinProcess {
                     }
                 };
                 Ok(Port(self.io_object(Iterator(items, 0))?, 17))
+            }
+            (2810 | 2843, Entry(APFS_VOLUME)) => {
+                let volume = self
+                    .ipc
+                    .disk_container()
+                    .and_then(|c| c.volume)
+                    .ok_or(NOT_FOUND)?;
+                Ok(cstring(&volume.name))
             }
             (2800 | 2810 | 2843, Entry(i)) => {
                 Ok(cstring(if id == 2800 && matches!(*i, 0 | 8..=10) {
@@ -406,7 +535,7 @@ impl DarwinProcess {
                 Ok(Value((registry::conforms(*i, class)) as u32))
             }
             (2829, Entry(i)) => Ok(Value(match string_arg(b)? {
-                "IOService" => *i == 0 || SERVICES.contains(i),
+                "IOService" => *i == 0 || registry::conforms(*i, "IOService"),
                 "IOPower" => matches!(*i, 0 | POWER_ROOT),
                 "IODeviceTree" => matches!(*i, 0 | 8..=10),
                 _ => false,
@@ -424,6 +553,12 @@ impl DarwinProcess {
             (2826, Entry(9)) => Ok(cstring("IODeviceTree:/arm-io/disp0")),
             (2826, Entry(10)) => Ok(cstring("IODeviceTree:/chosen")),
             (2826, Entry(POWER_ROOT)) if string_arg(b)? == "IOPower" => Ok(cstring(POWER_PATH)),
+            (2826, Entry(i)) if *i >= DISK_DEVICE => {
+                if string_arg(b)? != "IOService" {
+                    return Err(NOT_FOUND);
+                }
+                Ok(cstring(disk_path(*i)))
+            }
             (2826, Entry(i)) => Ok(cstring(&format!("IOService:/{}", NODES[*i]))),
             (2862, Entry(i))
                 if b.len() >= 80
@@ -442,10 +577,52 @@ impl DarwinProcess {
                         word(b, 64)
                     )
                 }
-                if !matches!(i, 1..=5 | 7) && !(i == POWER_ROOT && word(b, 64) == 0) && !(i == TIME_SYNC && word(b, 64) == 42) {
+                if !matches!(i, 1..=5 | 7)
+                    && !(matches!(i, POWER_ROOT | DISK_IMAGES | DISK_DEVICE | APFS_CONTAINER)
+                        && word(b, 64) == 0)
+                    && !(i == TIME_SYNC && word(b, 64) == 42)
+                {
                     return Err(UNSUPPORTED);
                 }
                 Ok(Reply::Open(self.io_object(Connection(i, word(b, 64)))?))
+            }
+            // io_connect_method_var_output, no scalar or in-band output.
+            (2872, Connection(APFS_CONTAINER, 0)) => {
+                if args.u32()? != 8
+                    || args.u32()? != 0
+                    || !args.blob()?.is_empty()
+                    || args.u64()? != 0
+                    || args.u64()? != 0
+                    || args.u32()? != 0
+                    || args.u32()? != 0
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let info = self.ipc.apfs_space().ok_or(NOT_FOUND)?;
+                let used = info.used;
+                let volume = if info.has_volume {
+                    "<key>disk4s1</key><dict><key>used</key><integer size=\"64\">0</integer><key>reserve</key><integer size=\"64\">0</integer><key>quota</key><integer size=\"64\">0</integer></dict>"
+                } else {
+                    ""
+                };
+                // APFSExtendedSpaceInfo uses IOCFUnserialize on this buffer.
+                let xml = format!(
+                    "<dict><key>disk4</key><dict>\
+                     <key>size</key><integer size=\"64\">{}</integer>\
+                     <key>used</key><integer size=\"64\">{used}</integer>\
+                     <key>reserve</key><integer size=\"64\">0</integer>\
+                     <key>Max volume count</key><integer size=\"32\">{}</integer>\
+                     </dict>{volume}</dict>\0",
+                    crate::ipc::disk::CAPACITY,
+                    info.max_volumes
+                );
+                let len = xml.len() as u64;
+                let addr = self.vm.map_anon(0, len, 3, false).map_err(|_| BAD)?;
+                if !self.vm.guest_write_bytes(addr, xml.as_bytes()) {
+                    self.vm.unmap(addr, len);
+                    return Err(BAD);
+                }
+                Ok(Reply::Properties(addr, len as u32, Some(0)))
             }
             (2865, Connection(node, kind)) => {
                 let (node, kind) = (*node, *kind);
@@ -457,6 +634,34 @@ impl DarwinProcess {
                     eprintln!("[wsm] framebuffer method failed {code:#x}");
                 }
                 result
+            }
+            (2818 | 2867, Connection(DISK_DEVICE, 0))
+                if b.len() >= 56 && word(b, 24) == 1 && b[38] == 20 && b[39] == 0 =>
+            {
+                let (wake, index) = (word(b, 28), word(b, 48));
+                if index > 2 || self.ipc.refs(wake, 1)? == 0 {
+                    return Err(BAD);
+                }
+                self.iokit.disk_queues.entry((name, index)).or_default().0 = wake;
+                Ok(Code(0))
+            }
+            (2863, Connection(DISK_DEVICE, 0))
+                if b.len() >= 72 && word(b, 28) == MACH_PORT_TASK_SELF =>
+            {
+                let index = word(b, 48);
+                let (_, mapping) = self.iokit.disk_queues.get_mut(&(name, index)).ok_or(BAD)?;
+                let size = 0x4000u64;
+                let addr = if let Some(addr) = *mapping {
+                    addr
+                } else {
+                    let addr = self.vm.map_anon(0, size, 3, false).map_err(|_| BAD)?;
+                    self.vm.write_u32(addr, size as u32 - 12);
+                    *mapping = Some(addr);
+                    addr
+                };
+                Ok(Reply::Data(
+                    [addr.to_le_bytes(), size.to_le_bytes()].concat(),
+                ))
             }
             (2863, Connection(i, _))
                 if matches!(*i, 1 | 2 | 5)
@@ -501,7 +706,23 @@ impl DarwinProcess {
                 }
                 Ok(Code(0))
             }
-            (2864 | 2816, Connection(..)) => {
+            (2864 | 2816, Connection(node, _)) => {
+                if *node == DISK_DEVICE {
+                    if id == 2864 && b.len() < 60 {
+                        return Err(BAD);
+                    }
+                    self.iokit
+                        .disk_queues
+                        .retain(|&(port, index), (_, mapping)| {
+                            if port != name || (id == 2864 && word(b, 48) != index) {
+                                return true;
+                            }
+                            if let Some(addr) = mapping.take() {
+                                self.vm.unmap(addr, 0x4000);
+                            }
+                            id != 2816
+                        });
+                }
                 if let Some((addr, len)) = self.iokit.queues.remove(&name) {
                     self.vm.unmap(addr, len);
                 }
@@ -523,6 +744,26 @@ impl DarwinProcess {
             }
             _ => Err(UNSUPPORTED),
         }
+    }
+}
+
+fn disk_path(node: usize) -> &'static str {
+    match node {
+        DISK_DEVICE => "IOService:/AppleDiskImagesController/AppleDiskImageDevice@3",
+        DISK_MEDIA => "IOService:/AppleDiskImagesController/AppleDiskImageDevice@3/IOMedia",
+        APFS_SCHEME => {
+            "IOService:/AppleDiskImagesController/AppleDiskImageDevice@3/IOMedia/AppleAPFSContainerScheme"
+        }
+        APFS_MEDIA => {
+            "IOService:/AppleDiskImagesController/AppleDiskImageDevice@3/IOMedia/AppleAPFSContainerScheme/AppleAPFSMedia"
+        }
+        APFS_CONTAINER => {
+            "IOService:/AppleDiskImagesController/AppleDiskImageDevice@3/IOMedia/AppleAPFSContainerScheme/AppleAPFSMedia/AppleAPFSContainer"
+        }
+        APFS_VOLUME => {
+            "IOService:/AppleDiskImagesController/AppleDiskImageDevice@3/IOMedia/AppleAPFSContainerScheme/AppleAPFSMedia/AppleAPFSContainer/AppleAPFSVolume"
+        }
+        _ => unreachable!(),
     }
 }
 

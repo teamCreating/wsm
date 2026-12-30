@@ -35,3 +35,34 @@ pub fn service_rows(output: &str) -> BTreeMap<&str, (Option<u32>, &str)> {
     }
     panic!("truncated service table")
 }
+
+/// A nonzero Mach port may still be dormant. Use the endpoint's own A/D
+/// marker and only accept rows from the system domain's endpoint table.
+pub fn endpoints(output: &str) -> BTreeMap<&str, bool> {
+    let mut lines = output.lines().map(str::trim);
+    assert!(
+        lines.any(|s| s == "endpoints = {"),
+        "missing endpoints table"
+    );
+    let mut result = BTreeMap::new();
+    for line in lines {
+        if line == "}" {
+            return result;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [port, "M", state @ ("A" | "D"), name] = fields.as_slice() else {
+            panic!("invalid endpoint {line}")
+        };
+        let port = u32::from_str_radix(port.trim_start_matches("0x"), 16).expect("Mach port name");
+        let active = *state == "A";
+        assert!(!active || port != 0, "invalid active endpoint {name}");
+        assert!(
+            result.insert(*name, active).is_none(),
+            "duplicate endpoint {name}"
+        );
+    }
+    panic!("truncated endpoints table")
+}

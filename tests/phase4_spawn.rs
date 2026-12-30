@@ -58,6 +58,34 @@ fn action(p: &mut DarwinProcess, args: &[u64; 5], i: u64, kind: u32, fd: u32) ->
 }
 
 #[test]
+fn sigchld_kevent_delivers_once_and_preserves_wait_status() {
+    let f = Fixture::new();
+    install(&f, &[mov(0, 19)]);
+    let mut p = f.spawn("/").unwrap();
+    let args = request(&mut p, 0, 0);
+    let queue = trap(&mut p, 362, &[]) as u64;
+    let change = args[0] + 2048;
+    let out = change + 64;
+    let timeout = out + 64;
+    assert!(p.vm.write_u64(change, 20)); // SIGCHLD
+    assert!(p.vm.write_u32(change + 8, 0x0001_fffa)); // EV_ADD, EVFILT_SIGNAL
+    assert_eq!(trap(&mut p, 363, &[queue, change, 1, out, 1, timeout]), 0);
+    assert_eq!(trap(&mut p, 244, &args), 0);
+    let child = p.vm.read_u32(args[0]).unwrap();
+    assert!(p.vm.write_u64(timeout, 5));
+    let poll = [queue, 0, 0, out, 1, timeout];
+    assert_eq!(trap(&mut p, 363, &poll), 1);
+    assert_eq!(p.vm.read_u64(out), Some(20));
+    assert_eq!(p.vm.read_u64(out + 16), Some(1));
+    assert!(p.vm.write_u64(timeout, 0));
+    assert_eq!(trap(&mut p, 363, &poll), 0);
+    let status = args[0] + 8;
+    assert_eq!(trap(&mut p, 7, &[u64::MAX, status, 1, 0]), child as i32);
+    assert_eq!(p.vm.read_u32(status), Some(19 << 8));
+    assert_eq!(trap(&mut p, 363, &poll), 0);
+}
+
+#[test]
 fn child_getppid_and_wait4_reap_exactly_once() {
     let f = Fixture::new();
     install(&f, &[mov(16, 39), SVC]); // getppid()

@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use wsm_fwprep::fsmeta::{FsMetaEntry, FsMetaIndex, FsMetaView, normalize_guest_path};
+mod mount;
+use mount::SETUP_HOME;
+pub(crate) use mount::{RamMount, ram_mount_path};
 mod vault;
 pub(crate) use vault::{UF_DATAVAULT, vault_ancestor, vault_root};
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -278,7 +281,7 @@ pub const GUEST_DEV_ROOTFS: u32 = 0x0100_0001;
 pub const GUEST_DEV_DATA: u32 = 0x0100_0002;
 pub const GUEST_DEV_DEVFS: u32 = 0x0100_0003;
 pub const GUEST_DEV_PREBOOT: u32 = 0x0100_0004;
-
+pub(crate) const GUEST_DEV_RAM: u32 = 0x0100_0005;
 pub(crate) const DATA_MOUNT: &str = "/System/Volumes/Data";
 const DATA_FIRMLINKS: [&str; 4] = [
     "/Users",
@@ -393,6 +396,7 @@ pub struct GuestVfs {
     pub runtime_dir: PathBuf,
     pub rootfs_dir: PathBuf,
     pub data_dir: PathBuf,
+    mounts_dir: Option<PathBuf>,
     pub cache_dir: PathBuf,
     plugin_root: Option<PathBuf>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -401,6 +405,7 @@ pub struct GuestVfs {
     misses: Option<Arc<misses::Misses>>,
     pub(crate) storage_classes: Vec<String>,
     index: Arc<FirmwareIndex>,
+    catalog_time: Option<std::time::SystemTime>,
     /// Read-only installed paths, numbered immediately after the firmware
     /// index so that both names have independent, stable inode identities.
     policy: Arc<[FsMetaEntry]>,
@@ -491,6 +496,18 @@ fn etc_defaults(index: &FirmwareIndex, rootfs: &Path, data: &Path) -> Vec<FsMeta
 }
 
 impl GuestVfs {
+    // fsmeta records directory contents but no per-entry timestamps. Use
+    // the snapshot's modification time for immutable catalog directories.
+    pub(crate) fn directory_mtime(&self, st: &GuestStat) -> Option<std::time::SystemTime> {
+        if st.mode & S_IFMT != S_IFDIR {
+            return None;
+        }
+        if st.ino >= 2 && st.ino - 2 < self.index.len() as u64 && st.dev == GUEST_DEV_ROOTFS {
+            return self.catalog_time;
+        }
+        None
+    }
+
     pub fn open(runtime_dir: impl AsRef<Path>) -> Result<Self, String> {
         let runtime_dir = std::path::absolute(runtime_dir.as_ref())
             .map_err(|err| format!("resolve runtime directory: {err}"))?;
@@ -528,10 +545,16 @@ impl GuestVfs {
         let cache_dir = runtime_dir.join("cache");
         let policy = etc_defaults(&index, &rootfs_dir, &data_dir);
         let next_dynamic_ino = (index.len() + policy.len()) as u64 + 1_000_000;
+        let catalog_time = fs::metadata(runtime_dir.join("fsmeta.bin"))
+            .and_then(|m| m.modified())
+            .ok();
         let mut vfs = Self {
             runtime_dir,
             rootfs_dir,
             data_dir,
+            mounts_dir: std::env::var_os("WSM_MOUNTS_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
             cache_dir,
             #[cfg(all(windows, target_arch = "x86_64"))]
             login_wallpaper: None,
@@ -540,12 +563,10 @@ impl GuestVfs {
             storage_classes: Vec::new(),
             plugin_root: std::env::var_os("WSM_REIMS_DLL")
                 .map(PathBuf::from)
-                .filter(|dll| {
-                    dll.is_absolute()
-                        && std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref())
-                })
+                .filter(|dll| dll.is_absolute() && crate::system_services_enabled())
                 .and_then(|dll| dll.parent().map(Path::to_owned)),
             index: Arc::new(index),
+            catalog_time,
             policy: policy.into(),
             dyld_views: HashMap::new(),
             localizations: HashMap::new(),
@@ -564,6 +585,7 @@ impl GuestVfs {
         let mut vfs = Self {
             rootfs_dir: runtime_dir.join("rootfs"),
             data_dir: runtime_dir.join("Data"),
+            mounts_dir: None,
             cache_dir: runtime_dir.join("cache"),
             plugin_root: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -573,6 +595,7 @@ impl GuestVfs {
             storage_classes: Vec::new(),
             runtime_dir,
             index: Arc::new(empty_index()),
+            catalog_time: None,
             policy: Arc::default(),
             dyld_views: HashMap::new(),
             localizations: HashMap::new(),
@@ -602,11 +625,13 @@ impl GuestVfs {
             runtime_dir: self.runtime_dir.clone(),
             rootfs_dir: self.rootfs_dir.clone(),
             data_dir: self.data_dir.clone(),
+            mounts_dir: self.mounts_dir.clone(),
             cache_dir: self.cache_dir.clone(),
             plugin_root: self.plugin_root.clone(),
             login_wallpaper: None,
             misses: self.misses.clone(),
             index: Arc::clone(&self.index),
+            catalog_time: self.catalog_time,
             policy: Arc::clone(&self.policy),
             dyld_views: self.dyld_views.clone(),
             localizations: HashMap::new(),
@@ -738,7 +763,8 @@ impl GuestVfs {
             .path_to_ino
             .iter()
             .filter(|(p, id)| {
-                id.0 == GUEST_DEV_DATA && (p.as_str() == from || p.starts_with(&prefix))
+                matches!(id.0, GUEST_DEV_DATA | GUEST_DEV_RAM)
+                    && (p.as_str() == from || p.starts_with(&prefix))
             })
             .map(|(p, id)| (p.clone(), *id))
             .collect();
@@ -876,7 +902,7 @@ impl GuestVfs {
     }
 
     fn data_link(&self, canonical: &str) -> Option<String> {
-        let (path, md) = self.data_overlay_child(canonical)?.existing()?;
+        let (path, md) = self.visible_overlay(canonical)?;
         if !md.empty_file {
             return None;
         }
@@ -958,8 +984,41 @@ impl GuestVfs {
         Some(self.data_overlay_child(canonical_path)?.path)
     }
 
+    // Lookup sees the covered directory of MNT_UNION mounts. Creation and
+    // mutation continue to resolve exclusively into the upper volume.
+    fn visible_overlay(&self, path: &str) -> Option<(PathBuf, HostMetadata)> {
+        let path = canonical_data_alias(path);
+        let upper = self.data_overlay_child(path)?;
+        if let Some(node) = upper.existing() {
+            return Some(node);
+        }
+        if !ram_mount_path(path) {
+            return None;
+        }
+        let mount = self.ram_mount()?;
+        if mount.path != SETUP_HOME || mount.flags & 0x20 == 0 || !mount.contains(path) {
+            return None;
+        }
+        checked_child_info(&self.data_dir, &path[1..])
+            .ok()?
+            .existing()
+    }
+
     fn data_overlay_child(&self, canonical_path: &str) -> Option<CheckedChild> {
         let canonical_path = canonical_data_alias(canonical_path);
+        if let Some(base) = self.mounts_dir.as_ref() {
+            if ram_mount_path(canonical_path)
+                && let Some(m) = self.ram_mount()
+                && let Some(s) = canonical_path.strip_prefix(&m.path)
+                && (s.is_empty() || s.starts_with('/'))
+            {
+                let uuid = wsm_fwprep::cache::dsc::format_uuid(&m.uuid);
+                return checked_child_info(base, &format!("{uuid}{s}")).ok();
+            }
+            if canonical_path == "/Volumes" || canonical_path.starts_with("/Volumes/") {
+                return checked_child_info(base, &canonical_path[1..]).ok();
+            }
+        }
         if let Some(root) = vault_root(canonical_path) {
             self.check_storage(canonical_path).ok()?;
             return Some(CheckedChild {
@@ -1128,11 +1187,8 @@ impl GuestVfs {
                 symlink_target: None,
             });
         }
-        if let Some((host_p, md)) = self
-            .data_overlay_child(&canonical)
-            .and_then(CheckedChild::existing)
-        {
-            let (dev, ino) = self.intern_ino(GUEST_DEV_DATA, &canonical);
+        if let Some((host_p, md)) = self.visible_overlay(&canonical) {
+            let (dev, ino) = self.intern_ino(self.overlay_device(&canonical), &canonical);
             let target = if md.empty_file {
                 Self::data_link_target(&host_p)
             } else {
@@ -1151,6 +1207,12 @@ impl GuestVfs {
                     | match canonical.as_str() {
                         "/private/var/root/Library/Containers"
                         | "/private/var/root/Library/Group Containers" => 0o700,
+                        "/private/var/setup/Library/Containers"
+                        | "/private/var/setup/Library/Group Containers"
+                            if uid == 248 =>
+                        {
+                            0o700
+                        }
                         path if uid >= 501
                             && path
                                 .strip_prefix("/Users/")
@@ -1393,6 +1455,17 @@ impl GuestVfs {
         } else {
             self.data_overlay_host_path(dir)
         };
+        // MNT_UNION exposes entries of the covered directory as well.
+        if st.dev == GUEST_DEV_RAM
+            && let Some(m) = self.ram_mount()
+            && m.flags & 0x20 != 0
+            && m.path == SETUP_HOME
+            && let Ok(lower) = checked_child_info(&self.data_dir, &dir[1..])
+            && let Some((path, md)) = lower.existing()
+            && md.is_dir
+        {
+            scan_dirs.push((GUEST_DEV_DATA, path));
+        }
         if let Some(overlay_dir) = overlay
             && overlay_dir.is_dir()
         {
@@ -1429,7 +1502,7 @@ impl GuestVfs {
                         continue;
                     }
                     let child_dev = if dev == GUEST_DEV_DATA {
-                        dev
+                        self.overlay_device(&child_guest)
                     } else {
                         firmware_device(&child_guest)
                     };
@@ -1527,6 +1600,74 @@ fn mode_to_dtype(mode: u16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn ram_mount_is_shared_only_inside_one_desktop_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vfs = GuestVfs::empty_at(root.path());
+        let mounts = tempfile::tempdir().unwrap();
+        fs::create_dir_all(mounts.path().join("Volumes/Temp")).unwrap();
+        vfs.mounts_dir = Some(mounts.path().to_owned());
+        let mut other = vfs.for_exec();
+        let mut mount = RamMount {
+            path: "/Volumes/../Data".into(),
+            name: "Test".into(),
+            uuid: [7; 16],
+            flags: 0,
+            used: 4096,
+        };
+        assert_eq!(vfs.mount_ram(&mount), Err(22));
+        mount.path = "/Volumes/Temp".into();
+        assert_eq!(
+            other.stat_canonical(&mount.path).unwrap().dev,
+            GUEST_DEV_DATA
+        );
+        vfs.mount_ram(&mount).unwrap();
+        assert_eq!(other.mount_ram(&mount), Err(16));
+        let file = "/Volumes/Temp/file";
+        fs::write(vfs.data_overlay_host_path(file).unwrap(), b"contents").unwrap();
+        assert_eq!(other.stat_canonical(file).unwrap().dev, GUEST_DEV_RAM);
+        assert_eq!(
+            other.stat_canonical(&mount.path).unwrap().dev,
+            GUEST_DEV_RAM
+        );
+        assert_eq!(other.overlay_device("/Volumes/Temp 2"), GUEST_DEV_DATA);
+        assert!(!vfs.data_dir.exists());
+        assert!(
+            GuestVfs::empty_at(root.path())
+                .data_overlay_host_path(file)
+                .is_none()
+        );
+        other.unmount_ram(&mount.path).unwrap();
+        assert_eq!(vfs.stat_canonical(file).unwrap_err(), 2);
+        vfs.mount_ram(&mount).unwrap();
+        assert_eq!(
+            fs::read(other.data_overlay_host_path(file).unwrap()).unwrap(),
+            b"contents"
+        );
+        vfs.unmount_ram(&mount.path).unwrap();
+        mount.path = SETUP_HOME.into();
+        mount.flags = 0x0830_0038;
+        let lower = vfs.data_dir.join("private/var/setup");
+        fs::create_dir_all(&lower).unwrap();
+        fs::write(lower.join("covered"), b"lower").unwrap();
+        other.mount_ram(&mount).unwrap();
+        let covered = "/private/var/setup/covered";
+        assert_eq!(vfs.stat_canonical(covered).unwrap().size, 5);
+        assert_eq!(
+            vfs.stat_canonical("/private/var/setup/file").unwrap().size,
+            8
+        );
+        fs::write(vfs.data_overlay_host_path(covered).unwrap(), b"temporary").unwrap();
+        assert_eq!(other.stat_canonical(covered).unwrap().size, 9);
+        other.unmount_ram(&mount.path).unwrap();
+        assert_eq!(fs::read(lower.join("covered")).unwrap(), b"lower");
+        assert_eq!(
+            vfs.stat_canonical("/private/var/setup/file").unwrap_err(),
+            2
+        );
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
@@ -1877,6 +2018,14 @@ mod tests {
             .write_to_file(root.join("fsmeta.bin"))
             .unwrap();
         let mut vfs = GuestVfs::open(&root).unwrap();
+        let dir = vfs.stat_canonical_metadata("/a").unwrap();
+        assert_eq!(
+            vfs.directory_mtime(&dir),
+            fs::metadata(root.join("fsmeta.bin"))
+                .unwrap()
+                .modified()
+                .ok()
+        );
         let dynamic_nodes = vfs.path_to_ino.len();
         for (path, expected) in [
             ("/", &[".", "..", "a", "a-b", "a0", "z"][..]),

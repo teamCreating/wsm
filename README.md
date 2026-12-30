@@ -29,6 +29,14 @@ Git 从 [WSM 维护的 Dynarmic 分支](https://github.com/yushu789/dynarmic/tre
 
 ## Phase 5 系统服务与图形登录验收
 
+### 首次启动与设置向导
+
+准备好 `runtime-out/` 和图形后端后，双击 [target/start.bat](target/start.bat) 会编译工作区的 Release 版本，再直接启动 `--desktop`。脚本不运行图形测试。默认可写目录为 `%LOCALAPPDATA%\WSM\DesktopData`，启动日志写入 `target\wsm.log`。
+
+**首次设置仍在调试中。** 在 26C62 的独立数据目录里，苹果原版欢迎页可以选择简体中文，`SetupAssistantSpringboard` 完成临时卷的创建、卸载和重新挂载后以状态 0 退出。接下来系统显示了 Setup User 登录界面，`loginwindow` 请求关机，尚未进入个人账户创建页。下文的图形登录验收使用已有账户。
+
+WSM 只为本次桌面会话提供一块 512 MiB 的稀疏内存盘和一个虚拟 APFS 卷。卷的目录和文件由宿主临时目录承载，挂载点由客户机请求决定。当前实现不支持将该卷作为完整的 APFS 磁盘镜像导出或跨会话保存。
+
 [AppKit 按钮延迟测试](docs/appkit-probe.md)使用 GitHub Actions 构建的原生 arm64 程序，在 WSM 桌面上测量 100 次鼠标按下到按钮文字切换的时间，报告 P50、P95 和 P99。
 
 **系统服务、网络配置、目录认证、`launchctl print` 与图形登录已全部通过固件验收。** 在 macOS 27.3（26C62，j313ap）上，`launchd` 注册了 383 个系统作业和 686 个 Mach 端点。`cfprefsd` 按需启动后，第二个 `defaults` 客户端成功读回随机值，测试也核对了磁盘上的 plist。详见[服务与网络实测](docs/phase5-services.md)。
@@ -40,7 +48,7 @@ cargo test --locked --release --test phase5_surface --test phase5_iokit
 cargo test --locked --release --no-fail-fast --test phase5_launchctl --test phase5_services -- --ignored --nocapture --test-threads=1
 ```
 
-手动启动完整服务集可运行 `cargo run --locked --release -- run --runtime .\runtime-out --phase5 --trace-exec /sbin/launchd`。该命令使用现有 `Data/` 及其中的服务设置。省略 `--phase5` 时沿用 Phase 4 核心服务配置。窗口呈现另需完成[图形后端构建步骤](docs/reims-vgpu.md)。
+未设置 `WSM_REIMS_DLL` 时，可用 `cargo run --locked --release -- run --runtime .\runtime-out --phase5 --trace-exec /sbin/launchd` 启动完整服务集。该命令使用现有 `Data/` 及其中的服务设置。省略 `--phase5` 时沿用 Phase 4 核心服务配置。完成[图形后端构建步骤](docs/reims-vgpu.md)并设置 `WSM_REIMS_DLL` 后，Phase 5 默认使用[三级服务管理](docs/phase5-login-services.md)。可用 `WSM_GRAPHICS_SERVICES=minimal` 对照旧精简集，或用 `full` 检查完整清单。
 
 [WindowServer 图形测试](tests/phase5_graphics.rs)已在 26C62 隔离会话中确认真实 `WindowServer` 通过 `reims-vgpu` 和 DXGI 呈现 1920×1080 登录画面与 Aqua 桌面：Windows 前台的 `WSM — macOS` 窗口可见壁纸、时钟、测试账户和密码框，使用键鼠完成登录后可正常进入 `gui/501` 桌面并显示 `` 苹果菜单、Finder 菜单栏（`Finder File Edit View Go Window Help`）与 Dock，点击苹果菜单和 Finder 菜单均可展开下拉菜单并按 `Esc` 关闭，触发注销后 `gui/501` 会话正常退出并返回登录界面。参见[图形实测](docs/reims-vgpu.md#真实固件验证)。
 

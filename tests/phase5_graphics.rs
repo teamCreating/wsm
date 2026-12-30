@@ -9,6 +9,7 @@
 //! WSM_STARTUP_INITIALIZE=1 prepares or finishes a persistent WSM_STARTUP_DATA_DIR.
 //! This setup boot waits for lsd to commit the system account's database.
 //! WSM_TEST_AQUA=1 checks Finder, the menus, and logout with a single boot deadline.
+//! Add WSM_TEST_DEMAND=1 to check a tiered Mach service before submitting the password.
 //! Add WSM_TEST_LATENCY=1 to measure menu and Calculator clicks on this desktop.
 //! Alternatively set WSM_APPKIT_PROBE to the Actions-built arm64 probe executable.
 #![cfg(all(windows, target_arch = "x86_64"))]
@@ -315,6 +316,10 @@ fn window_server_desktop() {
         eprintln!("startup: measurement start unix_us={unix_micros}");
     }
     let aqua = std::env::var("WSM_TEST_AQUA").as_deref() == Ok("1");
+    assert!(
+        aqua || std::env::var("WSM_TEST_DEMAND").as_deref() != Ok("1"),
+        "WSM_TEST_DEMAND requires WSM_TEST_AQUA=1"
+    );
     let probe = appkit::executable();
     assert!(
         !latency::enabled() || probe.is_none(),
@@ -1453,6 +1458,9 @@ fn aqua_desktop(
             .map(|p| p.pid)
     };
     let login_agent = process_named(&mut ipc, b"SecurityAgent").expect("login agent disappeared");
+    if std::env::var("WSM_TEST_DEMAND").as_deref() == Ok("1") {
+        gui_session::check_demand(worker, &mut ipc, deadline);
+    }
     window.type_ascii(password);
     window.tap(0x1c);
     let submitted = Instant::now();

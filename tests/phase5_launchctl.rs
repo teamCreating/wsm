@@ -104,6 +104,7 @@ fn print_system_and_notifyd() {
     assert!(system.starts_with("system = {"));
     let services = launchctl::services(&system);
     assert_eq!(services["com.apple.notifyd"], Some(notifyd));
+    assert!(launchctl::endpoints(&system).contains_key("com.apple.system.notification_center"));
     assert!(detail.starts_with("system/com.apple.notifyd = {"));
     assert!(detail.lines().any(|line| line == "\tstate = running"));
     let expected = format!("\tpid = {notifyd}");

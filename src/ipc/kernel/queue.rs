@@ -361,8 +361,8 @@ impl Kernel {
         let voucher_disp = (bits >> 16) & 255;
         if !(17..=21).contains(&remote)
             || !matches!((voucher, voucher_disp), (0, 0) | (1.., 17 | 19))
-            || (reply == 0 && local != 0)
-            || (reply != 0 && !(17..=21).contains(&local))
+            || (local == 0 && reply != 0)
+            || (local != 0 && !(17..=21).contains(&local))
         {
             return Err(BAD_HEADER);
         }
@@ -434,7 +434,17 @@ impl Kernel {
                 made_sends.push(dest.id);
             }
             let mut new_bits = (bits & 0x80000000) | ((dest.kind as u32) << 8);
-            if reply != 0 {
+            // XNU ipc_kmsg_copyin_header_validate allows a null local name
+            // with a send disposition. QuartzCore reuses the received header
+            // for synchronous replies and clears only msgh_local_port.
+            // Translate the type even when there is no right to transfer.
+            if matches!(reply, 0 | u32::MAX) {
+                new_bits |= match local {
+                    17 | 19 | 20 => 17,
+                    18 | 21 => 18,
+                    _ => 0,
+                };
+            } else {
                 let right = rights
                     .take(original, reply, local, true)
                     .map_err(|_| 0x10000009u32)?;
@@ -484,7 +494,7 @@ impl Kernel {
             put(b, 0, new_bits);
             let len = b.len() as u32;
             put(b, 4, len);
-            put(b, 8, 0);
+            put(b, 8, if reply == u32::MAX { u32::MAX } else { 0 });
             put(b, 12, 0);
             let msg = Message {
                 // Capture the authenticated task at send time. The sender can

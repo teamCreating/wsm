@@ -16,6 +16,7 @@ fn mark(kind: &'static str, a: Id, b: Id, c: Id, d: Id) {
     }
 }
 mod display;
+mod disk_match;
 mod fileport;
 mod fsevents;
 mod hid;
@@ -98,6 +99,9 @@ impl Drop for TimerPeriod {
 
 #[derive(Default)]
 struct State {
+    disk: disk::RamDisk,
+    disk_matches: BTreeMap<Id, (Id, disk::Match)>,
+    setup_failures: u32,
     next_asid: u32,
     // A typed session port pins metadata and the first exporter's audit
     // mask while any task, queued message or staged spawn holds a send.
@@ -690,6 +694,7 @@ impl State {
             self.fileports.remove(&id);
             self.audit_ports.remove(&id);
             self.io_ports.remove(&id);
+            self.disk_matches.retain(|&iterator, (wake, _)| iterator != id && *wake != id);
             self.hid.drop_port(id);
             self.display.drop_port(id);
             self.memory_entries.remove(&id);
@@ -1708,6 +1713,10 @@ impl Kernel {
         state.tasks.insert(t, task);
         t
     }
+    pub(crate) fn setup_failed_repeatedly(&self) -> bool {
+        self.state.lock().unwrap().setup_failures >= 2
+    }
+
     pub(crate) fn detach(&self, t: Id) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {
@@ -1964,6 +1973,22 @@ impl Kernel {
             Request::Display(req) => {
                 let result = self.display(state, t, req);
                 self.changed.notify_all();
+                return result.unwrap_or_else(|e| Reply::Value(Err(e)));
+            }
+            Request::SetupExit(status) => {
+                state.setup_failures = if status == 0 { 0 } else { state.setup_failures.saturating_add(1) };
+                Reply::Value(Ok(0))
+            }
+            Request::DiskMatch(iterator, registration) => {
+                return Reply::Value(state.arm_disk_match(t, iterator, registration));
+            }
+            Request::Disk(op) => {
+                let uid = state.tasks[&t].credentials.user[1];
+                let before = state.disk.stage();
+                let result = state.disk.execute(op, uid);
+                if state.disk.stage() != before {
+                    state.notify_disk_matches();
+                }
                 return result.unwrap_or_else(|e| Reply::Value(Err(e)));
             }
             Request::HidGlobals(connection, enabled) => state

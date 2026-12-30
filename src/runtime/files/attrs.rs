@@ -85,7 +85,12 @@ impl Attributes {
         };
         let allocated = st.size.saturating_add(4095) & !4095;
         let writable = volume_flags(st.dev) & 1 == 0;
-        let (filesystem, mount, source) = volume_names(st.dev);
+        let ram = if st.dev == GUEST_DEV_RAM {
+            vfs.ram_mount()
+        } else {
+            None
+        };
+        let (filesystem, mount, source) = volume_names(st.dev, ram.as_ref());
         let object_type: u32 = match st.mode & S_IFMT {
             S_IFDIR => 2,
             S_IFCHR => 4,
@@ -126,6 +131,7 @@ impl Attributes {
                             (_, 0x1000) => mount,
                             (_, 0x2000) => match st.dev {
                                 GUEST_DEV_DATA => "Data",
+                                GUEST_DEV_RAM => ram.as_ref().map_or("", |m| m.name.as_str()),
                                 GUEST_DEV_PREBOOT => "Preboot",
                                 GUEST_DEV_DEVFS => "devfs",
                                 _ => "Macintosh HD",
@@ -146,7 +152,8 @@ impl Attributes {
                     (0, 0x80 | 0x0400_0000) => bytes.extend(parent_id.to_le_bytes()),
                     (0, 0x100) => bytes.extend(0u32.to_le_bytes()),
                     (0, CRTIME) => bytes.extend(encode_birth_time(st)),
-                    (0, 0x400..=0x2000 | 0x1000_0000) => bytes.extend([0; 16]), // timespec
+                    (0, 0x400) => bytes.extend(encode_timespec(vfs.directory_mtime(st))),
+                    (0, 0x800..=0x2000 | 0x1000_0000) => bytes.extend([0; 16]), // timespec
                     (0, 0x4000) => bytes.extend([0; 32]),                       // Finder info
                     (0, 0x8000) => bytes.extend(st.uid.to_le_bytes()),
                     (0, 0x1_0000) => bytes.extend(st.gid.to_le_bytes()),

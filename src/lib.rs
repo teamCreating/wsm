@@ -23,6 +23,13 @@ pub mod vm;
 
 pub use darwin::Darwin;
 
+pub(crate) fn system_services_enabled() -> bool {
+    std::env::var_os("WSM_SYSTEM_SERVICES")
+        .or_else(|| std::env::var_os("WSM_PHASE5"))
+        .as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Cpu {

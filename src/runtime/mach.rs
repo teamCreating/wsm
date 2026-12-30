@@ -306,7 +306,7 @@ fn request_size(id: u32, send_size: u32) -> usize {
         // mach_port_set_attributes carries a variable array. A receiver
         // option has zero words, whereas a queue limit has one.
         3218 if send_size == 44 => 44,
-        3218 | 3616 | 3802 | 4801 | 4815 | 4816 => 48,
+        3218 | 3616 | 3802 | 4801 | 4804 | 4815 | 4816 => 48,
         3410 | 3214 | 3242 | 3801 | 4800 => 52,
         3803 | 4802 | 617206 => 56,
         3213 => 60,
@@ -559,10 +559,34 @@ impl DarwinProcess {
             Ok(r) => r,
             Err(kr) => Reply::Code(kr),
         };
-        if option64 & 3 == 1 {
-            return 0;
+        // The synchronous kernel path allocates OOL pages in the receiver's
+        // map. Ownership passes to the caller only after successful copyout.
+        let mapping = match &reply {
+            Reply::Properties(addr, len, _) if *len != 0 => Some((*addr, u64::from(*len))),
+            _ => None,
+        };
+        let send_only = option64 & 3 == 1;
+        let result = if send_only {
+            0
+        } else {
+            let bytes = reply.encode(id, word(&request, 12));
+            self.copy_mig_reply(bytes, rcv_addr, rcv_size, option64)
+        };
+        if (send_only || result != 0)
+            && let Some((addr, size)) = mapping
+        {
+            self.vm.unmap(addr, size);
         }
-        let mut bytes = reply.encode(id, word(&request, 12));
+        result
+    }
+
+    fn copy_mig_reply(
+        &mut self,
+        mut bytes: Vec<u8>,
+        rcv_addr: u64,
+        rcv_size: u32,
+        option64: u64,
+    ) -> i32 {
         if bytes.len() > rcv_size as usize {
             return MACH_RCV_TOO_LARGE;
         }
@@ -838,6 +862,43 @@ impl DarwinProcess {
                 .protect_with_maximum(d(32), d(40), w(52), w(48) != 0)
                 .map(|_| Code(0))
                 .map_err(|kr| kr as u32),
+            // Both LP64 vm_read and mach_vm_read use this MIG routine.
+            // IOHID serializes the service list into an independent buffer
+            // and transfers ownership in its next out-of-line message.
+            4804 => {
+                if send_size != 48 || w(0) & MACH_MSGH_BITS_COMPLEX != 0 {
+                    return Err((-304i32) as u32);
+                }
+                let (src, size) = (d(32), d(40));
+                let len = u32::try_from(size).map_err(|_| invalid)?;
+                if len == 0 {
+                    return Ok(Properties(0, 0, None));
+                }
+                let base = align_down_16k(src);
+                let span = (src - base + size).next_multiple_of(GUEST_PAGE_SIZE);
+                let prot = self
+                    .vm
+                    .entry_protection(base, span)
+                    .ok_or(KERN_INVALID_ADDRESS as u32)?;
+                if prot & PROT_READ == 0 {
+                    return Err(KERN_PROTECTION_FAILURE as u32);
+                }
+                let copy = self
+                    .vm
+                    .map_anon(0, size, PROT_READ | PROT_WRITE, false)
+                    .map_err(|_| KERN_NO_SPACE as u32)?;
+                let mut buf = [0; GUEST_PAGE_SIZE as usize];
+                for offset in (0..size).step_by(buf.len()) {
+                    let n = (size - offset).min(GUEST_PAGE_SIZE) as usize;
+                    if !self.vm.guest_read_bytes(src + offset, &mut buf[..n])
+                        || !self.vm.guest_write_bytes(copy + offset, &buf[..n])
+                    {
+                        self.vm.unmap(copy, size);
+                        return Err(KERN_INVALID_ADDRESS as u32);
+                    }
+                }
+                Ok(Properties(copy, len, None))
+            }
             4815 | 4816 => {
                 if send_size != 48 || w(0) & MACH_MSGH_BITS_COMPLEX != 0 {
                     return Err((-304i32) as u32); // MIG_BAD_ARGUMENTS

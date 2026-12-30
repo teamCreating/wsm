@@ -48,6 +48,32 @@ fn pattern() -> Vec<u8> {
 }
 
 #[test]
+fn synchronous_reply_can_reuse_the_received_header_with_a_null_local_port() {
+    let mut c = Client::default();
+    let mut mem = vm();
+    let inbox = c.allocate(1).unwrap();
+    let reply = c.allocate(1).unwrap();
+    header(&mut mem, 0x8000_1514, inbox, reply, 40002);
+    assert!(mem.write_u32(BUF + 24, 0));
+    assert_eq!(send(&mut c, &mut mem, 28), 0);
+    assert_eq!(recv(&mut c, &mut mem, inbox), 40002);
+    assert_eq!(mem.read_u32(BUF), Some(0x8000_1112));
+    // CA::Render::Server::CmdStreamMsg clears the local name but leaves
+    // its disposition in the copied message header.
+    assert!(mem.write_u32(BUF + 12, 0));
+    assert_eq!(send(&mut c, &mut mem, 28), 0);
+    assert_eq!(recv(&mut c, &mut mem, reply), 40002);
+    assert_eq!(mem.read_u32(BUF), Some(0x8000_1211));
+    assert_eq!(mem.read_u32(BUF + 8), Some(0));
+    assert_eq!(mem.read_u32(BUF + 12), Some(reply));
+    for (local, name) in [(0, reply), (16, 0), (22, 0)] {
+        header(&mut mem, (local << 8) | 20, inbox, name, 1);
+        assert_eq!(send(&mut c, &mut mem, 24), 0x1000_0010);
+    }
+    assert_eq!(c.peek_port(inbox), Ok(None));
+}
+
+#[test]
 fn optional_port_descriptors_have_receive_dispositions() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();

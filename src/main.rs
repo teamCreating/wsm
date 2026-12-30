@@ -76,7 +76,8 @@ fn run_demo() -> Result<(), String> {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn run_guest_cli(args: &[String]) -> Result<i32, String> {
-    let mut phase5 = false;
+    let mut system_services = false;
+    let mut desktop = false;
     let mut runtime_dir: Option<PathBuf> = None;
     let mut cwd = "/".to_string();
     let mut trace_syscalls = false;
@@ -94,7 +95,8 @@ fn run_guest_cli(args: &[String]) -> Result<i32, String> {
                 i += 1;
                 cwd = args.get(i).ok_or("--cwd requires a guest path")?.clone();
             }
-            "--phase5" => phase5 = true,
+            "--system-services" => system_services = true,
+            "--desktop" => desktop = true,
             "--trace-exec" => trace_exec = true,
             "--trace-syscalls" => {
                 trace_syscalls = true;
@@ -112,13 +114,25 @@ fn run_guest_cli(args: &[String]) -> Result<i32, String> {
     }
 
     let runtime_dir = runtime_dir.ok_or("missing required --runtime <dir>")?;
-    let guest_prog = args
-        .get(i)
-        .ok_or("missing <guest_prog> (e.g. /bin/echo)")?
-        .clone();
-    if let Some(status) =
-        wsm::session::launch_worker_with_profile(phase5).map_err(|e| e.to_string())?
-    {
+    let guest_prog = if desktop {
+        if i != args.len() {
+            return Err("--desktop starts /sbin/launchd and takes no guest arguments".into());
+        }
+        if std::env::var_os("WSM_REIMS_DLL").is_none() {
+            return Err("--desktop requires WSM_REIMS_DLL".into());
+        }
+        "/sbin/launchd".to_owned()
+    } else {
+        args.get(i)
+            .ok_or("missing <guest_prog> (e.g. /bin/echo)")?
+            .clone()
+    };
+    let worker = if desktop {
+        wsm::session::launch_desktop(&runtime_dir)
+    } else {
+        wsm::session::launch_worker_with_profile(system_services)
+    };
+    if let Some(status) = worker.map_err(|e| e.to_string())? {
         return Ok(status);
     }
     let guest_args = if i + 1 < args.len() {
@@ -128,7 +142,7 @@ fn run_guest_cli(args: &[String]) -> Result<i32, String> {
     };
     let envp = vec![
         "PATH=/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
-        "HOME=/Users/wsm".to_string(),
+        if desktop { "HOME=/var/root" } else { "HOME=/Users/wsm" }.to_string(),
         "LANG=C".to_string(),
         "TERM=dumb".to_string(),
     ];
@@ -187,7 +201,7 @@ fn main() -> ExitCode {
     }
 
     eprintln!(
-        "Usage:\n  wsm\n  wsm run --runtime <dir> [--phase5] [--cwd <dir>] [--trace-syscalls] <guest_prog> [args...]"
+        "Usage:\n  wsm\n  wsm run --runtime <dir> --desktop\n  wsm run --runtime <dir> [--system-services] [--cwd <dir>] [--trace-exec] [--trace-syscalls] <guest_prog> [args...]"
     );
     ExitCode::FAILURE
 }

@@ -2,6 +2,7 @@
 //! The same kernel serves standalone library users and sessiond workers.
 mod display;
 mod kernel;
+pub(crate) mod disk;
 mod message;
 use crate::runtime::files::FdSnapshot;
 use crate::{session::Connection, shared::SharedMapping, vm::VmSpace};
@@ -209,6 +210,9 @@ pub(crate) enum Request {
     Poll(Vec<Poll>),
     SelfPort(u32),
     IoPort,
+    Disk(disk::Operation),
+    DiskMatch(u32, disk::Match),
+    SetupExit(i32),
     HidGlobals(u32, Option<bool>),
     HidSetMouseLocation(u32, i32, i32),
     HidMap(u32, bool),
@@ -365,6 +369,9 @@ pub(crate) enum Reply {
     TooLarge(u32, Option<u32>),
     FsInterest(String),
     FsRecords(Vec<u8>),
+    DiskData(Vec<u8>),
+    DiskContainer(disk::Container),
+    DiskSpace(disk::SpaceInfo),
     Extracted(u32, u8),
     TerminationEpoch(String),
     ExitStatus(Option<u32>),
@@ -511,6 +518,12 @@ impl Client {
         match Connection::from_env()? {
             Some(c) => Self::connect(c),
             None => Ok(Self::default()),
+        }
+    }
+    pub(crate) fn fork_client(&self) -> Result<Self, String> {
+        match &self.service {
+            Service::Local(kernel, _) => Ok(Self::local(kernel.clone())),
+            Service::Remote(_) => Self::from_env(),
         }
     }
     pub fn connect(mut c: Connection) -> Result<Self, String> {
@@ -690,6 +703,9 @@ impl Client {
     }
     pub fn self_port(&mut self, name: u32) -> Kr<u32> {
         self.value(Request::SelfPort(name))
+    }
+    pub(crate) fn setup_exit(&mut self, status: i32) {
+        let _ = self.call(Request::SetupExit(status));
     }
     pub(crate) fn io_port(&mut self) -> Kr<u32> {
         self.value(Request::IoPort)

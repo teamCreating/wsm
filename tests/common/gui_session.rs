@@ -259,53 +259,96 @@ fn unsupported_domain(code: Option<i32>, stderr: &str) -> bool {
         && stderr.trim() == "Could not print domain: 125: Domain does not support specified action"
 }
 
+fn query(
+    worker: &impl Fn() -> Command,
+    args: &[&str],
+    deadline: Instant,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
+    if Instant::now() >= deadline {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    // A GUI service table can exceed pipe capacity before the child exits.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = worker()
+        .args(["/usr/bin/env", "XBS_DISABLE_LIBINFO=YES"])
+        .args(args)
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(other
+                    .err()
+                    .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
+            }
+        }
+    };
+    let mut text = String::new();
+    if status.success() {
+        stdout.rewind()?;
+        stdout.take(4 << 20).read_to_string(&mut text)?;
+    } else {
+        stderr.rewind()?;
+        stderr.take(8192).read_to_string(&mut text)?;
+    }
+    Ok((status, text))
+}
+
+/// Exercise a previously filtered service with a real firmware client. Run
+/// before login so the client, not an Aqua application, is the first user.
+pub fn check_demand(worker: &impl Fn() -> Command, ipc: &mut Client, deadline: Instant) {
+    const REGISTRAR: &str = "com.apple.audio.AudioComponentRegistrar";
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(180));
+    let system = || {
+        let Response::Printed(text) = print(worker, "system", deadline).unwrap() else {
+            panic!("missing system domain");
+        };
+        let services = launchctl::services(&text);
+        let endpoints = launchctl::endpoints(&text);
+        assert!(!services.contains_key("com.apple.watchdogd"));
+        assert!(!services.contains_key("com.apple.syslogd"));
+        for name in [
+            "com.apple.watchdogd.optin.registration",
+            "com.apple.unblock",
+            "com.apple.system.logger",
+        ] {
+            assert!(!endpoints.contains_key(name), "unexpected endpoint {name}");
+        }
+        (services[REGISTRAR], endpoints[REGISTRAR])
+    };
+    assert_eq!(system(), (None, false), "requires a dormant {REGISTRAR}");
+    let (status, output) = query(
+        worker,
+        &["OS_ACTIVITY_MODE=disable", "/usr/bin/auvaltool", "-a"],
+        deadline,
+    )
+    .unwrap();
+    assert!(status.success(), "auvaltool returned {status}: {output}");
+    assert!(
+        output.lines().any(|line| {
+            line.split_whitespace().take(3).eq(["aufx", "dely", "appl"]) && line.contains("AUDelay")
+        }),
+        "missing built-in Audio Unit in auvaltool output"
+    );
+    let (pid, active) = system();
+    let pid = pid.expect("audio registrar did not start");
+    assert!(active && ipc.process_alive(pid));
+    eprintln!("demand: {REGISTRAR} dormant -> active PID {pid}, auvaltool listed AUDelay");
+}
+
 fn print(
     worker: &impl Fn() -> Command,
     target: &str,
     deadline: Instant,
 ) -> Result<Response, String> {
-    let query = || -> std::io::Result<_> {
-        if Instant::now() >= deadline {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        // A GUI service table can exceed pipe capacity before the child exits.
-        let mut stdout = tempfile::tempfile()?;
-        let mut stderr = tempfile::tempfile()?;
-        let mut child = worker()
-            .args([
-                "/usr/bin/env",
-                "XBS_DISABLE_LIBINFO=YES",
-                "/bin/launchctl",
-                "print",
-                target,
-            ])
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .spawn()?;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
-                other => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(other
-                        .err()
-                        .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
-                }
-            }
-        };
-        let mut text = String::new();
-        if status.success() {
-            stdout.rewind()?;
-            stdout.take(4 << 20).read_to_string(&mut text)?;
-        } else {
-            stderr.rewind()?;
-            stderr.take(8192).read_to_string(&mut text)?;
-        }
-        Ok((status, text))
-    };
-    let (status, text) = match query() {
+    let result = query(worker, &["/bin/launchctl", "print", target], deadline);
+    let (status, text) = match result {
         Ok(pair) => pair,
         Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
             eprintln!("launchctl print {target} timed out during session transition");

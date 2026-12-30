@@ -19,7 +19,7 @@ impl Sampler {
         let dir = PathBuf::from(std::env::var_os("WSM_BOOT_DIAGNOSTICS_DIR")?);
         let path = &process.loaded.canonical_exe_path;
         let name = path.rsplit('/').next()?;
-        if !matches!(name, "analyticsd" | "Finder" | "Calculator" | "coreauthd" | "biometrickitd" | "bluetoothd" | "corebrightnessd" | "airportd" | "wifid" | "appleeventsd" | "opendirectoryd" | "init_featureflags" | "VTDecoderXPCService" | "clocksyncd" | "dirhelper" | "tccd" | "distnoted" | "coreaudiod" | "powerd" | "runningboardd" | "trustd" | "authd" | "securityd" | "secinitd" | "configd" | "notifyd" | "launchd" | "logind" | "WindowServer" | "loginwindow" | "SecurityAgent" | "lsd" | "launchservicesd" | "storagekitd" | "coreservicesd") {
+        if !matches!(name, "Language Chooser" | "Setup Assistant" | "SetupAssistantSpringboard" | "mbsystemadministration" | "diskimagescontroller" | "diskarbitrationd" | "diskimagesiod" | "analyticsd" | "Finder" | "Calculator" | "coreauthd" | "biometrickitd" | "bluetoothd" | "corebrightnessd" | "airportd" | "wifid" | "appleeventsd" | "opendirectoryd" | "init_featureflags" | "VTDecoderXPCService" | "clocksyncd" | "dirhelper" | "tccd" | "distnoted" | "coreaudiod" | "powerd" | "runningboardd" | "trustd" | "authd" | "securityd" | "secinitd" | "configd" | "notifyd" | "launchd" | "logind" | "WindowServer" | "loginwindow" | "SecurityAgent" | "lsd" | "launchservicesd" | "storagekitd" | "coreservicesd") {
             return None;
         }
         let guest_pid = process.ipc.pid();

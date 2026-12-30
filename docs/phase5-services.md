@@ -55,7 +55,7 @@ cargo test --locked --release --no-fail-fast --test phase5_launchctl --test phas
 
 ## 固件作业清单
 
-[完整服务测试](../tests/phase5_services.rs)通过 `Session::start_phase5` 启动 PID 1。命令行对应 `wsm run --runtime .\runtime-out --phase5 --trace-exec /sbin/launchd`，会沿用该运行目录现有的可写卷和服务设置。默认无图形启动仍使用 Phase 4 配置。Phase 5 图形启动与完整服务测试均向 PID 1 展示完整清单，图形模式额外提前启动 [LaunchServices 建库依赖](../src/runtime/boot.rs)。新建 Data 卷不再预置硬件服务禁用项。已有卷的 launchd 设置保持原样。
+[完整服务测试](../tests/phase5_services.rs)通过 `Session::start_phase5` 启动 PID 1。命令行对应未设置 `WSM_REIMS_DLL` 时的 `wsm run --runtime .\runtime-out --phase5 --trace-exec /sbin/launchd`，会沿用该运行目录现有的可写卷和服务设置。默认无图形启动仍使用 Phase 4 配置。Phase 5 无图形完整服务测试保留原始清单。图形启动默认使用[三级服务管理](phase5-login-services.md)，选择 `WSM_GRAPHICS_SERVICES=full` 可展示完整清单并沿用图形模式的[提前启动与重试策略](../src/runtime/boot.rs)。已有卷的 launchd 设置保持原样。
 
 一次完整启动的 `launchctl print system` 快照返回 383 个注册标签，其中 68 个有活动 PID，包括 `configd`（131）、`opendirectoryd`（160）、`notifyd`（183）。进程数会随一次性作业退出和按需服务启动而变化。测试逐项打印路径、标签、上次退出状态、PID 或启动条件，并向会话服务核实活跃 PID。如果作业在核对期间退出，测试重新读取服务表，确认旧 PID 已消失并核对替代进程。固定设置 `KeepAlive=true` 的服务必须运行。设置 `RunAtLoad=true` 的已注册作业必须有 PID 或上次退出状态。
 

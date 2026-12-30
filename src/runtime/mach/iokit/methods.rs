@@ -268,6 +268,72 @@ impl DarwinProcess {
             )
         }
         match (node, selector) {
+            (APFS_CONTAINER, 0) if kind == 0 && count == 0 && n == 0 && cap == 4 => {
+                // APFSVolumeCreate supplies a UUID, optional reserve/quota,
+                // requested slot (-1 for automatic), flags, role and C name.
+                if data.len() != 504
+                    || data[16..32] != [0; 16]
+                    || word(data, 48) != u32::MAX
+                    || word(data, 52) & !4 != 0
+                    || data[496..] != [0; 8]
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let name = std::ffi::CStr::from_bytes_until_nul(&data[56..312])
+                    .map_err(|_| BAD)?
+                    .to_str()
+                    .map_err(|_| BAD)?;
+                let slot = self
+                    .ipc
+                    .create_apfs_volume(crate::ipc::disk::Volume {
+                        uuid: data[..16].try_into().unwrap(),
+                        name: name.to_owned(),
+                    })
+                    .map_err(|e| match e {
+                        16 => 0xe00002d5u32,
+                        28 => 0xe00002dbu32,
+                        _ => BAD,
+                    })?;
+                bytes.extend(slot.to_le_bytes());
+            }
+            (DISK_DEVICE, 0) if kind == 0 && count == 0 && n == 0 && cap == 0 => {
+                if data.len() != 1088
+                    || word(data, 0) != 11
+                    || u64::from_le_bytes(data[16..24].try_into().unwrap())
+                        != u64::from(crate::ipc::disk::CAPACITY)
+                    || !(0..=2).all(|i| self.iokit.disk_queues.contains_key(&(connection, i)))
+                {
+                    return Err(UNSUPPORTED);
+                }
+                self.ipc.publish_disk().map_err(|_| BAD)?;
+            }
+            (DISK_DEVICE, 2)
+                if kind == 0
+                    && count == 1
+                    && n == 1
+                    && cap == 0
+                    && data.is_empty()
+                    && (1..=128).contains(&input[0]) =>
+            {
+                values[0] = input[0].min(2);
+            }
+            (DISK_IMAGES, 0) if kind == 0 && count == 0 && n == 0 && cap == 12 => {
+                if data.len() != 2112
+                    || word(data, 0) != 11
+                    || word(data, 16) != 512
+                    || u64::from_le_bytes(data[8..16].try_into().unwrap())
+                        != u64::from(crate::ipc::disk::CAPACITY / 512)
+                    || !data[64..].starts_with(b"ram://512m\0")
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let unit = self
+                    .ipc
+                    .attach_disk(data[40..56].try_into().unwrap())
+                    .map_err(|e| if e == 16 { 0xe00002d5u32 } else { BAD })?;
+                bytes.extend((0x1_0000_0000u64 + DISK_DEVICE as u64).to_le_bytes());
+                bytes.extend(unit.to_le_bytes());
+            }
             (TIME_SYNC, 0) if kind == 42 && data.is_empty() && cap == 0 => {
                 match input.as_slice() {
                     &[0, pid] if n == 1 => {

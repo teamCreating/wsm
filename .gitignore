@@ -1,4 +1,5 @@
-/target/
+/target/*
+!/target/start.bat
 /firmware/
 /runtime-out/
 /vendor/*

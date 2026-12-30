@@ -31,6 +31,7 @@ fn canonical_pointer(pointer: u64, data: bool) -> u64 {
 }
 
 /// Pointer keys live with the guest address space across CPU recreation.
+#[derive(Clone)]
 pub(crate) struct GuestPointerKeys {
     instructions: [PointerMac; 2],
     data: [PointerMac; 2],
@@ -277,7 +278,7 @@ impl DynarmicCpu {
             // AppKit and SwiftUI can fill 128 MiB several times during login.
             // Dynarmic evicts the entire code cache on overflow. On Windows
             // this reserves address space and commits pages on demand.
-            code_cache_size: if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref()) {
+            code_cache_size: if crate::system_services_enabled() {
                 384 * 1024 * 1024
             } else {
                 64 * 1024 * 1024

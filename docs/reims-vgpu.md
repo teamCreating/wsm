@@ -34,7 +34,7 @@ $env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
 
 ## 真实固件验证
 
-使用本地 26C62 固件、可交互的 Windows 桌面和上文构建的 DLL。探测程序在临时可写卷上建立本地测试账户和安装完成标记，向 launchd 提供完整的 LaunchDaemons 和 LaunchAgents 清单，使用客体 launchctl 启动 WindowServer。固件按原始策略启动 logind，由它请求独立的 loginwindow 控制台实例。图形启动会提前拉起 lsd、coreservicesd、cfprefsd 和 trustd。作业注册和按需启动由[系统服务测试](phase5-services.md)另行核对。
+使用本地 26C62 固件、可交互的 Windows 桌面和上文构建的 DLL。探测程序在临时可写卷上建立本地测试账户和安装完成标记，按[三级服务策略](phase5-login-services.md)向 PID 1 提供作业清单，使用客体 launchctl 启动 WindowServer。固件按原始策略启动 logind，由它请求独立的 loginwindow 控制台实例。图形启动会提前拉起 lsd、coreservicesd、cfprefsd 和 trustd。作业注册和按需启动由[系统服务测试](phase5-services.md)另行核对。
 
 ```powershell
 cargo test --locked --release --test phase5_iokit -- --include-ignored --nocapture --test-threads=1
@@ -61,14 +61,14 @@ try {
 
 ### 60 秒启动验收
 
-图形启动保留完整的 LaunchDaemons 和 LaunchAgents 列表。PID 1 读取作业配置时，WSM 为部分显示、登录和 LaunchServices 依赖设置 `RunAtLoad`，让它们并行初始化。
+图形启动默认选择 `tiered`。设置 `WSM_GRAPHICS_SERVICES=full` 可复测完整的 LaunchDaemons 和 LaunchAgents 列表。PID 1 读取作业配置时，WSM 仅为部分显示、登录和 LaunchServices 核心依赖设置 `RunAtLoad`，让它们并行初始化。
 
 WSM 为已核实本地目录记录的服务账户补齐主目录、缓存和临时目录。26C62 的安装协调服务需要 `/var/db/installcoordinationd`，缺失时会在解析主目录时退出。目录归属依据已安装的账户名、UID 和固定路径确定。
 
-图形配置为[反复异常退出的作业](../src/runtime/boot.rs)设置 `ThrottleInterval` 下限。原有 14 个后台作业为 30 秒，新增 8 个系统作业和 9 个代理为 60 秒，保留固件指定的更长间隔。首次启动条件、KeepAlive、服务端点和固件文件保持原样。该间隔在整次图形会话中有效，服务退出后的恢复可能延后。WindowServer 和 loginwindow 都同步读取偏好，因此当固件未指定间隔时，为 `cfprefsd` 设置 3 秒间隔以便更快恢复。可以运行以下检查，逐项核对本地固件作业和默认壁纸。
+完整图形配置为[反复异常退出的作业](../src/runtime/boot.rs)设置 `ThrottleInterval` 下限。原有 14 个后台作业为 30 秒，新增 8 个系统作业和 9 个代理为 60 秒，保留固件指定的更长间隔。首次启动条件、KeepAlive、服务端点和固件文件保持原样。该间隔在整次图形会话中有效，服务退出后的恢复可能延后。WindowServer 和 loginwindow 都同步读取偏好，因此当固件未指定间隔时，为 `cfprefsd` 设置 3 秒间隔以便更快恢复。可以运行以下检查，逐项核对本地固件作业和默认壁纸。
 
 ```powershell
-cargo test --locked --release --lib -- --ignored graphical_registry_keeps_every_firmware_job_and_endpoint decoded_stock_still_is_local_to_security_agent --test-threads=1 --nocapture
+cargo test --locked --release --lib -- --ignored graphical_registry_keeps_every_firmware_job_and_endpoint tiered_firmware decoded_stock_still_is_local_to_security_agent --test-threads=1 --nocapture
 ```
 
 当 `xpcproxy` 通过 `exec` 切换到目标程序时，WSM 会重建客体页表映射并逐条核对已翻译的指令及其执行权限。发生变化的页会使关联代码块失效。若指令记录不完整或无法保留页表地址，WSM 会创建新的 JIT。
@@ -83,7 +83,7 @@ Mach 消息、端口销毁和信号量操作唤醒对应端口的等待者。调
 
 仅当原厂两个壁纸符号链接都匹配时，SecurityAgent 才使用固件配套的 DefaultAerial.jpg。宿主按虚拟显示器的 1920×1080 尺寸预解码，进程结束时删除临时位图。链接变更、文件缺失或解码失败均沿用原路径。账户、头像、密码框及整个登录界面仍由本次启动的客体生成和合成。
 
-以下测试使用已初始化的 Data 卷和完整固件作业集，从启动宿主会话前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并观察 SecurityAgent 启动后本次会话实际呈现的画面。自动探测要求广域画面持续至少五秒，目视验收用 `WSM_CAPTURE_FRAMES_DIR` 留下的帧确认账户入口或登录控件已出现。目标是第一张可确认的登录界面帧早于 60 秒。流程无需键鼠输入，首次启动和 LaunchServices 首次建库不计入验收。
+以下测试使用已初始化的 Data 卷和当前选定的图形服务配置，从启动宿主会话前开始计时。测试记录 WindowServer 首次呈现和 SecurityAgent 启动时间，并观察 SecurityAgent 启动后本次会话实际呈现的画面。自动探测要求广域画面持续至少五秒，目视验收用 `WSM_CAPTURE_FRAMES_DIR` 留下的帧确认账户入口或登录控件已出现。目标是第一张可确认的登录界面帧早于 60 秒。流程无需键鼠输入，首次启动和 LaunchServices 首次建库不计入验收。
 
 ```powershell
 $env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
@@ -105,7 +105,7 @@ try {
 
 ### 桌面点击延迟
 
-以下测试在 1920×1080 的完整 Phase 5 图形会话中登录，先交替点击苹果菜单和 Finder 菜单，再由登录用户的 launchd 启动固件自带的 Calculator。测试使用一次性 Data 卷，测完直接结束会话。单独设置 `WSM_TEST_AQUA=1` 仍执行原有的注销检查。
+以下测试在 1920×1080 的 Phase 5 图形会话中登录，先交替点击苹果菜单和 Finder 菜单，再由登录用户的 launchd 启动固件自带的 Calculator。测试使用一次性 Data 卷，测完直接结束会话。单独设置 `WSM_TEST_AQUA=1` 仍执行原有的注销检查。
 
 延迟测试针对 26C62 的默认桌面和计算器布局。测试等待壁纸加载，遇到临时账户的缺失钥匙串提示时点击取消。菜单展开后检查下拉文字，点击菜单外的空白处关闭，并核对画面是否恢复。计算器启动后，测试在同一登录会话中连续两帧确认运算键位置，依次点击 1 到 7。第一键用于激活和预热，之后每次都检查显示区的数字位数，忽略千位分隔符。测试不需要另行提供坐标文件。
 

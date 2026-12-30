@@ -1,10 +1,12 @@
 # Phase 5 图形登录实测与精简服务集三级策略
 
-2026-12-29 · Windows x64 · Ryzen 5 5600 · 16 GiB 内存 · macOS 27.3（26C62）· 1920×1080 · WSM `2d953db` 加临时诊断
+Windows x64 · Ryzen 5 5600 · 16 GiB 内存 · macOS 27.3（26C62）· 1920×1080
 
-**下一阶段以精简服务集为桌面开发基线，借鉴 iDroid 的三级策略。核心服务正常启动，普通服务按需启动，无法兼容的服务彻底禁用。** 停止以完整服务集为目标的图形登录调优。保留[完整服务清单验收记录](phase5-services.md)和本次对照数据，供排查兼容性问题时查阅。
+**Phase 5 图形启动默认采用[三级服务管理](#三级服务管理)。** 26C62 上沿用精简集的 69 项核心作业，另有 19 项作业只保留按需启动能力。相对旧精简集新增 15 项作业、23 个分域计数的 Mach 端点声明。原始固件和[无图形完整服务验收](phase5-services.md)保持不变。
 
-两组登录测试均通过。提交密码后，完整集用 **413.95 秒**通过桌面就绪检查，精简集用 **95.84 秒**，相差约 **5 分 18 秒**。完整集在登录早期出现约 82 秒的日志锁等待，进入 Aqua 后又经历了长时间的内存紧张和桌面加载。此前精简集的 AppKit 按钮和菜单栏交互已达到当前使用要求，下一步要让更多应用能按需找到依赖，同时控制开机时启动的进程数。
+## 原始完整集与精简集对照
+
+2026-12-29 在 WSM `2d953db` 加临时诊断的版本上，两组登录测试均通过。提交密码后，完整集用 **413.95 秒**通过桌面就绪检查，精简集用 **95.84 秒**，相差约 **5 分 18 秒**。完整集在登录早期出现约 82 秒的日志锁等待，进入 Aqua 后又经历了长时间的内存紧张和桌面加载。这些历史数据未包含三级配置。
 
 ## 登录时间花在哪里
 
@@ -43,25 +45,87 @@
 
 **39.17 GiB 是私有提交量。** 物理驻留需另看工作集，私有工作集不包含共享页，直接相加各进程总工作集又会重复计算共享页。完整集第 233 秒开始的一次地址空间扫描覆盖 280 个进程，其中 11 个各有一块已提交的 1 GiB 私有区域，与[每进程 vGPU BAR2 的分配方式](phase5-menu-latency.md#gpu-的-1-gib-bar2)一致。扫描没有逐块追踪分配来源，无法据此认定有 11 GiB 物理内存被 GPU 占用或存在泄漏。
 
-## 下一阶段的三级服务策略
+## 三级服务管理
 
-[iDroid 的服务清单](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tools/fwprep/macos.go#L534-L566)和[作业处理逻辑](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tools/fwprep/macos.go#L983-L1051)保留了普通服务的 Mach 端点。这样，应用首次请求依赖时，`launchd` 仍能启动对应进程。WSM 当前的 [`MinimalGraphics`](../src/runtime/boot.rs) 使用白名单，名单外作业连同按需入口一起被过滤。下面是计划采用的策略，具体归类以 WSM 上的调用与回复记录为准。
+启用 Phase 5 且设置了 `WSM_REIMS_DLL` 时，[引导代码](../src/runtime/boot.rs)只对 PID 1 的 `/sbin/launchd` 应用图形策略。合并注册表 `/System/Library/xpc/launchd.plist` 的 `LaunchDaemons` 字典同时包含系统作业和会话代理。加载缓存、枚举作业目录和单独打开 plist 时都按目录和文件名判断，保留实际 `Label`。改写只发生在临时文件中。
 
-| 层级 | `launchd` 应看到的配置 | 首批核对对象与通过条件 |
-|---|---|---|
-| **核心服务正常启动** | 保留固件启动条件、会话域与必要的保活策略。仅对已验证的同步依赖保留提前启动。 | 优先覆盖 WindowServer、输入、认证、loginwindow、Dock、Finder 和菜单栏。分别验证登录界面、Aqua 和注销，避免把 Aqua 作业提前到登录前运行。 |
-| **普通服务按需启动** | 保留作业定义、`MachServices` 和必要的请求入口。移除 `RunAtLoad`、`KeepAlive` 及无关的 `LaunchEvents` 和定时触发。 | 以已由 Mach 请求唤起的 `WallpaperAgent`、用户域 `lsd` 为例，核对请求前无 PID、请求后启动、调用方收到有效回复。没有可用唤起入口的作业须先查明依赖。 |
-| **无法兼容的服务彻底禁用** | 在该图形配置中同时排除作业、端点与后备加载入口，禁止通过请求或保活反复拉起。 | 先复核 `watchdogd` 等反复失败的作业。确认当前环境无法支持、调用方能处理服务缺失后再禁用，验证无残留注册、重启循环或调用方挂起。 |
+| `WSM_GRAPHICS_SERVICES` | 图形引导行为 |
+|---|---|
+| `tiered`（默认） | 沿用精简集的桌面启动条件，按下表恢复应用依赖。 |
+| `minimal` | 对照用的原精简集，保留这组作业原来的启动条件。 |
+| `full` | 保留固件清单和图形模式原有的提前启动与重试退避。 |
 
-### 实施和验收顺序
+未指定服务配置时，兼容旧的 `WSM_GRAPHICS_PROBE=1`（精简）和 `=0`（完整）。[共享 IPC 邮箱](../src/session.rs)由 `WSM_GRAPHICS_MAILBOX` 独立控制，图形模式默认开启，设为 `0` 可关闭。比较服务策略时固定同一个邮箱设置。复现旧完整集对照需同时指定 `full` 和 `0`。
 
-1. **固定精简基线。** 将服务选择和共享 IPC 邮箱开关分开，保留现有精简配置作为对照。记录固件版本、会话域、plist 路径、实际 `Label`、端点、调用方及归类理由。文件名与标签可能不同，例如 `com.apple.Dock.plist` 对应 `com.apple.Dock.agent`。
-2. **统一作业视图。** 仅对 PID 1 的 `/sbin/launchd` 应用策略。让 `launchd.plist` 缓存、`LaunchDaemons` 和 `LaunchAgents` 目录扫描、单独打开的 plist 使用同一套判定。原始固件保持不变。检查现有 `eager_graphics_job`，防止它给按需作业重新加上 `RunAtLoad`。
-3. **按应用补回依赖。** 从现有精简集出发，逐批恢复普通服务的注册。先验证一次真实请求与回复，再扩大范围。日志服务优先单独验证，iDroid 将 `syslogd` 列为核心，WSM 仍需复核上述登录等待。仅凭一次超时或退出记录不足以决定禁用。
-4. **复测用户能感知的结果。** 固定固件、缓存、IPC 配置和宿主负载，重复测量登录、菜单栏、壁纸、进程峰值、私有提交量和可用物理内存。再验证苹果菜单与 Finder 菜单开合、[AppKit 按钮 100 次切换](appkit-probe.md)、应用首次启动和注销。以现有精简集作为回归对照。
+- **核心**保留固件会话限制、启动条件和保活。仅系统域已知同步依赖可以通过 `eager_graphics_job` 提前启动。Dock、Finder 和菜单栏仍由相应会话加载。
+- **按需**保留程序、参数、`MachServices` 字典及其端点选项、会话限制、禁用条件和节流设置。去掉 `RunAtLoad`、`KeepAlive`、旧式 `OnDemand` 覆盖、定时器、挂载和路径触发。首批只依赖 Mach 请求，移除 `LaunchEvents` 和 `PublishesEvents`。系统 `lsd` 继续发布 LSObserver，用户 `lsd` 不再尝试重复注册。按需作业不会经过提前启动逻辑。
+- **禁用**的作业不进入缓存或目录列表，单独打开返回 `ENOENT`。例如 `watchdogd` 在完整集多次非零退出，[WSM 的 IOKit 服务表](../src/runtime/mach/iokit.rs)缺少该作业声明的 `IOWatchdog`。图形精简与三级配置均不注册其两个端点。待核对的作业也暂时保持不可见，包括涉及登录日志等待的 `syslogd`，可用完整配置单独复核。
 
-## 测量范围与证据
+### 26C62 首批依赖
 
-- 两组串行各跑一次 `window_server_desktop`，使用相同的图形缓存初始副本和 LaunchServices 缓存来源。先跑 `FullGraphics`（`WSM_GRAPHICS_PROBE=0`），再跑 `MinimalGraphics`（`WSM_GRAPHICS_PROBE=1`）。两组起始可用内存不同，运行时长也不同。精简开关还会为部分图形进程启用[共享 IPC 邮箱](../src/session.rs#L210-L238)。本轮反映两种配置的整体差异，无法单独量化服务裁剪的贡献。
+路径以 `/System/Library/` 为根。表中 D 和 A 分别表示 `LaunchDaemons` 和 `LaunchAgents`，文件名省略 `.plist`，服务名省略 `com.apple.`。列出的是代表性端点，固件测试会输出完整声明。
+
+| 域与文件 | 实际 Label | 代表性端点 | 依据 |
+|---|---|---|---|
+| system · D/lsd | lsd | lsd.mapdb | 系统建库同步依赖，保留提前启动 |
+| user/501 · A/lsd | lsd | lsd.mapdb、lsd.open | Background 会话，记录到用户请求和回复 |
+| gui/501 · A/Dock | Dock.agent | dock.server | 保留桌面原有保活及端点选项 |
+| gui/501 · A/wallpaper | wallpaper.agent | wallpaper、wallpaper.public | WindowManager 请求后启动，按桌面画面验收 |
+| gui/501 · A/pboard、A/pbs | 同文件名 | pasteboard.1、pbs.fetch_services | 剪贴板与服务菜单，保留原有 Mach 入口 |
+| system · D/audio.AudioComponentRegistrar.daemon | audio.AudioComponentRegistrar | audio.AudioComponentRegistrar | `auvaltool -a` 首次请求后列出内置组件 |
+| system · D/FileCoordination | FileCoordination | FileCoordination、ProgressReporting | Finder、Dock 收到回复，保留 `HostSpecialPort` 选项 |
+| gui/501 · A/quicklook.ThumbnailsAgent | quicklook.ThumbnailsAgent | quicklook.ThumbnailsAgent | Finder 收到回复，移除定时清理和垃圾篓事件 |
+| gui/501 · A/FontWorker | FontWorker | FontWorker、FontWorker.ATS | `fontd` 收到回复，保留 Aqua 和 CryptexContainer 限制 |
+| system · D/watchdogd | watchdogd | watchdogd.optin.registration、unblock | 核对作业和两个端点均未注册 |
+| system · D/syslogd | syslogd | system.logger | 单独保留为待复核项 |
+
+其余新增入口覆盖 Quick Look、字体校验、拼写、用户音频组件、ColorSync、帮助和打印。它们通过固件声明检查，尚未逐个验证应用功能。新增一批前，按[参考清单](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tools/fwprep/macos.go#L534-L566)和[作业处理逻辑](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tools/fwprep/macos.go#L983-L1051)核对实际调用方、域、唤起入口和回复。若只靠事件启动或所有端点都需进程先报到，应先查明依赖。即使移除自启动条件，登录期间的真实请求也会产生工作进程。
+
+### 三级配置实测
+
+在 `8a1045a` 加本次修改的版本上，固件测试从 923 个缓存条目中保留 88 项，逐一核对了目录扫描与直接打开的结果。69 项核心作业与精简配置逐字段相同。19 项按需作业的 42 个 Mach 端点声明全部保留，包含跨域同名项。首次诊断还按收发进程和回复端口配对，确认上表的文件协调、字体、缩略图等服务有回复。端口配对只能证明消息往返，无法单独验证返回内容。
+
+单独运行 `WSM_TEST_DEMAND=1` 的 Aqua 测试时，系统音频组件注册服务从无 PID、端点 `D` 转为 PID 180、端点 `A`，客户端列出了 `AUDelay`。密码提交后 50.42 秒通过苹果菜单与 Finder 菜单的开合检查。注销后原 `gui/501` 域已移除，返回的登录界面可以输入并清空文字。该检查不等待桌面壁纸，耗时与下方 AppKit 测试分开计算。
+
+下表各轮使用同一份图形缓存初始副本、LaunchServices 数据库来源和 AppKit 探针，开启共享邮箱，关闭请求跟踪和登录前音频检查。按三级第一轮、精简、三级第二轮的顺序串行测量，期间另跑了功能测试。每轮均首次启动探针并通过 100 次按钮文字切换。时间从提交密码起算，峰值取启动到桌面就绪期间每约半秒的采样。
+
+| 指标 | 精简 | 三级第一轮 | 三级第二轮 |
+|---|---:|---:|---:|
+| 首次检测到菜单栏文字（秒） | 39.59 | 38.22 | 39.36 |
+| 壁纸采样点恢复亮度（秒） | 95.16 | 215.77 | 96.85 |
+| 桌面就绪（秒） | 96.48 | 216.60 | 98.33 |
+| 工作进程数（提交密码 → 峰值，含会话服务） | 57 → 93 | 56 → 97 | 57 → 96 |
+| 私有提交量峰值（GiB） | 20.40 | 20.65 | 20.64 |
+| 宿主可用物理内存（启动前 → 就绪，GiB） | 5.65 → 0.24 | 5.66 → 1.99 | 5.76 → 0.26 |
+| AppKit P50 / P95（毫秒） | 75.2 / 96.7 | 73.2 / 92.9 | 74.0 / 122.6 |
+| AppKit P99 / 最大值（毫秒） | 158.2 / 266.0 | 116.6 / 181.8 | 130.8 / 144.1 |
+
+三级配置中，缩略图、字体工作进程和文件协调服务各由 Mach 请求唤起一次。**进程峰值增加 3–4 个，按钮中位数相近，P95 有波动。** 三级第一轮的图片扩展在第 87.94 秒启动，壁纸又等了约 128 秒才出现。第二轮未复现这段等待，现有数据无法确定原因或保证每次登录都在 100 秒内完成。
+
+原始记录在本机 `%TEMP%\wsm-tiered-8a1045a` 的 `lean2`、`tiered`、`tiered2` 及 `menu` 目录。另一次早期精简对照因菜单栏未稳定而中止，未计入上表。带临时消息跟踪且额外开放壁纸导出服务的试验也未纳入对照。两种配置均在探针完成后、会话退出期间记录到客体子进程异常，未验证长期稳定性。
+
+### 复测
+
+在仓库根目录用准备好的 26C62 运行目录执行。第一条命令读取固件并核对三种加载路径。图形测试使用一次性 Data 卷，在登录前用 `launchctl print system` 检查服务未运行、端点为 `D`，执行 `auvaltool -a` 并核对 `AUDelay`，随后要求 PID 存活且端点为 `A`。它还检查禁用作业和端点，再继续登录、菜单与注销测试。
+
+```powershell
+cargo test --locked --release --lib tiered_firmware -- --ignored --nocapture
+$env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
+$env:WSM_GRAPHICS_SERVICES = 'tiered'
+$env:WSM_GRAPHICS_MAILBOX = '1'
+$env:WSM_TEST_AQUA = '1'
+$env:WSM_TEST_DEMAND = '1'
+try {
+    cargo test --locked --release --test phase5_graphics window_server_desktop -- --ignored --nocapture --test-threads=1
+} finally {
+    Remove-Item Env:WSM_TEST_DEMAND, Env:WSM_TEST_AQUA, Env:WSM_GRAPHICS_SERVICES, Env:WSM_GRAPHICS_MAILBOX, Env:WSM_REIMS_DLL
+}
+```
+
+比较性能时清除 `WSM_TEST_DEMAND`，避免登录前的客户端改变进程数。分别使用 `minimal` 和 `tiered` 运行[同一份 AppKit 探针](appkit-probe.md)，固定固件、缓存初始副本和邮箱开关。记录密码提交到桌面就绪的耗时、进程数、私有提交量、可用物理内存以及 100 次按钮切换的分位数。
+
+## 原始对照的测量范围与证据
+
+- 两组串行各跑一次 `window_server_desktop`，使用相同的图形缓存初始副本和 LaunchServices 缓存来源。先跑 `FullGraphics`（`WSM_GRAPHICS_PROBE=0`），再跑 `MinimalGraphics`（`WSM_GRAPHICS_PROBE=1`）。两组起始可用内存不同，运行时长也不同。当时的精简开关还会为部分图形进程启用[共享 IPC 邮箱](../src/session.rs#L210-L238)。本轮反映两种配置的整体差异，无法单独量化服务裁剪的贡献。
 - 本地诊断位于 `%TEMP%\wsm-login-2d953db\` 下的 `full` 和 `lean` 子目录。时间线来自 `run.log`，内存来自 `usage.csv` 与 `full\map.tsv`，调用栈来自 `diag\`。临时诊断在桌面就绪后退出，本轮未测点击、注销或长期稳定性。
 - 较早的独立按钮测试中，`target/appkit-52514369766/run2.log` 的完整集 P50/P95 为 183.5/310.2 ms，`lean-mail.log` 的精简集为 64.9/82.8 ms，各有 100 个有效样本。另一次 `lean-relative.log` 在 99 个样本后超时，未计入分位数。不同实验版本的结果仅作背景，[菜单延迟记录](phase5-menu-latency.md)也有独立的测量条件。

@@ -2,7 +2,7 @@
 //! the core daemons. Each additional service needs a separate host worker.
 //! Keep the registry and the fallback directory scan consistent, without
 //! modifying the prepared firmware or the view seen by client processes.
-use super::{EINVAL, GuestDirEntry, files::errno};
+use super::{EINVAL, ENOENT, GuestDirEntry, files::errno};
 use crate::vfs::{GuestVfs, user_folder};
 use plist::Value;
 use std::fs::{self, File};
@@ -24,8 +24,8 @@ const LAUNCH_SERVICES: &[&str] = &[
     "com.apple.distnoted.xpc.daemon",
 ];
 
-// Use plist basenames in both launchd views, since e.g. the Dock's
-// Label is com.apple.Dock.agent.
+// The original minimal profile is the control group. Match plist basenames
+// within a domain, never Label (Dock's Label is com.apple.Dock.agent).
 const GRAPHICS_DAEMONS: &[&str] = &[
     "com.apple.WindowServer",
     "com.apple.hidd",
@@ -73,19 +73,16 @@ const GRAPHICS_AGENTS: &[&str] = &[
     "com.apple.imklaunchagent",
     "com.apple.distnoted.xpc.agent",
     "com.apple.cfprefsd.xpc.agent",
-    "com.apple.lsd",
     "com.apple.pluginkit.pkd",
     "com.apple.secinitd",
     "com.apple.secd",
     "com.apple.trustd.agent",
     "com.apple.containermanagerd",
     "com.apple.CoreAuthentication.agent",
-    "com.apple.pboard",
     "com.apple.WindowManager",
     "com.apple.SystemUIServer",
     "com.apple.Dock",
     "com.apple.Finder",
-    "com.apple.wallpaper",
     "com.apple.security.agent",
     "com.apple.LocalAuthentication.UIAgent",
     "com.apple.controlcenter",
@@ -93,31 +90,106 @@ const GRAPHICS_AGENTS: &[&str] = &[
     "com.apple.talagent",
     "com.apple.coreservices.sharedfilelistd",
     "com.apple.coreservices.uiagent",
-    "com.apple.pbs",
     "com.apple.uikitsystemapp",
     "com.apple.iconservices.iconservicesagent",
 ];
 
-fn graphics_plist(dir: &str, file: &str) -> bool {
-    let Some(name) = file.strip_suffix(".plist") else {
-        return false;
-    };
-    match dir.rsplit('/').next() {
-        Some("LaunchDaemons") => {
-            CORE.contains(&name)
-                || LAUNCH_SERVICES.contains(&name)
-                || GRAPHICS_DAEMONS.contains(&name)
+const DAEMONS: &str = "/System/Library/LaunchDaemons";
+const AGENTS: &str = "/System/Library/LaunchAgents";
+
+// These agents were already visible in MinimalGraphics. Only the system
+// lsd is an eager dependency. The user lsd and wallpaper launch via Mach.
+const MINIMAL_DEMAND_AGENTS: &[&str] = &[
+    LSD,
+    "com.apple.wallpaper",
+    "com.apple.pboard",
+    "com.apple.pbs",
+];
+
+// Admit additional app dependencies in batches. Even a Mach-only job
+// can have clients during login. See docs/phase5-login-services.md.
+const DEMAND_DAEMONS: &[&str] = &[
+    "com.apple.bsd.dirhelper",
+    "com.apple.xpc.roleaccountd",
+    "com.apple.diskimagesiod.ram",
+    "com.apple.mbsystemadministration",
+    "com.apple.mbusertrampoline",
+    "com.apple.FileCoordination",
+    "com.apple.audio.AudioComponentRegistrar.daemon",
+    "com.apple.printtool.daemon",
+];
+const DEMAND_AGENTS: &[&str] = &[
+    "com.apple.mbbackgrounduseragent",
+    "com.apple.mbfloagent",
+    "com.apple.mbuseragent",
+    "com.apple.FontRegistryUIAgent",
+    "com.apple.FontValidator",
+    "com.apple.FontWorker",
+    "com.apple.applespell",
+    "com.apple.audio.AudioComponentRegistrar",
+    "com.apple.colorsync.useragent",
+    "com.apple.helpd",
+    "com.apple.printtool.agent",
+    "com.apple.printuitool.agent",
+    "com.apple.quicklook",
+    "com.apple.quicklook.ThumbnailsAgent",
+    "com.apple.quicklook.ui.helper",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphicsJob {
+    Core,
+    OnDemand,
+    Disabled,
+}
+
+impl GraphicsJob {
+    fn configure(self, path: &str, job: &mut plist::Dictionary) -> bool {
+        match self {
+            Self::Core => configure_graphics_job(path, job),
+            Self::OnDemand => {
+                // Keep the Mach dictionary (including endpoint options),
+                // session limits and firmware disable conditions intact.
+                // Never pass through the eager graphics scheduler.
+                for key in [
+                    "RunAtLoad",
+                    "KeepAlive",
+                    "OnDemand",
+                    "LaunchEvents",
+                    "PublishesEvents",
+                    "StartInterval",
+                    "StartCalendarInterval",
+                    "StartOnMount",
+                    "WatchPaths",
+                    "QueueDirectories",
+                ] {
+                    job.remove(key);
+                }
+            }
+            Self::Disabled => return false,
         }
-        Some("LaunchAgents") => GRAPHICS_AGENTS.contains(&name),
-        _ => false,
+        true
     }
 }
 
 pub(super) fn prepare_data(vfs: &GuestVfs) -> io::Result<()> {
     seed_directory(vfs)?;
-    if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref()) {
-        make_dir(vfs, "/Users/wsm")?;
-        make_dir(vfs, "/private/var/tmp")?;
+    if crate::system_services_enabled() {
+        for path in [
+            "/Users",
+            "/private/var/log",
+            "/private/var/run",
+            "/private/var/tmp",
+            "/private/tmp",
+            "/private/var/root/Library/Caches",
+        ] {
+            make_dir(vfs, path)?;
+        }
+        if std::env::var_os("WSM_REIMS_DLL").is_some()
+            && !vfs.data_dir.join("private/var/db/.AppleSetupDone").try_exists()?
+        {
+            prepare_user(vfs, 248)?;
+        }
         // cfprefsd atomically replaces plists through root's T/TemporaryItems.
         prepare_user(vfs, 0)?;
     }
@@ -150,10 +222,15 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
             // private/<UUID> directory and all trust data to the guest.
             make_dir(vfs, "/private/var/protected/trustd/private")?;
         }
-        501.. => {
+        248 | 501.. => {
             // loginwindow and Setup Assistant expect the standard per-user
             // Library roots to exist before they hand off to Aqua. Windows
             // Data volumes do not carry the macOS home skeleton by default.
+            let home = if uid == 248 {
+                "/private/var/setup"
+            } else {
+                &user.home
+            };
             for kind in [
                 "Application Support",
                 "Autosave Information",
@@ -163,7 +240,7 @@ pub(super) fn prepare_user(vfs: &GuestVfs, uid: u32) -> io::Result<Option<String
                 "Preferences",
                 "Saved Application State",
             ] {
-                make_dir(vfs, &format!("{}/Library/{kind}", user.home))?;
+                make_dir(vfs, &format!("{home}/Library/{kind}"))?;
             }
         }
         // installed_user matched an exact fixed service home. The extracted
@@ -243,6 +320,7 @@ pub(super) enum Profile {
     Core,
     LaunchServicesProbe,
     MinimalGraphics,
+    TieredGraphics,
     FullGraphics,
     Unfiltered,
 }
@@ -254,20 +332,29 @@ impl Profile {
         }
         let enabled = |name| std::env::var_os(name).as_deref() == Some("1".as_ref());
         Self::select(
-            enabled("WSM_PHASE5"),
+            crate::system_services_enabled(),
             std::env::var_os("WSM_REIMS_DLL").is_some(),
             enabled("WSM_LAUNCHSERVICES_PROBE"),
-            enabled("WSM_GRAPHICS_PROBE"),
+            std::env::var("WSM_GRAPHICS_SERVICES").ok().as_deref(),
+            std::env::var("WSM_GRAPHICS_PROBE").ok().as_deref(),
         )
     }
 
-    fn select(full: bool, graphics: bool, launch_services: bool, minimal: bool) -> Self {
+    fn select(
+        full: bool,
+        graphics: bool,
+        launch_services: bool,
+        services: Option<&str>,
+        legacy_probe: Option<&str>,
+    ) -> Self {
         if !full {
             Self::Core
-        } else if graphics && minimal {
-            Self::MinimalGraphics
         } else if graphics {
-            Self::FullGraphics
+            match (services, legacy_probe) {
+                (Some("minimal"), _) | (None, Some("1")) => Self::MinimalGraphics,
+                (Some("full"), _) | (None, Some("0")) => Self::FullGraphics,
+                _ => Self::TieredGraphics,
+            }
         } else if launch_services {
             Self::LaunchServicesProbe
         } else {
@@ -275,12 +362,53 @@ impl Profile {
         }
     }
 
+    fn graphics_job(self, dir: &str, file: &str) -> GraphicsJob {
+        use GraphicsJob::*;
+        let Some(name) = file.strip_suffix(".plist") else {
+            return Disabled;
+        };
+        let tiered = self == Self::TieredGraphics;
+        match dir {
+            // No IOWatchdog provider in WSM. Never expose its registration
+            // ports or let the fallback scan restart it on unsuccessful exit.
+            DAEMONS if name == "com.apple.watchdogd" => Disabled,
+            DAEMONS
+                if CORE.contains(&name)
+                    || LAUNCH_SERVICES.contains(&name)
+                    || GRAPHICS_DAEMONS.contains(&name) =>
+            {
+                Core
+            }
+            AGENTS if GRAPHICS_AGENTS.contains(&name) => Core,
+            AGENTS if MINIMAL_DEMAND_AGENTS.contains(&name) => {
+                if tiered {
+                    OnDemand
+                } else {
+                    Core
+                }
+            }
+            DAEMONS if tiered && DEMAND_DAEMONS.contains(&name) => OnDemand,
+            AGENTS if tiered && DEMAND_AGENTS.contains(&name) => OnDemand,
+            // Unreviewed jobs (in particular syslogd) stay outside this
+            // profile until the impact of their login-time clients is known.
+            _ => Disabled,
+        }
+    }
+
+    fn filters_graphics_dir(self, path: &str) -> bool {
+        matches!(self, Self::MinimalGraphics | Self::TieredGraphics)
+            && matches!(
+                path.rsplit('/').next(),
+                Some("LaunchAgents" | "LaunchDaemons" | "LaunchAngels")
+            )
+    }
+
     pub(super) fn filter_directory(self, path: &str, entries: &mut Vec<GuestDirEntry>) {
-        if self == Self::MinimalGraphics
-            && (path.ends_with("/LaunchAgents") || path.ends_with("/LaunchDaemons"))
-        {
-            entries
-                .retain(|e| matches!(e.name.as_str(), "." | "..") || graphics_plist(path, &e.name));
+        if self.filters_graphics_dir(path) {
+            entries.retain(|e| {
+                matches!(e.name.as_str(), "." | "..")
+                    || self.graphics_job(path, &e.name) != GraphicsJob::Disabled
+            });
         } else if !matches!(self, Self::Unfiltered | Self::FullGraphics)
             && path.ends_with("/LaunchDaemons")
         {
@@ -298,15 +426,32 @@ impl Profile {
             || (self == Self::LaunchServicesProbe && LAUNCH_SERVICES.contains(&label))
     }
 
+    // None means this is not a managed job file. In particular, a plist
+    // supplied by an application outside the launch directories is untouched.
+    fn direct_job(self, path: &str) -> Option<GraphicsJob> {
+        let (dir, name) = path.rsplit_once('/')?;
+        if self.filters_graphics_dir(dir) && name.ends_with(".plist") {
+            Some(self.graphics_job(dir, name))
+        } else if self == Self::FullGraphics {
+            Some(GraphicsJob::Core)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn open(self, path: &str, file: File, size: &mut u64) -> Result<File, i32> {
-        let graphical = matches!(self, Self::FullGraphics | Self::MinimalGraphics);
-        if self == Self::Unfiltered
-            || (path != REGISTRY
-                && !(self == Self::Core && path == NOTIFYD_PLIST)
-                && !(graphical
-                    && (eager_graphics_job(path) || graphics_retry_backoff(path).is_some())))
-        {
+        if self == Self::Unfiltered {
             return Ok(file);
+        }
+        let direct = self.direct_job(path);
+        if path != REGISTRY && !(self == Self::Core && path == NOTIFYD_PLIST) {
+            match direct {
+                Some(GraphicsJob::Disabled) => return Err(ENOENT),
+                Some(GraphicsJob::OnDemand) => {}
+                Some(GraphicsJob::Core)
+                    if eager_graphics_job(path) || graphics_retry_backoff(path).is_some() => {}
+                _ => return Ok(file),
+            }
         }
         // The binary registry has thousands of offset-based objects. Seek
         // through the bytes in memory instead of issuing a file I/O per field.
@@ -320,26 +465,28 @@ impl Profile {
                 .and_then(Value::as_dictionary_mut)
                 .ok_or(EINVAL)?;
             jobs.retain(|path, job| match self {
-                Self::MinimalGraphics => path
-                    .rsplit_once('/')
-                    .is_some_and(|(dir, file)| graphics_plist(dir, file)),
+                Self::MinimalGraphics | Self::TieredGraphics => {
+                    self.direct_job(path).is_some_and(|policy| {
+                        job.as_dictionary_mut()
+                            .is_some_and(|job| policy.configure(path, job))
+                    })
+                }
                 Self::Core => job.as_dictionary_mut().is_some_and(core_job),
                 Self::LaunchServicesProbe => job
                     .as_dictionary()
                     .and_then(|dict| dict.get("Label"))
                     .and_then(Value::as_string)
                     .is_some_and(|label| self.include(label)),
-                Self::Unfiltered | Self::FullGraphics => true,
-            });
-            if graphical {
-                for (path, job) in jobs.iter_mut() {
+                Self::FullGraphics => {
                     if let Some(job) = job.as_dictionary_mut() {
                         configure_graphics_job(path, job);
                     }
+                    true
                 }
-            }
-        } else if graphical {
-            configure_graphics_job(path, root);
+                Self::Unfiltered => unreachable!(),
+            });
+        } else if let Some(direct) = direct {
+            direct.configure(path, root);
         } else if !core_job(root) {
             return Err(EINVAL);
         }
@@ -573,6 +720,12 @@ mod tests {
             "200",
             "FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000C8",
         );
+        write(
+            "_mbsetupuser",
+            "/var/setup",
+            "248",
+            "FFFFEEEE-DDDD-CCCC-BBBB-AAAA000000F8",
+        );
         let services = [
             (
                 205,
@@ -639,6 +792,13 @@ mod tests {
             "EDE86E60-533F-42D7-BFBC-568B89038A9B",
         );
         let folders = vfs.data_dir.join("private/var/folders");
+        assert_eq!(prepare_user(&vfs, 248).unwrap().as_deref(), Some("/var/setup"));
+        for path in ["/var/setup", "/var/setup/Library/Preferences", "/var/setup/Library/Containers"] {
+            let dir = vfs.stat("/", path, true).unwrap();
+            assert_eq!((dir.uid, dir.gid), (248, 248));
+        }
+        assert!(!vfs.data_dir.join("private/var/db/.AppleSetupDone").exists());
+        assert!(!vfs.data_dir.join("Users").exists());
         prepare_user(&vfs, 0).unwrap();
         assert!(
             vfs.data_dir
@@ -748,15 +908,18 @@ mod tests {
     }
 
     fn view(path: &str, source: &Value) -> Value {
+        profile_view(Profile::Core, path, source).unwrap()
+    }
+
+    fn profile_view(profile: Profile, path: &str, source: &Value) -> Result<Value, i32> {
         let original = tempfile::NamedTempFile::new().unwrap();
         source.to_file_binary(original.path()).unwrap();
-        let mut size = 0;
-        let file = Profile::Core
-            .open(path, original.reopen().unwrap(), &mut size)
-            .unwrap();
-        assert_eq!(file.metadata().unwrap().len(), size);
+        let mut size = original.as_file().metadata().unwrap().len();
+        let file = profile.open(path, original.reopen().unwrap(), &mut size);
         assert_eq!(Value::from_file(original.path()).unwrap(), *source);
-        Value::from_reader(file).unwrap()
+        let file = file?;
+        assert_eq!(file.metadata().unwrap().len(), size);
+        Ok(Value::from_reader(file).unwrap())
     }
 
     #[test]
@@ -853,26 +1016,151 @@ mod tests {
     #[test]
     fn only_the_init_image_gets_the_boot_profile() {
         for ls in [false, true] {
-            assert_eq!(Profile::select(false, false, ls, false), Profile::Core);
-            assert_eq!(Profile::select(false, true, ls, false), Profile::Core);
-            assert_eq!(
-                Profile::select(true, true, ls, false),
-                Profile::FullGraphics
-            );
+            for (services, legacy, expected) in [
+                (None, None, Profile::TieredGraphics),
+                (None, Some("1"), Profile::MinimalGraphics),
+                (None, Some("0"), Profile::FullGraphics),
+                (Some("tiered"), Some("1"), Profile::TieredGraphics),
+                (Some("minimal"), Some("0"), Profile::MinimalGraphics),
+                (Some("full"), Some("1"), Profile::FullGraphics),
+            ] {
+                assert_eq!(
+                    Profile::select(false, false, ls, services, legacy),
+                    Profile::Core
+                );
+                assert_eq!(
+                    Profile::select(false, true, ls, services, legacy),
+                    Profile::Core
+                );
+                assert_eq!(Profile::select(true, true, ls, services, legacy), expected);
+                assert_eq!(
+                    Profile::select(true, false, ls, services, legacy),
+                    if ls {
+                        Profile::LaunchServicesProbe
+                    } else {
+                        Profile::Unfiltered
+                    }
+                );
+            }
         }
-        assert_eq!(
-            Profile::select(true, false, true, false),
-            Profile::LaunchServicesProbe
-        );
-        assert_eq!(
-            Profile::select(true, false, false, false),
-            Profile::Unfiltered
-        );
         assert_eq!(
             Profile::for_process(101, "/sbin/launchd"),
             Profile::Unfiltered
         );
         assert_eq!(Profile::for_process(1, "/bin/sh"), Profile::Unfiltered);
+    }
+
+    #[test]
+    fn tiered_jobs_keep_only_requested_triggers_in_all_three_views() {
+        let mut options = Dictionary::new();
+        options.insert("ResetAtClose".into(), true.into());
+        let mut endpoints = Dictionary::new();
+        endpoints.insert("test.endpoint".into(), options.into());
+        let mut demand = Dictionary::new();
+        demand.insert("Label".into(), "com.apple.wallpaper.agent".into());
+        demand.insert("MachServices".into(), endpoints.into());
+        demand.insert("LimitLoadToSessionType".into(), "Aqua".into());
+        demand.insert("ThrottleInterval".into(), 75u64.into());
+        demand.insert("Disabled".into(), false.into());
+        demand.insert("Program".into(), "/bin/example".into());
+        let expected = Value::Dictionary(demand.clone());
+        for key in [
+            "RunAtLoad",
+            "KeepAlive",
+            "LaunchEvents",
+            "PublishesEvents",
+            "OnDemand",
+            "StartOnMount",
+            "StartCalendarInterval",
+            "StartInterval",
+            "WatchPaths",
+            "QueueDirectories",
+        ] {
+            demand.insert(key.into(), true.into());
+        }
+        let source = Value::Dictionary(demand);
+        let mut jobs = Dictionary::new();
+        let profile = Profile::TieredGraphics;
+        for (dir, name, visible) in [
+            (AGENTS, "com.apple.wallpaper", true),
+            (AGENTS, "com.apple.quicklook.ThumbnailsAgent", true),
+            (DAEMONS, "com.apple.FileCoordination", true),
+            (DAEMONS, "com.apple.watchdogd", false),
+            (DAEMONS, "com.apple.syslogd", false),
+            (DAEMONS, "com.apple.wallpaper", false),
+            (AGENTS, "com.apple.unknown", false),
+        ] {
+            let file = format!("{name}.plist");
+            let path = format!("{dir}/{file}");
+            jobs.insert(path.clone(), source.clone());
+            let mut entries = [".", "..", &file]
+                .map(|name| GuestDirEntry {
+                    name: name.into(),
+                    ino: 1,
+                    d_type: crate::vfs::DT_REG,
+                })
+                .to_vec();
+            profile.filter_directory(dir, &mut entries);
+            assert_eq!(entries.len(), 2 + usize::from(visible), "{path}");
+            let actual = profile_view(profile, &path, &source);
+            assert_eq!(
+                actual,
+                visible.then(|| expected.clone()).ok_or(ENOENT),
+                "{path}"
+            );
+        }
+        let mut registry = Dictionary::new();
+        registry.insert("LaunchDaemons".into(), jobs.into());
+        let registry = profile_view(profile, REGISTRY, &registry.into()).unwrap();
+        let jobs = registry.as_dictionary().unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(jobs.len(), 3);
+        for (path, job) in jobs {
+            assert_eq!(job, &expected, "{path}");
+            assert_eq!(job, &profile_view(profile, path, &source).unwrap());
+        }
+        let wallpaper = format!("{AGENTS}/com.apple.wallpaper.plist");
+        assert_eq!(
+            profile_view(Profile::MinimalGraphics, &wallpaper, &source).unwrap(),
+            source
+        );
+        assert_eq!(
+            profile_view(
+                Profile::MinimalGraphics,
+                &format!("{DAEMONS}/com.apple.FileCoordination.plist"),
+                &source
+            ),
+            Err(ENOENT)
+        );
+        assert_eq!(
+            profile_view(profile, "/Library/Preferences/org.wsm.probe.plist", &source).unwrap(),
+            source
+        );
+    }
+
+    #[test]
+    fn tiered_scheduling_distinguishes_domains_and_preserves_the_dock() {
+        let profile = Profile::TieredGraphics;
+        let mut job = Dictionary::new();
+        job.insert("Label".into(), LSD.into());
+        job.insert("KeepAlive".into(), true.into());
+        let mut mach = Dictionary::new();
+        mach.insert("com.apple.lsd.mapdb".into(), true.into());
+        job.insert("MachServices".into(), mach.into());
+        let user = format!("{AGENTS}/{LSD}.plist");
+        let original = Value::Dictionary(job.clone());
+        let agent = profile_view(profile, &user, &original).unwrap();
+        let daemon = profile_view(profile, LSD_PLIST, &original).unwrap();
+        job.remove("KeepAlive");
+        assert_eq!(agent, Value::Dictionary(job.clone()));
+        job.insert("KeepAlive".into(), true.into());
+        job.insert("RunAtLoad".into(), true.into());
+        assert_eq!(daemon, Value::Dictionary(job.clone()));
+        job.insert("Label".into(), "com.apple.Dock.agent".into());
+        let original = Value::Dictionary(job);
+        let dock = format!("{AGENTS}/com.apple.Dock.plist");
+        assert_eq!(profile_view(profile, &dock, &original).unwrap(), original);
     }
 
     #[test]
@@ -942,6 +1230,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires the prepared firmware registry"]
+    fn tiered_firmware_matches_the_scan_and_preserves_all_demand_endpoints() {
+        let runtime = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
+        let root = std::path::PathBuf::from(runtime).join("rootfs");
+        let profile = Profile::TieredGraphics;
+        let source = Value::from_file(root.join(&REGISTRY[1..])).unwrap();
+        let baseline = profile_view(Profile::MinimalGraphics, REGISTRY, &source).unwrap();
+        let tiered = profile_view(profile, REGISTRY, &source).unwrap();
+        let jobs = tiered.as_dictionary().unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap();
+        let minimal = baseline.as_dictionary().unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap();
+        let original = source.as_dictionary().unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap();
+        let mut scanned = 0;
+        for dir in [DAEMONS, AGENTS, "/System/Library/LaunchAngels"] {
+            let mut entries: Vec<_> = fs::read_dir(root.join(&dir[1..]))
+                .unwrap()
+                .map(|entry| GuestDirEntry {
+                    name: entry.unwrap().file_name().into_string().unwrap(),
+                    ino: 1,
+                    d_type: crate::vfs::DT_REG,
+                })
+                .collect();
+            profile.filter_directory(dir, &mut entries);
+            for entry in entries {
+                let path = format!("{dir}/{}", entry.name);
+                let file = File::open(root.join(&path[1..])).unwrap();
+                let mut size = file.metadata().unwrap().len();
+                let file = profile.open(&path, file, &mut size).unwrap();
+                assert_eq!(file.metadata().unwrap().len(), size);
+                assert_eq!(Value::from_reader(file).unwrap(), jobs[&path], "{path}");
+                scanned += 1;
+            }
+        }
+        assert_eq!(scanned, jobs.len());
+        assert!(minimal.keys().all(|path| jobs.contains_key(path)));
+        assert_eq!(
+            jobs.len() - minimal.len(),
+            DEMAND_DAEMONS.len() + DEMAND_AGENTS.len()
+        );
+        let mut demand = 0;
+        for (path, job) in jobs {
+            if profile.direct_job(path) != Some(GraphicsJob::OnDemand) {
+                assert_eq!(job, &minimal[path], "changed core job {path}");
+                continue;
+            }
+            demand += 1;
+            let job = job.as_dictionary().unwrap();
+            let prior = original[path].as_dictionary().unwrap();
+            for key in [
+                "Label",
+                "MachServices",
+                "LimitLoadToSessionType",
+                "Disabled",
+            ] {
+                assert_eq!(job.get(key), prior.get(key), "{path}: {key}");
+            }
+            let mach = job["MachServices"].as_dictionary().unwrap();
+            assert!(
+                mach.values().any(|v| v.as_boolean() == Some(true)
+                    || v.as_dictionary()
+                        .is_some_and(|opts| !opts.contains_key("HideUntilCheckIn")
+                            && !opts.contains_key("_ExperimentalNonLaunching"))),
+                "no usable Mach endpoint: {path}"
+            );
+            assert!(!job.contains_key("RunAtLoad") && !job.contains_key("KeepAlive"));
+            assert!(!job.contains_key("LaunchEvents") && !job.contains_key("PublishesEvents"));
+            eprintln!(
+                "{path} {:?} {:?} {:?}",
+                job["Label"],
+                job.get("LimitLoadToSessionType"),
+                mach.keys().collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            demand,
+            MINIMAL_DEMAND_AGENTS.len() + DEMAND_DAEMONS.len() + DEMAND_AGENTS.len()
+        );
+        eprintln!(
+            "{} minimal, {} tiered, {demand} on demand",
+            minimal.len(),
+            jobs.len()
+        );
     }
 
     #[test]

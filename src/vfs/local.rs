@@ -19,6 +19,7 @@ const DB_HOMES: &[(u32, &str, &str)] = &[
     (242, "_nsurlsessiond", "nsurlsessiond"),
     (260, "_applepay", "applepay"),
     (263, "_analyticsd", "analyticsd"),
+    (271, "_diskimagesiod", "diskimagesiod"),
     (274, "_installcoordinationd", "installcoordinationd"),
     (278, "_accessoryupdater", "accessoryupdater"),
     (289, "_biome", "biome"),
@@ -102,6 +103,7 @@ impl GuestVfs {
             65 => ("_mdnsresponder", "/var/empty"),
             88 => ("_windowserver", "/var/empty"),
             247 => ("_gamecontrollerd", "/var/empty"),
+            248 => ("_mbsetupuser", "/var/setup"),
             282 => ("_trustd", "/var/empty"),
             501.. => {
                 // Only consider existing local homes. A login should never create
@@ -120,7 +122,7 @@ impl GuestVfs {
             _ => return None,
         };
         let user = self.local_user(name)?;
-        (user.uid == uid && user.home == home).then_some(user)
+        (user.uid == uid && user.home == home && (uid != 248 || user.gid == 248)).then_some(user)
     }
 
     fn local_user(&self, name: &str) -> Option<LocalUser> {
@@ -157,6 +159,10 @@ impl GuestVfs {
     // Windows Data files lack guest ownership. Verify the exact installed
     // record and home. Never use a plist field to construct a host path.
     pub(super) fn home_owner(&self, canonical: &str) -> Option<(u32, u32)> {
+        if canonical == "/private/var/setup" || canonical.starts_with("/private/var/setup/") {
+            let user = self.installed_user(248)?;
+            return Some((user.uid, user.gid));
+        }
         if canonical == "/private/var/protected/trustd" {
             let user = self.installed_user(282)?;
             return Some((user.uid, 0));

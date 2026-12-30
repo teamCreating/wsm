@@ -88,6 +88,78 @@ fn region(p: &mut DarwinProcess, id: u32, address: u64, flavor: u32, count: u32)
 }
 
 #[test]
+fn mach_vm_read_discards_undelivered_ool_pages() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let msg = p.loaded.initial_sp - 512;
+    let request = [
+        0x1513,
+        48,
+        MACH_PORT_TASK_SELF,
+        0x9003,
+        0,
+        4804,
+        0,
+        1,
+        msg as u32,
+        (msg >> 32) as u32,
+        48,
+        0,
+    ];
+    let bytes: Vec<_> = request.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(p.vm.guest_write_bytes(msg, &bytes));
+    let regions = |p: &DarwinProcess| {
+        let mut next = 0;
+        let mut mapped = Vec::new();
+        while let Some(region) = p.vm.region_at_or_after(next) {
+            next = region.base + region.len;
+            mapped.push(region);
+        }
+        mapped
+    };
+    let initial = regions(&p);
+    for (addr, size, options, expected) in [
+        (msg, 0, 1, 0),
+        (msg, 48, 3, 0x1000_4004),
+        (0, 256, 3, 0x1000_4008),
+    ] {
+        assert_eq!(p.dispatch_mig_rpc(msg, 48, addr, size, options), expected);
+        assert_eq!(regions(&p), initial);
+    }
+}
+
+#[test]
+fn mach_vm_read_returns_an_independent_out_of_line_copy() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let base = p.vm.map_anon(0, PAGE * 2, RW, false).unwrap();
+    let src = base + PAGE - 3;
+    assert!(p.vm.guest_write_bytes(src, b"services"));
+    let msg = region(&mut p, 4804, src, 8, 0);
+    assert_eq!(p.vm.read_u32(msg + 4), Some(56));
+    assert_eq!(p.vm.read_u32(msg + 24), Some(1));
+    assert_eq!(p.vm.read_u32(msg + 36), Some(0x0100_0101));
+    assert_eq!(p.vm.read_u32(msg + 40), Some(8));
+    assert_eq!(p.vm.read_u32(msg + 52), Some(8));
+    let copy = p.vm.read_u64(msg + 28).unwrap();
+    assert!(p.vm.guest_write_bytes(src, b"changed!"));
+    let mut bytes = [0; 8];
+    assert!(p.vm.guest_read_bytes(copy, &mut bytes));
+    assert_eq!(&bytes, b"services");
+    p.vm.unmap(copy, 8);
+    assert!(p.vm.guest_read_bytes(src, &mut bytes));
+    assert_eq!(&bytes, b"changed!");
+    p.vm.protect(base + PAGE, PAGE, 0).unwrap();
+    let msg = region(&mut p, 4804, src, 8, 0);
+    assert_eq!(p.vm.read_u32(msg + 32), Some(2));
+    p.vm.unmap(base + PAGE, PAGE);
+    let msg = region(&mut p, 4804, src, 8, 0);
+    assert_eq!(p.vm.read_u32(msg + 32), Some(1));
+    let msg = region(&mut p, 4804, src, 0, 1);
+    assert_eq!(p.vm.read_u32(msg + 32), Some(4));
+}
+
+#[test]
 fn metal_buffer_queries_observe_permissions_holes_and_object_offsets() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();
