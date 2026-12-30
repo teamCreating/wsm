@@ -403,6 +403,7 @@ fn launch_session(system_services: bool, desktop: Option<&Path>) -> io::Result<O
     worker.env_remove("WSM_MOUNTS_DIR");
     if let Some(mounts) = &mounts {
         std::fs::create_dir(mounts.path().join("Volumes"))?;
+        std::fs::create_dir(mounts.path().join("etc"))?;
         worker.env("WSM_MOUNTS_DIR", mounts.path());
     }
     let cache = blocks::Cache::new(system_services);

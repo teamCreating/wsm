@@ -33,7 +33,11 @@ Git 从 [WSM 维护的 Dynarmic 分支](https://github.com/yushu789/dynarmic/tre
 
 准备好 `runtime-out/` 和图形后端后，双击 [target/start.bat](target/start.bat) 会编译工作区的 Release 版本，再直接启动 `--desktop`。脚本不运行图形测试。默认可写目录为 `%LOCALAPPDATA%\WSM\DesktopData`，启动日志写入 `target\wsm.log`。
 
-**首次设置仍在调试中。** 在 26C62 的独立数据目录里，苹果原版欢迎页可以选择简体中文，`SetupAssistantSpringboard` 完成临时卷的创建、卸载和重新挂载后以状态 0 退出。接下来系统显示了 Setup User 登录界面，`loginwindow` 请求关机，尚未进入个人账户创建页。下文的图形登录验收使用已有账户。
+虚拟显示器默认使用 1920×1080、1 倍缩放（关闭 HiDPI）。在 26C62 的独立数据目录中实测，苹果原版语言选择页可以完整显示前进箭头和底部文字。此设置只作用于客户机，不改变 Windows 的显示缩放。
+
+**首次设置已完成登录会话交接。** 从欢迎页选择简体中文后，`SetupAssistantSpringboard` 以状态 0 退出，`launchd` 在 `gui/248` 会话中启动原版 `Setup Assistant`。此过程不再弹出 Setup User 密码页或触发自动关机。
+
+**当前阻塞在磁盘安全策略检查。** 设置助理提示“检测到手动重新格式化的磁盘”，要求进入 macOS 恢复环境重新设置安全策略。验证停在此处，未执行抹盘或恢复，尚未进入个人账户创建页。下文的图形登录验收使用已有账户。
 
 WSM 只为本次桌面会话提供一块 512 MiB 的稀疏内存盘和一个虚拟 APFS 卷。卷的目录和文件由宿主临时目录承载，挂载点由客户机请求决定。当前实现不支持将该卷作为完整的 APFS 磁盘镜像导出或跨会话保存。
 

@@ -315,6 +315,41 @@ fn renameatx_np_unsupported_swap_leaves_both_files_intact() {
 }
 
 #[test]
+fn path_metadata_uses_the_same_owner_and_volume_checks_as_descriptors() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    let relative = path + 128;
+    let out = path + 256;
+    assert!(p.vm.guest_write_bytes(path, b"/tmp\0"));
+    let dir = call(&mut p, 5, &[path, 0]).unwrap();
+    assert!(p.vm.guest_write_bytes(path, b"/tmp/item\0"));
+    assert!(p.vm.guest_write_bytes(relative, b"item\0"));
+    let file = call(&mut p, 5, &[path, 0x202, 0o644]).unwrap();
+    assert_eq!(call(&mut p, 15, &[path, 0o600]), Ok(0));
+    assert_eq!(call(&mut p, 339, &[file, out]), Ok(0));
+    assert_eq!(p.vm.read_u32(out + 4).unwrap() & 0xffff, 0o100600);
+    assert_eq!(call(&mut p, 467, &[dir, relative, 0o640, 0]), Ok(0));
+    assert_eq!(call(&mut p, 467, &[dir, relative, 0o777, 1]), Err(22));
+    assert_eq!(
+        call(&mut p, 468, &[dir, relative, 0, u64::MAX, 0x20]),
+        Ok(0)
+    );
+    assert_eq!(call(&mut p, 16, &[path, 501, 20]), Err(1));
+    assert!(p.vm.guest_write_bytes(path, b"/bin/testprog\0"));
+    assert_eq!(call(&mut p, 15, &[path, 0o644]), Err(30));
+    assert_eq!(call(&mut p, 16, &[path, 0, 0]), Err(30));
+    assert_eq!(call(&mut p, 23, &[501]), Ok(0));
+    assert_eq!(call(&mut p, 467, &[dir, relative, 0o777, 0]), Err(1));
+    assert_eq!(call(&mut p, 468, &[dir, relative, 0, 0, 0]), Err(1));
+    let mut other = fixture.spawn("/").unwrap();
+    assert_eq!(
+        other.vfs.stat("/", "/tmp/item", true).unwrap().mode,
+        0o100640
+    );
+}
+
+#[test]
 fn fchmod_respects_the_data_boundary_and_guest_owner() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();
@@ -887,6 +922,36 @@ fn data_is_writable_and_system_stays_read_only() {
         assert!(p.vm.guest_write_bytes(path, format!("{value}\0").as_bytes()));
         assert!(call(&mut p, 5, &[path, 0x201, 0]).is_err());
     }
+}
+
+#[test]
+fn getattrlist_home_walk_skips_directory_fields_for_a_symlink() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let path = p.loaded.initial_sp - 2048;
+    let target = path + 128;
+    let list = target + 128;
+    let out = list + 128;
+    assert!(p.vm.guest_write_bytes(target, b"/tmp\0"));
+    assert!(p.vm.guest_write_bytes(path, b"/tmp/alias\0"));
+    assert_eq!(call(&mut p, 57, &[target, path]), Ok(0));
+    // HomeDirMechanism asks for OBJTYPE and DIR_MOUNTSTATUS together.
+    assert!(p.vm.guest_write_bytes(list, &[0; 24]));
+    assert!(p.vm.write_u32(list, 5));
+    assert!(p.vm.write_u32(list + 4, 8));
+    assert!(p.vm.write_u32(list + 12, 4));
+    assert!(p.vm.write_u32(out + 8, 0xdead_beef));
+    assert_eq!(call(&mut p, 220, &[path, list, out, 12, 1]), Ok(0));
+    assert_eq!(p.vm.read_u32(out), Some(8));
+    assert_eq!(p.vm.read_u32(out + 4), Some(5)); // VLNK
+    assert_eq!(p.vm.read_u32(out + 8), Some(0xdead_beef));
+    assert!(p.vm.write_u32(list + 16, 1)); // file link count is irrelevant to a directory
+    assert_eq!(call(&mut p, 220, &[path, list, out, 32, 0]), Ok(0));
+    assert_eq!(p.vm.read_u32(out), Some(12));
+    assert_eq!(p.vm.read_u32(out + 4), Some(2)); // VDIR
+    assert_eq!(p.vm.read_u32(out + 8), Some(0));
+    assert!(p.vm.write_u32(list + 12, 0x8000_0000));
+    assert_eq!(call(&mut p, 220, &[path, list, out, 32, 0]), Err(22));
 }
 
 #[test]

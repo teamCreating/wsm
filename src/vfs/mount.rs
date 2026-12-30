@@ -3,6 +3,11 @@ use super::*;
 
 pub(super) const SETUP_HOME: &str = "/private/var/setup";
 
+pub(crate) fn session_etc_path(path: &str) -> bool {
+    path.strip_prefix("/private/etc/")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
 pub(crate) fn ram_mount_path(path: &str) -> bool {
     path.starts_with("/Volumes/") || path == SETUP_HOME || path.starts_with("/private/var/setup/")
 }

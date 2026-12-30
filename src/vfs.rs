@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use wsm_fwprep::fsmeta::{FsMetaEntry, FsMetaIndex, FsMetaView, normalize_guest_path};
 mod mount;
 use mount::SETUP_HOME;
-pub(crate) use mount::{RamMount, ram_mount_path};
+pub(crate) use mount::{RamMount, ram_mount_path, session_etc_path};
 mod vault;
 pub(crate) use vault::{UF_DATAVAULT, vault_ancestor, vault_root};
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -397,6 +397,8 @@ pub struct GuestVfs {
     pub rootfs_dir: PathBuf,
     pub data_dir: PathBuf,
     mounts_dir: Option<PathBuf>,
+    // New, per-boot system configuration files are private to guest root.
+    pub(crate) effective_uid: u32,
     pub cache_dir: PathBuf,
     plugin_root: Option<PathBuf>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -560,6 +562,7 @@ impl GuestVfs {
             login_wallpaper: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
             misses: None,
+            effective_uid: u32::MAX,
             storage_classes: Vec::new(),
             plugin_root: std::env::var_os("WSM_REIMS_DLL")
                 .map(PathBuf::from)
@@ -586,6 +589,7 @@ impl GuestVfs {
             rootfs_dir: runtime_dir.join("rootfs"),
             data_dir: runtime_dir.join("Data"),
             mounts_dir: None,
+            effective_uid: u32::MAX,
             cache_dir: runtime_dir.join("cache"),
             plugin_root: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -626,6 +630,7 @@ impl GuestVfs {
             rootfs_dir: self.rootfs_dir.clone(),
             data_dir: self.data_dir.clone(),
             mounts_dir: self.mounts_dir.clone(),
+            effective_uid: self.effective_uid,
             cache_dir: self.cache_dir.clone(),
             plugin_root: self.plugin_root.clone(),
             login_wallpaper: None,
@@ -1007,6 +1012,20 @@ impl GuestVfs {
     fn data_overlay_child(&self, canonical_path: &str) -> Option<CheckedChild> {
         let canonical_path = canonical_data_alias(canonical_path);
         if let Some(base) = self.mounts_dir.as_ref() {
+            if session_etc_path(canonical_path) {
+                // A volatile upper layer for new files only. Do not mask
+                // installed names, redirect PAM policy or write to rootfs.
+                if self.effective_uid != 0
+                    || self.root_entry(canonical_path).is_some()
+                    || checked_child_info(&self.rootfs_dir, &canonical_path[1..])
+                        .ok()?
+                        .existing()
+                        .is_some()
+                {
+                    return None;
+                }
+                return checked_child_info(base, canonical_path.strip_prefix("/private/")?).ok();
+            }
             if ram_mount_path(canonical_path)
                 && let Some(m) = self.ram_mount()
                 && let Some(s) = canonical_path.strip_prefix(&m.path)
@@ -1484,6 +1503,13 @@ impl GuestVfs {
             }
         }
 
+        if dir == "/private/etc"
+            && self.effective_uid == 0
+            && let Some(base) = &self.mounts_dir
+            && let Ok(etc) = checked_child(base, "etc")
+        {
+            scan_dirs.push((GUEST_DEV_DATA, etc));
+        }
         for (dev, host_dir) in scan_dirs {
             if let Ok(rd) = fs::read_dir(host_dir) {
                 for item in rd.flatten() {
@@ -1499,6 +1525,12 @@ impl GuestVfs {
                         format!("{dir}/{name}")
                     };
                     if vault_root(&child_guest) == Some(&child_guest) {
+                        continue;
+                    }
+                    if dir == "/private/etc"
+                        && dev == GUEST_DEV_DATA
+                        && self.data_overlay_child(&child_guest).is_none()
+                    {
                         continue;
                     }
                     let child_dev = if dev == GUEST_DEV_DATA {
@@ -1600,6 +1632,44 @@ fn mode_to_dtype(mode: u16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn session_etc_is_shared_by_root_workers_without_shadowing_installed_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mounts = tempfile::tempdir().unwrap();
+        let mut creator = GuestVfs::empty_at(root.path());
+        creator.mounts_dir = Some(mounts.path().to_owned());
+        creator.effective_uid = 0;
+        let installed = creator.rootfs_dir.join("private/etc");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("policy"), b"installed").unwrap();
+        fs::create_dir(mounts.path().join("etc")).unwrap();
+        for name in ["policy", "pam.d/other", "new:stream", "..", "AUX"] {
+            let path = format!("/private/etc/{name}");
+            assert!(creator.data_overlay_host_path(&path).is_none());
+        }
+        let mut reader = creator.for_exec();
+        let path = creator.resolve_path("/", "/etc/test.conf", true).unwrap();
+        let host = creator.data_overlay_host_path(&path).unwrap();
+        fs::write(&host, b"session").unwrap();
+        assert_eq!(reader.stat("/", "/etc/test.conf", true).unwrap().size, 7);
+        let listed = |vfs: &mut GuestVfs| {
+            vfs.read_dir("/private/etc")
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "test.conf")
+        };
+        assert!(listed(&mut reader));
+        reader.effective_uid = 501;
+        assert!(!listed(&mut reader));
+        assert_eq!(reader.stat("/", "/etc/test.conf", true).unwrap_err(), 2);
+        assert!(reader.data_overlay_host_path(&path).is_none());
+        assert_eq!(reader.stat("/", "/etc/policy", true).unwrap().size, 9);
+        assert!(!creator.data_dir.exists());
+        drop(mounts);
+        assert_eq!(creator.stat_canonical(&path).unwrap_err(), 2);
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]

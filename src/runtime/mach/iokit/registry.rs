@@ -194,6 +194,14 @@ fn snapshot(i: usize) -> Dictionary {
                 "IOMobileFramebufferUserClient".into(),
             );
             d.insert("IOMFBDisplayExternal".into(), false.into());
+            // SkyLight reads the scale preference only for a paravirtual
+            // display. Keep the IOMobileFramebuffer service and expose one
+            // logical point per pixel, including before the first login.
+            d.insert("IOClassNameOverride".into(), "AppleParavirtDisplay".into());
+            d.insert(
+                "ParavirtDisplayPrefs".into(),
+                dict([("scaleFactor", 1.into())]).into(),
+            );
             d.insert("device_type".into(), Value::Data(b"display\0".to_vec()));
             // The refresh dictionary uses 32.32 seconds and absolute Mach
             // ticks. A fixed-rate panel has identical bounds and no steps.
@@ -557,6 +565,12 @@ mod tests {
             let props = codec::dictionary(&properties(4, None, binary).unwrap()).unwrap();
             assert_eq!(props["IOMFBUUID"], props["DisplayContainerID"]);
             assert_eq!(props["IOMFBDisplayExternal"].as_boolean(), Some(false));
+            assert_eq!(
+                props["IOClassNameOverride"].as_string(),
+                Some("AppleParavirtDisplay")
+            );
+            let prefs = props["ParavirtDisplayPrefs"].as_dictionary().unwrap();
+            assert_eq!(prefs["scaleFactor"].as_unsigned_integer(), Some(1));
             let refresh = props["IOMFBDisplayRefresh"].as_dictionary().unwrap();
             assert_eq!(
                 refresh["displayMinRefreshIntervalMachTime"].as_unsigned_integer(),

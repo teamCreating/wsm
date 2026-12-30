@@ -341,6 +341,9 @@ impl DarwinProcess {
                         }
                     }
                 }
+                if self.loaded.canonical_exe_path.ends_with("/Setup Assistant") {
+                    eprintln!("[wsm] setup device query {:?} {:?} matches={items:?}", query.get("IOProviderClass"), query.get("IONameMatch"));
+                }
                 if self.trace_exec {
                     eprintln!(
                         "[wsm] IOServiceMatch pid={} class={:?} entries={items:?} notification={notification:?}",
@@ -407,7 +410,7 @@ impl DarwinProcess {
             (2827, Main) => Ok(Port(self.io_object(Entry(0))?, 17)),
             (2809, Main) => {
                 let path = string_arg(b)?;
-                if self.trace_exec {
+                if self.trace_exec || self.loaded.canonical_exe_path.ends_with("/Setup Assistant") {
                     eprintln!("[wsm] registry path {path}");
                 }
                 if let Some(path) = path.strip_prefix("IODeviceTree:") {

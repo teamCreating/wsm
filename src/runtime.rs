@@ -376,6 +376,7 @@ impl DarwinProcess {
         } else if !self.boot_priority {
             self.desktop_priority();
         }
+        self.vfs.effective_uid = self.credentials.user[1];
         let mut diagnostics = boot_diagnostics::Sampler::start(self);
         let mut idle = crate::session::IdleWindow::new();
         let mut cpu = if self.loaded.canonical_exe_path == "/usr/libexec/xpcproxy" {
@@ -923,7 +924,9 @@ impl DarwinProcess {
             216 if a2 as i32 == -1 && a3 as u32 == 0 => {
                 self.sys_openat(DARWIN_AT_FDCWD, a0, a1 as u32, a4 as u32)
             }
-            123 => match self.fchown(a0 as i32, a1 as u32, a2 as u32) {
+            // chmod, chown, fchown, fchmodat and fchownat.
+            15 | 16 | 123 | 467 | 468 => match self.change_file_metadata(num, [a0, a1, a2, a3, a4])
+            {
                 Ok(()) => self.set_bsd_ok(0),
                 Err(e) => self.set_bsd_err(e),
             },
@@ -1021,6 +1024,7 @@ impl DarwinProcess {
                                 next.user[1]
                             );
                         }
+                        self.vfs.effective_uid = next.user[1];
                         self.credentials = next;
                         self.set_bsd_ok(0)
                     }

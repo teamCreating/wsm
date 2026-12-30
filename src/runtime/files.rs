@@ -1,7 +1,7 @@
 //! Darwin open files, descriptor inheritance and writable Data operations.
 use super::*;
 use crate::vfs::{GUEST_DEV_DATA, GUEST_DEV_DEVFS, GUEST_DEV_PREBOOT, GUEST_DEV_ROOTFS, S_IFLNK};
-use crate::vfs::{GUEST_DEV_RAM, RamMount};
+use crate::vfs::{GUEST_DEV_RAM, RamMount, session_etc_path};
 use crate::vfs::{UF_DATAVAULT, vault_root};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -112,7 +112,12 @@ pub(crate) struct FdSnapshot {
 impl FdEntry {
     pub(super) fn protects_storage(&self) -> bool {
         match &self.kind {
-            FdKind::File { guest_path, .. } => vault_root(guest_path).is_some(),
+            FdKind::File {
+                guest_path, stat, ..
+            } => {
+                vault_root(guest_path).is_some()
+                    || (stat.dev == GUEST_DEV_DATA && session_etc_path(guest_path))
+            }
             FdKind::Dir {
                 guest_path,
                 entries,
@@ -249,8 +254,32 @@ impl FdEntry {
 }
 
 impl DarwinProcess {
-    pub(super) fn fchown(&mut self, fd: i32, uid: u32, gid: u32) -> Result<(), i32> {
-        let st = self.fds.get(&fd).ok_or(EBADF)?.stat()?;
+    pub(super) fn change_file_metadata(&mut self, num: u32, args: [u64; 5]) -> Result<(), i32> {
+        let [a0, a1, a2, a3, a4] = args;
+        if num == 123 {
+            let st = self.fds.get(&(a0 as i32)).ok_or(EBADF)?.stat()?;
+            return self.set_data_owner(&st, a1 as u32, a2 as u32);
+        }
+        let (fd, ptr, value, group, flags) = match num {
+            15 | 16 => (DARWIN_AT_FDCWD, a0, a1, a2, 0),
+            467 => (a0 as i32, a1, a2, 0, a3 as u32),
+            468 => (a0 as i32, a1, a2, a3, a4 as u32),
+            _ => return Err(EINVAL),
+        };
+        const AT_SYMLINK_NOFOLLOW: u32 = 0x20;
+        if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+            return Err(EINVAL);
+        }
+        let (base, path) = self.at_path(fd, ptr)?;
+        let st = self.vfs.stat(&base, &path, flags == 0)?;
+        if matches!(num, 15 | 467) {
+            self.set_data_mode(&st, value as u32)
+        } else {
+            self.set_data_owner(&st, value as u32, group as u32)
+        }
+    }
+
+    fn set_data_owner(&mut self, st: &GuestStat, uid: u32, gid: u32) -> Result<(), i32> {
         if !matches!(st.dev, GUEST_DEV_DATA | GUEST_DEV_RAM) {
             return Err(EROFS);
         }
@@ -366,7 +395,8 @@ impl DarwinProcess {
             if let FdKind::File {
                 file, guest_path, ..
             } = &entry.kind
-                && matches!(st.dev, GUEST_DEV_DATA | GUEST_DEV_RAM)
+                && st.dev == GUEST_DEV_DATA
+                && !session_etc_path(guest_path)
                 && vault_root(guest_path).is_none()
             {
                 // Another worker may have renamed the open file.
@@ -801,6 +831,9 @@ impl DarwinProcess {
             _ => (DARWIN_AT_FDCWD, a0),
         };
         let (from, host) = self.data_path(dir, ptr, nofollow)?;
+        if session_etc_path(&from) && !matches!(num, 10 | 472 | 128 | 465 | 488) {
+            return Err(EROFS);
+        }
         if !matches!(num, 136 | 292 | 475) && crate::vfs::vault_ancestor(&from) {
             return Err(16);
         }
@@ -857,6 +890,9 @@ impl DarwinProcess {
                 };
                 if self.vfs.overlay_device(&from) != self.vfs.overlay_device(&to) {
                     return Err(18);
+                }
+                if session_etc_path(&from) != session_etc_path(&to) {
+                    return Err(18); // EXDEV across the private per-boot overlay
                 }
                 if domain != vault_root(&to)
                     || domain == Some(&to)

@@ -47,15 +47,23 @@ impl Attributes {
         // ATTR_CMN_ERROR is only set in returned_attrs when a per-entry error occurs.
         // Successful getattrlist/getattrlistbulk records omit the bit and error word.
         supported[0] &= !ERROR;
-        supported[if directory { 3 } else { 2 }] = 0;
+        let other_kind = if directory { 3 } else { 2 };
+        supported[other_kind] = 0;
         if opts & COMMON_EXTENDED != 0 {
             supported[4] = 0xf0;
         }
-        let mut returned = self.0;
+        // XNU getattrlist_setupvattr parses only the group for the vnode
+        // being inspected. A no-follow walk can ask for type and mount
+        // status together, even when a path component is a symbolic link.
+        let mut requested = self.0;
+        if !bulk && requested[1] == 0 {
+            requested[other_kind] = 0;
+        }
+        let mut returned = requested;
         for (mask, valid) in returned.iter_mut().zip(supported) {
             *mask &= valid;
         }
-        if self.0[0] & RETURNED == 0 && (returned != self.0 || opts & PACK_INVALID != 0) {
+        if requested[0] & RETURNED == 0 && (returned != requested || opts & PACK_INVALID != 0) {
             return Err(EINVAL);
         }
         let mut bytes = vec![0u8; 4];
@@ -107,7 +115,7 @@ impl Attributes {
         if returned[0] & ERROR != 0 {
             bytes.extend(0u32.to_le_bytes());
         }
-        for (group, mut mask) in self.0.into_iter().enumerate() {
+        for (group, mut mask) in requested.into_iter().enumerate() {
             if group == 0 {
                 mask &= !(RETURNED | ERROR);
             }
