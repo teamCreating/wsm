@@ -721,7 +721,7 @@ impl Presenter {
                 .map(PathBuf::from);
         }
         if let (Some(dir), Some(frame)) = (&self.capture_dir, &self.desktop)
-            && (kernel.capture_next.swap(false, Ordering::Relaxed) || self.capture_due())
+            && (kernel.capture_next.swap(false, Ordering::Relaxed) || self.capture_due() || self.completed % 180 == 0 || (dir.join("request").exists() && std::fs::remove_file(dir.join("request")).is_ok()))
             && let Err(error) = capture_frame(
                 dir,
                 self.completed,

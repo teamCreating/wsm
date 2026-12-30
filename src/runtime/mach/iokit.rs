@@ -34,6 +34,8 @@ const NODES: &[&str] = &[
     "AppleAPFSMedia",
     "AppleAPFSContainer",
     "AppleAPFSVolume",
+    "IOResources",
+    "AppleKeyStore",
 ];
 const POWER_ROOT: usize = 11;
 const TIME_SYNC: usize = 12;
@@ -48,7 +50,10 @@ const APFS_SCHEME: usize = 19;
 const APFS_MEDIA: usize = 20;
 const APFS_CONTAINER: usize = 21;
 const APFS_VOLUME: usize = 22;
-const SERVICES: [usize; 13] = [
+const IO_RESOURCES: usize = 23;
+const KEY_STORE: usize = 24;
+const KEY_STORE_PATH: &str = "IOService:/IOResources/AppleKeyStore";
+const SERVICES: [usize; 15] = [
     1,
     2,
     3,
@@ -62,6 +67,8 @@ const SERVICES: [usize; 13] = [
     GPTP_MANAGER,
     LOCAL_CLOCK,
     DISK_IMAGES,
+    IO_RESOURCES,
+    KEY_STORE,
 ];
 
 #[derive(Clone)]
@@ -246,10 +253,10 @@ impl DarwinProcess {
         if self.trace_syscalls {
             eprintln!("[wsm] iokit pid={} id={id} port={name:x}", self.ipc.pid())
         }
-        let nodes = || {
+        let nodes = |recursive: bool| {
             SERVICES
                 .into_iter()
-                .filter(|&i| registry::available(i))
+                .filter(|&i| registry::available(i) && (recursive || i != KEY_STORE))
                 .collect()
         };
         let mut args = Reader(b.get(32..).unwrap_or_default());
@@ -341,9 +348,6 @@ impl DarwinProcess {
                         }
                     }
                 }
-                if self.loaded.canonical_exe_path.ends_with("/Setup Assistant") {
-                    eprintln!("[wsm] setup device query {:?} {:?} matches={items:?}", query.get("IOProviderClass"), query.get("IONameMatch"));
-                }
                 if self.trace_exec {
                     eprintln!(
                         "[wsm] IOServiceMatch pid={} class={:?} entries={items:?} notification={notification:?}",
@@ -378,7 +382,7 @@ impl DarwinProcess {
                 if self.trace_exec && *i == 4 {
                     eprintln!("[wsm] framebuffer property {key:?}");
                 }
-                let container = if *i >= DISK_MEDIA {
+                let container = if matches!(*i, DISK_MEDIA..=APFS_VOLUME) {
                     self.ipc.disk_container()
                 } else {
                     None
@@ -410,7 +414,7 @@ impl DarwinProcess {
             (2827, Main) => Ok(Port(self.io_object(Entry(0))?, 17)),
             (2809, Main) => {
                 let path = string_arg(b)?;
-                if self.trace_exec || self.loaded.canonical_exe_path.ends_with("/Setup Assistant") {
+                if self.trace_exec {
                     eprintln!("[wsm] registry path {path}");
                 }
                 if let Some(path) = path.strip_prefix("IODeviceTree:") {
@@ -444,7 +448,7 @@ impl DarwinProcess {
                 } else {
                     SERVICES
                         .into_iter()
-                        .find(|&i| registry::available(i) && registry::conforms(i, class))
+                        .find(|&i| registry::conforms(i, class) && (i != KEY_STORE || path == KEY_STORE_PATH))
                         .ok_or(NOT_FOUND)?
                 };
                 Ok(Port(self.io_object(Entry(idx))?, 17))
@@ -453,7 +457,7 @@ impl DarwinProcess {
                 let items = match string_arg(b)? {
                     "IODeviceTree" => vec![8, 9, 10],
                     "IOPower" => vec![POWER_ROOT],
-                    _ => nodes(),
+                    _ => nodes(true),
                 };
                 Ok(Port(self.io_object(Iterator(items, 0))?, 17))
             }
@@ -505,14 +509,17 @@ impl DarwinProcess {
                         (2813 | 2833, 8) => vec![9],
                         _ => vec![],
                     }
-                } else if plane == "IOService" && *idx >= DISK_IMAGES {
+                } else if plane == "IOService" && matches!(*idx, DISK_IMAGES..=APFS_VOLUME) {
                     let stage = self.ipc.disk_stage();
                     registry::disk_relatives(*idx, stage, id == 2814, options & 1 != 0)
                 } else {
                     match (id, *idx) {
                         (_, 8..=10) => vec![],
+                        (2814, KEY_STORE) if options & 1 != 0 => vec![IO_RESOURCES, 0],
+                        (2814, KEY_STORE) => vec![IO_RESOURCES],
+                        (2813 | 2833, IO_RESOURCES) => vec![KEY_STORE],
                         (2814, 1..) => vec![0],
-                        (2813 | 2833, 0) => nodes(),
+                        (2813 | 2833, 0) => nodes(options & 1 != 0),
                         _ => vec![],
                     }
                 };
@@ -556,7 +563,11 @@ impl DarwinProcess {
             (2826, Entry(9)) => Ok(cstring("IODeviceTree:/arm-io/disp0")),
             (2826, Entry(10)) => Ok(cstring("IODeviceTree:/chosen")),
             (2826, Entry(POWER_ROOT)) if string_arg(b)? == "IOPower" => Ok(cstring(POWER_PATH)),
-            (2826, Entry(i)) if *i >= DISK_DEVICE => {
+            (2826, Entry(KEY_STORE)) => match string_arg(b)? {
+                "IOService" => Ok(cstring(KEY_STORE_PATH)),
+                _ => Err(NOT_FOUND),
+            },
+            (2826, Entry(i)) if matches!(*i, DISK_DEVICE..=APFS_VOLUME) => {
                 if string_arg(b)? != "IOService" {
                     return Err(NOT_FOUND);
                 }
@@ -581,7 +592,7 @@ impl DarwinProcess {
                     )
                 }
                 if !matches!(i, 1..=5 | 7)
-                    && !(matches!(i, POWER_ROOT | DISK_IMAGES | DISK_DEVICE | APFS_CONTAINER)
+                    && !(matches!(i, POWER_ROOT | DISK_IMAGES | DISK_DEVICE | APFS_CONTAINER | KEY_STORE)
                         && word(b, 64) == 0)
                     && !(i == TIME_SYNC && word(b, 64) == 42)
                 {

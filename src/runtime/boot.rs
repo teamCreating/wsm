@@ -112,6 +112,9 @@ const DEMAND_DAEMONS: &[&str] = &[
     "com.apple.bsd.dirhelper",
     "com.apple.xpc.roleaccountd",
     "com.apple.diskimagesiod.ram",
+    // Setup Assistant connects during first boot. Without this endpoint
+    // its suspended NSXPCConnection is released after 60 seconds.
+    "com.apple.InstallerProgress",
     "com.apple.mbsystemadministration",
     "com.apple.mbusertrampoline",
     "com.apple.FileCoordination",
@@ -1084,6 +1087,7 @@ mod tests {
         for (dir, name, visible) in [
             (AGENTS, "com.apple.wallpaper", true),
             (AGENTS, "com.apple.quicklook.ThumbnailsAgent", true),
+            (DAEMONS, "com.apple.InstallerProgress", true),
             (DAEMONS, "com.apple.FileCoordination", true),
             (DAEMONS, "com.apple.watchdogd", false),
             (DAEMONS, "com.apple.syslogd", false),
@@ -1115,7 +1119,7 @@ mod tests {
         let jobs = registry.as_dictionary().unwrap()["LaunchDaemons"]
             .as_dictionary()
             .unwrap();
-        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs.len(), 4);
         for (path, job) in jobs {
             assert_eq!(job, &expected, "{path}");
             assert_eq!(job, &profile_view(profile, path, &source).unwrap());

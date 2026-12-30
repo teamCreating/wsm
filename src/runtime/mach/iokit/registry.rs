@@ -41,7 +41,7 @@ pub(super) fn conforms(i: usize, class: &str) -> bool {
     available(i)
         && (class == node_name(i)
             || matches!(class, "IORegistryEntry" | "OSObject")
-            || (class == "IOService" && (SERVICES.contains(&i) || i >= DISK_DEVICE))
+            || (class == "IOService" && (SERVICES.contains(&i) || matches!(i, DISK_DEVICE..=APFS_VOLUME)))
             || (class == "IOTimeSyncService" && matches!(i, CLOCK_MANAGER | GPTP_MANAGER | LOCAL_CLOCK))
             || matches!(
                 (i, class),
@@ -77,6 +77,13 @@ fn snapshot(i: usize) -> Dictionary {
         ("IORegistryEntryID", (0x1_0000_0000u64 + i as u64).into()),
     ]);
     match i {
+        IO_RESOURCES => {
+            d.insert("IOKit".into(), true.into());
+            d.insert("IOBSD".into(), true.into());
+        }
+        KEY_STORE => {
+            d.insert("IOProviderClass".into(), NODES[IO_RESOURCES].into());
+        }
         DISK_IMAGES => {
             d.insert(
                 "IOUserClientClass".into(),
@@ -379,7 +386,7 @@ pub(super) fn accepts_with_container(
     // Service discovery usually only checks class and name. Avoid building
     // full timing and colour dictionaries for those queries.
     let props = std::cell::LazyCell::new(|| {
-        if i >= DISK_MEDIA {
+        if matches!(i, DISK_MEDIA..=APFS_VOLUME) {
             current_properties(i, container().as_ref())
         } else {
             snapshot(i)
@@ -393,6 +400,7 @@ pub(super) fn accepts_with_container(
                     || (i == 4 && matches!(name, "disp0" | "display0" | "IOMobileFramebuffer"))
             })
         }),
+        "IOPathMatch" if i == KEY_STORE => v.as_string() == Some(KEY_STORE_PATH),
         "IOPathMatch" => {
             v.as_string().and_then(|s| s.strip_prefix("IOService:/")) == Some(node_name(i))
         }
@@ -400,7 +408,11 @@ pub(super) fn accepts_with_container(
             i != 0
                 && v.as_dictionary().is_some_and(|parent| {
                     accepts_with_container(
-                        if i >= DISK_DEVICE { i - 1 } else { 0 },
+                        match i {
+                            DISK_DEVICE..=APFS_VOLUME => i - 1,
+                            KEY_STORE => IO_RESOURCES,
+                            _ => 0,
+                        },
                         parent,
                         container,
                     )

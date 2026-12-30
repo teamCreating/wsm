@@ -252,7 +252,7 @@ impl DarwinProcess {
         }
         let mut values = vec![0u64; n];
         let mut bytes = Vec::new();
-        if self.trace_exec {
+        if self.trace_exec || matches!(node, KEY_STORE | SEP_MANAGER) {
             if kind == 0x52474658 && selector == 0x105 && data.len() >= 24 {
                 eprintln!(
                     "[wsm] RGFX command={:#x} size={}",
@@ -268,6 +268,35 @@ impl DarwinProcess {
             )
         }
         match (node, selector) {
+            (KEY_STORE, 0) if count == 0 && n == 0 && cap == 0 && data.is_empty() => {}
+            (KEY_STORE, 0x54) if n == 0 && data.is_empty() => {
+                eprintln!("[wsm] AKS request op={:?} size={:?}", input.first(), input.get(3));
+                let [0x1a, 0, address, 10] = input.as_slice() else {
+                    return Err(UNSUPPORTED);
+                };
+                let mut request = [0; 10];
+                if !self.vm.guest_read_bytes(*address, &mut request)
+                    || request != *b"\x30\x08\x04\x00\x04\x00\x04\x00\x04\x00"
+                {
+                    return Err(BAD);
+                }
+                // aks_fv_sidp_status: WSM has no hardware-provisioned SIDP state.
+                // Both the transport and status use SEQUENCE { OCTET STRING }.
+                bytes.extend_from_slice(b"\x30\x1b\x04\x19\x30\x17\x04\x15");
+                bytes.resize(8 + 21, 0);
+            }
+            (KEY_STORE, 7) if count == 1 && n == 1 && cap == 0 && data.is_empty() => {
+                // aks_get_lock_state: virtual keybag with no device passcode,
+                // unlocked since boot. This is independent of login passwords.
+                values[0] = 2 | 4;
+            }
+            (KEY_STORE, 17 | 35) if count == 1 && n == 0 && data.is_empty() => {
+                // DER dictionary: sls = 3 (device passcode disabled).
+                bytes.extend_from_slice(b"\x31\x0a\x30\x08\x0c\x03sls\x02\x01\x03");
+                if cap < bytes.len() {
+                    return Err(0xe00002db);
+                }
+            }
             (APFS_CONTAINER, 0) if kind == 0 && count == 0 && n == 0 && cap == 4 => {
                 // APFSVolumeCreate supplies a UUID, optional reserve/quota,
                 // requested slot (-1 for automatic), flags, role and C name.
