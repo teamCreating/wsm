@@ -3,6 +3,8 @@
 use super::*;
 mod socket;
 mod dns;
+mod necp;
+pub(super) use necp::Necp;
 pub(super) use socket::Socket;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

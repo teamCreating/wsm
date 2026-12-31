@@ -112,6 +112,7 @@ enum FdKind {
     },
     Kqueue(events::Queue),
     KernelEvent(kernel_event::Socket),
+    Necp(net::Necp),
     Socket(net::Socket),
     FsEvents(GuestStat, Option<u32>),
 }
@@ -1117,6 +1118,7 @@ impl DarwinProcess {
                 self.fs_ioctl(a0 as i32, a1 as u32, a2)
             }
             97 if a0 as u32 == 32 => self.kernel_event_syscall(num, [a0, a1, a2, a3, a4]),
+            501 | 502 => self.necp_syscall(num, [a0, a1, a2, a3, a4, a5]),
             54 | 105 | 118 if self.socket(a0 as i32).is_none() => self.kernel_event_syscall(num, [a0, a1, a2, a3, a4]),
             27..=32 | 54 | 97 | 98 | 104..=106 | 118 | 133..=135 | 230 | 401..=404 | 409 | 413 | 417 | 447 => {
                 self.network_syscall(num, [a0, a1, a2, a3, a4, a5])

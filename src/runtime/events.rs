@@ -787,6 +787,7 @@ impl DarwinProcess {
             READ | WRITE => {
                 let entry = self.fds.get_mut(&(ev.id as i32))?;
                 let available = match (&mut entry.kind, ev.filter) {
+                    (FdKind::Necp(fd), READ) => i64::from(fd.ready()),
                     (FdKind::Socket(socket), filter) => {
                         let (size, eof) = socket.event(filter == WRITE);
                         if eof {ev.flags |= EOF;}

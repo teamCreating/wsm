@@ -4,6 +4,38 @@ mod support;
 use std::{io::{Read,Write},net::{TcpListener,UdpSocket}, time::Duration};
 use support::{Fixture,trap};
 
+#[test]
+fn necp_loopback_results_are_scoped_and_consumed_once() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let id = p.ctx.sp - 1024;
+    let buf = id + 64;
+    let fd = trap(&mut p, 501, &[0]) as u64;
+    let other = trap(&mut p, 501, &[0]) as u64;
+    let dup = trap(&mut p, 41, &[fd]) as u64;
+    assert!(p.vm.guest_write_bytes(buf, &[201, 16, 0, 0, 0]));
+    assert!(p.vm.guest_write_bytes(buf + 5, &localhost(80)));
+    let add = [fd, 1, id, 16, buf, 21];
+    assert_eq!(trap(&mut p, 502, &[fd, 1, id, 16, buf, 20]), 22);
+    assert_eq!(trap(&mut p, 502, &add), 0);
+    assert_eq!(trap(&mut p, 502, &[other, 4, id, 16, buf, 256]), 2);
+    let poll = id + 512;
+    assert!(p.vm.write_u64(poll, fd | (1 << 32)));
+    assert_eq!(trap(&mut p, 230, &[poll, 1, 0]), 1);
+    assert_eq!(trap(&mut p, 502, &[fd, 4, id, 16, buf, 1]), 22);
+    assert_eq!(trap(&mut p, 502, &[dup, 16, id, 16, buf, 256]), 70);
+    assert_eq!(p.vm.read_u32(buf + 5), Some(0x2f));
+    assert_eq!(p.vm.read_u32(buf + 44), Some(1));
+    assert_eq!(trap(&mut p, 230, &[poll, 1, 0]), 0);
+    assert_eq!(trap(&mut p, 502, &[fd, 16, id, 16, buf, 256]), 0);
+    assert!(p.vm.guest_write_bytes(buf, &[0; 36]));
+    assert_eq!(trap(&mut p, 502, &[fd, 17, id, 16, buf, 36]), 0);
+    assert_eq!(trap(&mut p, 502, &[dup, 18, buf + 16, 16, 0, 0]), 0);
+    assert_eq!(trap(&mut p, 502, &[dup, 18, buf + 16, 16, 0, 0]), 2);
+    assert_eq!(trap(&mut p, 502, &[fd, 2, id, 16, 0, 0]), 0);
+    assert_eq!(trap(&mut p, 502, &[dup, 4, id, 16, buf, 256]), 2);
+}
+
 fn localhost(port:u16)->[u8;16]{
     let [hi,lo]=port.to_be_bytes();
     [16,2,hi,lo,127,0,0,1,0,0,0,0,0,0,0,0]

@@ -27,6 +27,7 @@ struct State {
     connecting:Cell<bool>,
     error:Cell<i32>,
     nosigpipe:Cell<bool>,
+    client_id:Cell<Option<[u8;16]>>,
     timeouts:[Cell<Option<Duration>>;2],
 }
 
@@ -49,7 +50,7 @@ impl Socket {
     }
     fn local(local:dns::Local)->Self {Self::new(Transport::Local(local),1,false)}
     fn new(transport:Transport,family:u32,udp:bool)->Self {
-        Self(Rc::new(State {transport,family,udp,flags:Cell::new(2),connecting:Cell::default(),error:Cell::default(),nosigpipe:Cell::default(),timeouts:Default::default()}))
+        Self(Rc::new(State {transport,family,udp,flags:Cell::new(2),connecting:Cell::default(),error:Cell::default(),nosigpipe:Cell::default(),client_id:Cell::default(),timeouts:Default::default()}))
     }
     pub(in crate::runtime) fn flags(&self)->u32 {self.0.flags.get()}
     pub(in crate::runtime) fn set_flags(&self,v:u32){self.0.flags.set(v);}
@@ -107,6 +108,17 @@ impl Socket {
     }
     fn option(&self,vm:&mut VmSpace,set:bool,level:u32,key:u32,p:u64,len:u64)->Result<u64,i32>{
         let s=&self.0;
+        if (level,key)==(0xffff,0x1111) {
+            if set {
+                if len!=16 {return Err(EINVAL);}
+                let mut id=[0;16];
+                if !vm.guest_read_bytes(p,&mut id){return Err(EFAULT);}
+                s.client_id.set(Some(id));
+            }else{
+                copy_out(vm,p,len,&s.client_id.get().unwrap_or_default())?;
+            }
+            return Ok(0);
+        }
         if level==0xffff && matches!(key,0x1005|0x1006){
             let timeout=&s.timeouts[(key==0x1005) as usize];
             if set {
@@ -235,6 +247,7 @@ impl DarwinProcess {
                 None if fd<0=>0,None=>32,
                 Some(FdKind::Socket(s))=>s.ready(),
                 Some(FdKind::KernelEvent(_))=>4,
+                Some(FdKind::Necp(fd))=>i16::from(fd.ready()),
                 Some(FdKind::Pipe(f)) if self.fds[&fd].flags&3==0=>match pipe::available(f){Some(0)=>0,Some(_)=>1,None=>16},
                 Some(_)=>5,
             };

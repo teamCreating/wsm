@@ -844,6 +844,7 @@ impl DarwinProcess {
                         socket.ready() & [1 | 8 | 16, 4 | 8, 2][which] != 0
                     }
                     FdKind::KernelEvent(_) => which == 1,
+                    FdKind::Necp(ref fd) => which == 0 && fd.ready(),
                     FdKind::Kqueue(_) | FdKind::FsEvents(..) => return Err(ENOTSUP),
                     _ => which != 2,
                 };

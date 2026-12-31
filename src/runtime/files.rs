@@ -165,6 +165,7 @@ impl FdEntry {
             FdKind::FsEvents(st, watch) => FdKind::FsEvents(st.clone(), *watch),
             FdKind::Kqueue(q) => FdKind::Kqueue(q.clone()),
             FdKind::KernelEvent(socket) => FdKind::KernelEvent(socket.clone()),
+            FdKind::Necp(fd) => FdKind::Necp(fd.clone()),
             FdKind::Socket(socket) => FdKind::Socket(socket.clone()),
             FdKind::Shm { file, stat } => FdKind::Shm {
                 file: file.try_clone().map_err(errno)?,
@@ -225,7 +226,7 @@ impl FdEntry {
             FdKind::Dir {
                 guest_path, offset, ..
             } => (guest_path.as_str(), *offset as u64),
-            FdKind::Kqueue(_) | FdKind::Shm { .. } | FdKind::KernelEvent(_) | FdKind::Socket(_) => return Err(ENOTSUP),
+            FdKind::Kqueue(_) | FdKind::Shm { .. } | FdKind::KernelEvent(_) | FdKind::Socket(_) | FdKind::Necp(_) => return Err(ENOTSUP),
         };
         Ok(FdSnapshot {
             path: path.into(),
