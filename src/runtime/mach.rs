@@ -230,7 +230,7 @@ impl DarwinProcess {
                     | MACH_PORT_CLOCK_REALTIME
                     | MACH_PORT_CLOCK_CALENDAR
             ) || self.iokit.contains(port)
-                || (matches!(id, 3605 | 3606 | 3616..=3618) && self.thread_priority(port).is_some())
+                || (matches!(id, 3605 | 3606 | 3612..=3614 | 3616..=3618) && self.thread_priority(port).is_some())
                 || (matches!(id, 3405 | 4811) && self.ipc.task_pid(port).is_ok())
                 || (id == 3458 && self.ipc.identity_pid(port).is_ok())
                 || (matches!(id, 617200..=617206) && self.ipc.is_semaphore(port))
@@ -295,8 +295,8 @@ impl DarwinProcess {
 fn request_size(id: u32, send_size: u32) -> usize {
     match id {
         3458 => 36,
-        206 | 415 | 3201 | 3204..=3206 | 3228 | 3409 => 36,
-        200 | 3207 | 3212 | 3215 | 3226 | 3227 | 3240 | 3405 | 3418 | 3419 | 617203..=617205 => 40,
+        206 | 415 | 3201 | 3204..=3206 | 3228 | 3409 | 3614 => 36,
+        200 | 3207 | 3212 | 3215 | 3226 | 3227 | 3240 | 3405 | 3418 | 3419 | 3612 | 617203..=617205 => 40,
         3208 | 3217 | 3229 | 3618 => 44,
         // thread_policy_set carries a variable inline policy array: 1 word
         // for extended/precedence policy (44B), 4 words for time constraint (56B).
@@ -309,7 +309,7 @@ fn request_size(id: u32, send_size: u32) -> usize {
         3218 | 3616 | 3802 | 4801 | 4804 | 4815 | 4816 => 48,
         3410 | 3214 | 3242 | 3801 | 4800 => 52,
         3803 | 4802 | 617206 => 56,
-        3213 => 60,
+        3213 | 3613 => 60,
         3403 => 64,
         4817 => 68,
         3812 | 3826 | 4811 => 100,
@@ -335,7 +335,7 @@ enum Reply {
     MemoryEntry(u32, u64),
     Port(u32, u8),
     Ports([u32; 3]),
-    NoExceptionHandlers,
+    ExceptionHandlers(Vec<threads::ExceptionPort>),
 }
 
 impl Reply {
@@ -346,7 +346,7 @@ impl Reply {
             self,
             Reply::Port(..)
                 | Reply::Ports(_)
-                | Reply::NoExceptionHandlers
+                | Reply::ExceptionHandlers(_)
                 | Reply::Region(_)
                 | Reply::MemoryEntry(..)
                 | Reply::Open(_)
@@ -373,15 +373,19 @@ impl Reply {
             data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 17, 0]);
             data.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
             data.extend_from_slice(&0u32.to_le_bytes());
-        } else if let Self::NoExceptionHandlers = self {
+        } else if let Self::ExceptionHandlers(handlers) = self {
             // MIG uses a fixed array of 32 exception-handler descriptors even
             // when no mask is installed. The three inline arrays share a count.
             data.extend_from_slice(&32u32.to_le_bytes());
-            for _ in 0..32 {
-                data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 0]);
+            for i in 0..32 {
+                data.extend(handlers.get(i).map_or(0, |h| h.handler).to_le_bytes());
+                data.extend([0, 0, 0, 0, 0, 0, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_PORT_DESCRIPTOR]);
             }
             data.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
-            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend((handlers.len() as u32).to_le_bytes());
+            data.extend(handlers.iter().flat_map(|h| h.mask.to_le_bytes()));
+            data.extend(handlers.iter().flat_map(|h| h.behavior.to_le_bytes()));
+            data.extend(handlers.iter().flat_map(|h| h.flavor.to_le_bytes()));
         } else if let Self::Region(region) = self {
             // mach_vm_region returns a complex reply even when object_name
             // is MACH_PORT_NULL. The descriptor conveys no actual right.
@@ -566,16 +570,23 @@ impl DarwinProcess {
             _ => None,
         };
         let send_only = option64 & 3 == 1;
+        let copied_rights = match &reply {
+            Reply::ExceptionHandlers(handlers) => handlers.iter().map(|h| h.handler).collect(),
+            _ => Vec::new(),
+        };
         let result = if send_only {
             0
         } else {
             let bytes = reply.encode(id, word(&request, 12));
             self.copy_mig_reply(bytes, rcv_addr, rcv_size, option64)
         };
-        if (send_only || result != 0)
-            && let Some((addr, size)) = mapping
-        {
-            self.vm.unmap(addr, size);
+        if send_only || result != 0 {
+            if let Some((addr, size)) = mapping {
+                self.vm.unmap(addr, size);
+            }
+            for name in copied_rights {
+                self.ipc.deallocate(name);
+            }
         }
         result
     }
@@ -615,7 +626,7 @@ impl DarwinProcess {
                 200..=299 | 400..=499 => port == MACH_PORT_HOST_SELF,
                 1000 => matches!(port, MACH_PORT_CLOCK_REALTIME | MACH_PORT_CLOCK_CALENDAR),
                 617200..=617206 => self.ipc.is_semaphore(port),
-                3605 | 3606 | 3616..=3618 => self.thread_priority(port).is_some(),
+                3605 | 3606 | 3612..=3614 | 3616..=3618 => self.thread_priority(port).is_some(),
                 3405 if w(32) == 15 => self.ipc.task_pid(port).is_ok(),
                 4811 => self.ipc.task_pid(port).is_ok(),
                 3458 => self.ipc.identity_pid(port).is_ok(),
@@ -644,7 +655,7 @@ impl DarwinProcess {
                 return Err((-304i32) as u32); // MIG_BAD_ARGUMENTS
             }
         }
-        if matches!(id, 3403 | 3410) {
+        if matches!(id, 3403 | 3410 | 3613) {
             let count = if id == 3403 { 3 } else { 1 };
             if w(0) & MACH_MSGH_BITS_COMPLEX == 0
                 || w(24) != count
@@ -681,7 +692,7 @@ impl DarwinProcess {
                 };
                 Ok(Port(self.ipc.self_port(clock)?, MACH_MSG_TYPE_MOVE_SEND))
             }
-            415 => Ok(NoExceptionHandlers),
+            415 => Ok(ExceptionHandlers(Vec::new())),
             1000 if port == MACH_PORT_CLOCK_CALENDAR => {
                 let (sec, usec) = self.clock.wall_time_sec_usec();
                 Ok(Time(sec as u32, usec as u32 * 1000))
@@ -791,6 +802,42 @@ impl DarwinProcess {
                 Ok(Port(task, MACH_MSG_TYPE_MOVE_SEND))
             }
             3605 | 3606 => self.hold_thread(port, id == 3605).map(|_| Code(0)),
+            3612 => counted(self.thread_info(port, w(32)).ok_or(invalid)?),
+            // thread_set_exception_ports. WebKit installs EXCEPTION_STATE
+            // for bad access on each JS thread. Registration belongs to the
+            // guest thread only. Execution faults still use WSM's diagnostics.
+            3613 => {
+                let (handler, mask, behavior, flavor) = (w(28), w(48), w(52), w(56));
+                if mask & !0x3ffe != 0 || (handler != 0 && !matches!(behavior & 0x1fff_ffff, 1..=5)) {
+                    return Err(invalid);
+                }
+                if handler != 0 && self.ipc.refs(handler, 0).unwrap_or(0) == 0 {
+                    return Err(MACH_SEND_INVALID_RIGHT);
+                }
+                let handlers = self.thread_exception_ports(port).ok_or(invalid)?;
+                handlers.retain_mut(|old| {
+                    old.mask &= !mask;
+                    old.mask != 0
+                });
+                if handler != 0 && mask != 0 {
+                    if let Some(old) = handlers.iter_mut().find(|h| {
+                        h.handler == handler && h.behavior == behavior && h.flavor == flavor
+                    }) {
+                        old.mask |= mask;
+                    } else {
+                        handlers.push(threads::ExceptionPort { mask, handler, behavior, flavor });
+                    }
+                }
+                Ok(Code(0))
+            }
+            3614 => {
+                let mut handlers = self.thread_exception_ports(port).ok_or(invalid)?.clone();
+                handlers.retain_mut(|h| {
+                    h.mask &= w(32);
+                    h.mask != 0 && self.ipc.extract(h.handler, 19).is_ok()
+                });
+                Ok(ExceptionHandlers(handlers))
+            }
             // thread_policy: one priority word for timeshare, FIFO or RR.
             // The cooperative scheduler records the guest priority without
             // changing the Windows worker's scheduling class.

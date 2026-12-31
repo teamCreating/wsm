@@ -50,6 +50,7 @@ struct Thread {
     fixed_priority: bool,
     precedence: i32,
     time_constraint: [u32; 4],
+    exception_ports: Vec<ExceptionPort>,
     mach_wait: Option<Instant>,
     socket_wait: Option<(Instant, Option<net::Socket>)>,
     pending_signals: u32,
@@ -62,6 +63,14 @@ struct Thread {
     suspend_count: u32,
     event_queue: Option<(u64, events::Queue)>,
     started: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExceptionPort {
+    pub mask: u32,
+    pub handler: u32,
+    pub behavior: u32,
+    pub flavor: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -907,6 +916,28 @@ impl DarwinProcess {
     }
     pub(super) fn thread_priority(&mut self, port: u32) -> Option<&mut u32> {
         self.lookup_thread(port).map(|thread| &mut thread.priority)
+    }
+    pub(super) fn thread_info(&mut self, port: u32, flavor: u32) -> Option<Vec<u32>> {
+        let thread = self.lookup_thread(port)?;
+        // pthread_getschedparam first queries THREAD_BASIC_INFO, then the
+        // scheduling flavor for that policy. pthread QoS bits are not Mach
+        // priorities. Use the host_info user default and priority ceiling.
+        let policy = if thread.fixed_priority { 2 } else { 1 };
+        let priority = 31i32.saturating_add(thread.precedence).clamp(0, 63) as u32;
+        let suspended = thread.suspend_count;
+        match flavor {
+            3 => {
+                // The cooperative scheduler has no per-thread CPU accounting.
+                let state = if suspended == 0 { 1 } else { 2 };
+                Some(vec![0, 0, 0, 0, 0, policy, state, 0, suspended, 0])
+            }
+            10 if policy == 1 => Some(vec![63, priority, priority, 0, 0]),
+            11 if policy == 2 => Some(vec![63, priority, 0, 0, 0]),
+            _ => None,
+        }
+    }
+    pub(super) fn thread_exception_ports(&mut self, port: u32) -> Option<&mut Vec<ExceptionPort>> {
+        self.lookup_thread(port).map(|thread| &mut thread.exception_ports)
     }
     pub(super) fn thread_fixed_priority(&mut self, port: u32) -> Option<&mut bool> {
         self.lookup_thread(port)

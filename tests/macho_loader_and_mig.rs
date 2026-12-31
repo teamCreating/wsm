@@ -303,6 +303,87 @@ fn mig_semaphore_create_and_destroy_share_the_fast_trap_namespace() {
 }
 
 #[test]
+fn thread_info_reports_sched_policy_and_validates_capacity() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let msg = p.loaded.initial_sp - 512;
+    let thread = wsm::runtime::MACH_PORT_THREAD_SELF;
+    let reply = trap(&mut p, -26, &[]) as u32;
+    for (flavor, capacity, expected) in [
+        (3, 9, None),
+        (3, 10, Some(&[0, 0, 0, 0, 0, 1, 1, 0, 0, 0][..])),
+        (10, 4, None),
+        (10, 32, Some(&[63, 31, 31, 0, 0][..])),
+        (99, 32, None),
+    ] {
+        let request = [0x1513u32, 40, thread, reply, 0, 3612, 0, 1, flavor, capacity];
+        let bytes: Vec<_> = request.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(p.vm.guest_write_bytes(msg, &bytes));
+        assert_eq!(trap(&mut p, -31, &[msg, 3, 40, 116, reply as u64, 0, 0]), 0);
+        assert_eq!(p.vm.read_u32(msg + 20), Some(3712));
+        if let Some(words) = expected {
+            assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+            assert_eq!(p.vm.read_u32(msg + 36), Some(words.len() as u32));
+            for (i, word) in words.iter().enumerate() {
+                assert_eq!(p.vm.read_u32(msg + 40 + i as u64 * 4), Some(*word));
+            }
+        } else {
+            assert_eq!(p.vm.read_u32(msg + 32), Some(4));
+        }
+    }
+}
+
+#[test]
+fn thread_exception_ports_validate_rights_and_replace_only_selected_masks() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let msg = p.loaded.initial_sp - 1024;
+    let thread = wsm::runtime::MACH_PORT_THREAD_SELF;
+    let reply = trap(&mut p, -26, &[]) as u32;
+    let handler = p.ipc.allocate(1).unwrap();
+    let set = |name: u32, mask: u32| {
+        [
+            0x8000_1513u32, 60, thread, reply, 0, 3613, 1, name, 0, 19 << 16, 0, 1, mask,
+            0x8000_0002, 1,
+        ]
+    };
+    let send = |p: &mut wsm::runtime::DarwinProcess, words: &[u32]| {
+        let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(p.vm.guest_write_bytes(msg, &bytes));
+        trap(p, -31, &[msg, 3, bytes.len() as u64, 960, reply as u64, 0, 0])
+    };
+    assert_eq!(send(&mut p, &set(handler, 2)), 0x1000_000a);
+    assert_eq!(p.ipc.insert(handler, handler, 20), 0);
+    let mut bad = set(handler, 2);
+    bad[6] = 0;
+    assert_eq!(send(&mut p, &bad), 0);
+    assert_eq!(p.vm.read_u32(msg + 32), Some((-304i32) as u32));
+    assert_eq!(send(&mut p, &set(handler, 6)), 0);
+    assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+    assert_eq!(send(&mut p, &set(0, 4)), 0);
+    assert_eq!(p.vm.read_u32(msg + 32), Some(0));
+    let get = [0x1513u32, 36, thread, reply, 0, 3614, 0, 1, 6];
+    assert_eq!(send(&mut p, &get), 0);
+    for (off, expected) in [
+        (4, 436), (20, 3714), (24, 32), (28, handler), (420, 1),
+        (424, 2), (428, 0x8000_0002), (432, 1),
+    ] {
+        assert_eq!(p.vm.read_u32(msg + off), Some(expected));
+    }
+    assert_eq!(p.ipc.refs(handler, 0), Ok(2));
+    for options in [1, 3] {
+        let bytes: Vec<_> = get.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(p.vm.guest_write_bytes(msg, &bytes));
+        let kr = trap(&mut p, -31, &[msg, options, 36, 40, reply as u64, 0, 0]);
+        assert_eq!(kr == 0, options == 1);
+        assert_eq!(p.ipc.refs(handler, 0), Ok(2));
+    }
+    assert_eq!(send(&mut p, &set(0, 2)), 0);
+    assert_eq!(send(&mut p, &get), 0);
+    assert_eq!(p.vm.read_u32(msg + 420), Some(0));
+}
+
+#[test]
 fn thread_extended_policy_roundtrips_and_preserves_the_default() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();
