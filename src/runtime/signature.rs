@@ -2,6 +2,7 @@
 //! These are guest metadata, never Windows permissions.
 use super::*;
 use sha2::{Digest, Sha256};
+use wsm_fwprep::{manifest::PrepManifest, trust_cache::{self, Cryptex}};
 
 const CS_OPS_STATUS: u32 = 0;
 const CS_OPS_VALIDATION_CATEGORY: u32 = 17;
@@ -25,7 +26,6 @@ struct CodeSignature<'a> {
 }
 
 fn static_trust_cache(runtime: &std::path::Path) -> Option<Vec<u8>> {
-    use wsm_fwprep::{manifest::PrepManifest, trust_cache};
     let manifest = PrepManifest::read_from_file(runtime.join("manifest.json")).ok()?;
     let expected = manifest.static_trust_cache_sha256?;
     let bytes = std::fs::read(runtime.join(trust_cache::FILENAME)).ok()?;
@@ -33,8 +33,25 @@ fn static_trust_cache(runtime: &std::path::Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn cryptex_volume(path: &str) -> Option<Cryptex> {
+    let relative = path.strip_prefix("/System/Volumes/Preboot/Cryptexes/")?;
+    match relative.split_once('/')?.0 {
+        "OS" => Some(Cryptex::System),
+        "App" => Some(Cryptex::App),
+        _ => None,
+    }
+}
+
+fn cryptex_trust_cache(runtime: &std::path::Path, volume: Cryptex) -> Option<Vec<u8>> {
+    let manifest = PrepManifest::read_from_file(runtime.join("manifest.json")).ok()?;
+    let expected = manifest.cryptex_trust_cache_sha256.get(&volume)?;
+    let bytes = std::fs::read(runtime.join(volume.filename())).ok()?;
+    trust_cache::verify_payload(&bytes, expected).ok()?;
+    Some(bytes)
+}
+
 // Only use platform metadata for a CodeDirectory listed in this firmware's
-// static cache. A path on the System volume alone does not establish identity.
+// matching cache. A path on the System volume alone does not establish identity.
 fn platform_image(sig: &CodeSignature<'_>, cache: &[u8]) -> bool {
     let cd = sig.directory;
     if cd.len() < 44 || cd[36..38] != [32, 2] || !matches!(cd[39], 12 | 14) {
@@ -262,6 +279,24 @@ pub(super) fn storage_classes(vfs: &mut GuestVfs, image: &LoadedImage) -> Vec<St
 }
 
 impl DarwinProcess {
+    // Cryptex executables are indexed firmware too. Their canonical paths
+    // reside on Preboot, even when launched through /System/Library. Read
+    // the original metadata without inferring platform trust from the mount.
+    fn signature_image(&mut self, pid: u32) -> Result<(Option<Cryptex>, Vec<u8>), i32> {
+        let (image, _, _) = self.ipc.image(pid).ok_or(3)?;
+        let st = self.vfs.stat("/", &image, true)?;
+        let volume = match st.dev {
+            crate::vfs::GUEST_DEV_ROOTFS => None,
+            crate::vfs::GUEST_DEV_PREBOOT => Some(cryptex_volume(&st.canonical_path).ok_or(ENOENT)?),
+            _ => return Err(ENOENT),
+        };
+        if st.size > 128 << 20 {
+            return Err(ENOENT);
+        }
+        let bytes = std::fs::read(st.host_path.ok_or(ENOENT)?).map_err(files::errno)?;
+        Ok((volume, bytes))
+    }
+
     /// Only the current, verified guest image can authorize a task-token
     /// conversion. Never consult a caller-supplied path or Data overlay.
     pub(super) fn can_resolve_control_token(&mut self) -> bool {
@@ -305,12 +340,7 @@ impl DarwinProcess {
         len: usize,
     ) -> Result<(), i32> {
         let pid = if pid == 0 { self.ipc.pid() } else { pid };
-        let (image, _, _) = self.ipc.image(pid).ok_or(3)?;
-        let st = self.vfs.stat("/", &image, true)?;
-        if st.dev != crate::vfs::GUEST_DEV_ROOTFS || st.size > 128 << 20 {
-            return Err(ENOENT);
-        }
-        let file = std::fs::read(st.host_path.ok_or(ENOENT)?).map_err(files::errno)?;
+        let (volume, file) = self.signature_image(pid)?;
         if op == CS_OPS_PIDOFFSET {
             if len < 8 {
                 return Err(ERANGE);
@@ -330,12 +360,16 @@ impl DarwinProcess {
             if len < 4 {
                 return Err(ERANGE);
             }
-            let cache = self
-                .static_trust
-                .get_or_init(|| static_trust_cache(&self.vfs.runtime_dir));
-            let platform = sig
-                .as_ref()
-                .is_some_and(|s| cache.as_ref().is_some_and(|c| platform_image(s, c)));
+            let platform = sig.as_ref().is_some_and(|sig| {
+                if let Some(volume) = volume {
+                    cryptex_trust_cache(&self.vfs.runtime_dir, volume)
+                        .is_some_and(|cache| platform_image(sig, &cache))
+                } else {
+                    self.static_trust
+                        .get_or_init(|| static_trust_cache(&self.vfs.runtime_dir))
+                        .as_ref().is_some_and(|cache| platform_image(sig, cache))
+                }
+            });
             let value = if op == CS_OPS_VALIDATION_CATEGORY {
                 if platform { 1 } else { 0 } // PLATFORM / INVALID
             } else if platform {
@@ -404,13 +438,18 @@ impl DarwinProcess {
             return Err(ERANGE);
         }
         let pid = if pid == 0 { self.ipc.pid() } else { pid };
-        let (image, _, _) = self.ipc.image(pid).ok_or(3)?;
-        let st = self.vfs.stat("/", &image, true)?;
-        if st.dev != crate::vfs::GUEST_DEV_ROOTFS || st.size > 128 << 20 {
-            return Err(ENOENT);
+        let (volume, file) = self.signature_image(pid)?;
+        let blob = entitlements(&file, der);
+        if let (Some(volume), Some(_)) = (volume, blob) {
+            // Older prepared runtimes can lack one or both Cryptex caches.
+            // Never return unverified Preboot entitlements to guest services.
+            let sig = code_signature(&file).ok_or(ENOENT)?;
+            let cache = cryptex_trust_cache(&self.vfs.runtime_dir, volume).ok_or(ENOENT)?;
+            if !platform_image(&sig, &cache) {
+                return Err(ENOENT);
+            }
         }
-        let file = std::fs::read(st.host_path.ok_or(ENOENT)?).map_err(files::errno)?;
-        let bytes = entitlements(&file, der).unwrap_or(&[0; 8]);
+        let bytes = blob.unwrap_or(&[0; 8]);
         if self.trace_syscalls {
             eprintln!(
                 "[wsm] csops pid={pid} der={der} bytes={} capacity={len}",
@@ -508,6 +547,30 @@ mod tests {
                 platform_image(&code_signature(&file).unwrap(), &cache),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local runtime with the OS and App cryptex trust caches"]
+    fn firmware_cryptex_helpers_match_only_their_volume() {
+        let runtime = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
+        let dir = std::path::Path::new(&runtime);
+        let mut vfs = GuestVfs::open(dir).unwrap();
+        let paths = [
+            "/Applications/Safari.app/Contents/MacOS/Safari",
+            "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+        ];
+        let files = paths.map(|path| vfs.stat("/", path, true).unwrap());
+        for (i, st) in files.iter().enumerate() {
+            assert_eq!(st.dev, crate::vfs::GUEST_DEV_PREBOOT);
+            let file = std::fs::read(st.host_path.as_ref().unwrap()).unwrap();
+            let sig = code_signature(&file).unwrap();
+            assert!(entitlements(&file, true).is_some());
+            for (j, target) in files.iter().enumerate() {
+                let volume = cryptex_volume(&target.canonical_path).unwrap();
+                let cache = cryptex_trust_cache(dir, volume).unwrap();
+                assert_eq!(platform_image(&sig, &cache), i == j, "{}", paths[i]);
+            }
         }
     }
 

@@ -144,6 +144,18 @@ cargo run --locked -p wsm-fwprep --release -- verify --dir runtime-out
 cargo test --locked --release --test phase2_firmware -- safari_bundle --ignored
 ```
 
+### Safari 能启动但页面空白
+
+Safari 和 WebKit 分别位于 App 和 System Cryptex。WSM 需要这两个卷对应的信任缓存来核对程序签名和权限。新版 `install` 和 `app-cryptex` 会从同一份 IPSW 提取这些缓存。
+
+如果旧目录中已有 Safari，但 `runtime-out/manifest.json` 缺少 `cryptex_trust_cache_sha256`，先关闭 WSM，再用原固件补齐信任缓存。此操作保留账户、浏览记录和应用数据。
+
+```powershell
+cargo run --locked -p wsm-fwprep --release -- trust-cache --ipsw $ipsw --dir runtime-out
+cargo run --locked -p wsm-fwprep --release -- verify --dir runtime-out
+cargo test --locked --release --lib firmware_cryptex_helpers -- --ignored
+```
+
 ## 设计资料
 
 - [开发路线图与阶段规划（Phase 0 – Phase 6）](docs/07-roadmap.md)定义从固件准备管线、Mach-O 装载、跨任务 Mach IPC 到桌面合成的里程碑与验收标准。

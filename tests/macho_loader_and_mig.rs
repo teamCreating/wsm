@@ -14,6 +14,39 @@ use wsm::vfs::GuestVfs;
 use wsm::vm::VmSpace;
 
 #[test]
+fn csops_reads_preboot_metadata_without_granting_platform_status() {
+    let fixture = Fixture::new();
+    let preboot = "System/Volumes/Preboot/Cryptexes/OS";
+    fs::create_dir_all(fixture.0.join("rootfs").join(preboot)).unwrap();
+    for (path, guest, expected) in [
+        ("rootfs/System/Volumes/Preboot/Cryptexes/OS", preboot, 0),
+        ("Data/private/tmp", "private/tmp", 2), // ENOENT for a writable copy
+    ] {
+        fs::copy(fixture.0.join("rootfs/bin/testprog"), fixture.0.join(path).join("helper"))
+            .unwrap();
+        let mut proc = wsm::runtime::DarwinProcess::spawn(
+            &fixture.0,
+            "/",
+            &format!("/{guest}/helper"),
+            &[],
+            &[],
+            true,
+            false,
+        )
+        .unwrap();
+        let buf = proc.ctx.sp - 128;
+        assert_eq!(trap(&mut proc, 169, &[0, 6, buf, 8]), expected);
+        if expected == 0 {
+            assert_eq!(proc.vm.read_u64(buf), Some(0x1000)); // Fat slice offset
+        }
+        assert!(proc.vm.write_u32(buf, u32::MAX));
+        assert_eq!(trap(&mut proc, 169, &[0, 0, buf, 4]), expected);
+        assert_eq!(proc.vm.read_u32(buf), Some(if expected == 0 { 0 } else { u32::MAX }));
+        assert_eq!(trap(&mut proc, 169, &[0, 16, buf, 8]), expected);
+    }
+}
+
+#[test]
 fn fat_arm64e_loader_kernel_args_and_mig_bootstrap_null() {
     let fixture = Fixture::new();
     let tmp = &fixture.0;
