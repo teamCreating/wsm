@@ -63,7 +63,9 @@ Windows x64 使用固定版本的 Dynarmic 子模块。Dynarmic 负责译码和�
 2. [装载器](../src/loader.rs)核对原件和副本的 UUID、映射表和滑移信息。[虚拟内存](../src/vm/cache_fixups.rs)首次读取相关页面时核对认证槽中的目标，按原始记录和客体储存地址签名。重定位页仅属于当前进程，首次写入时复制，磁盘文件保持不变。未通过核对的页面不能读取。
 3. Dynarmic 的认证调用分别返回成功状态和 64 位结果，允许客体正常使用 `-1` 和 `-2`。校验失败在原指令处报告异常，认证分支不会跳转，认证加载不会读内存。`bsdthread_register` 在登记前验证带签名的线程和工作队列入口，并检查目标可执行。
 
-在仓库根目录执行 `cargo test --locked --release --test vm_and_dynarmic --test loader_semantics --test phase4_threads --test fp16_arithmetic --test fp16_compare --test fp16_conversion` 可验证签名往返、失败路径、共享缓存重定位、线程注册以及 Dynarmic 原生 FEAT_FP16 指令。FP16 不再经过 WSM Rust 回退路径，译码、舍入和异常标志均由 Dynarmic 后端负责。
+在仓库根目录执行 `cargo test --locked --release --test vm_and_dynarmic --test loader_semantics --test phase4_threads --test fp16_arithmetic --test fp16_compare --test fp16_conversion` 可验证签名往返、失败路径、共享缓存重定位、线程注册以及 Dynarmic 原生 FEAT_FP16 和 FEAT_FRINTTS 指令。
+
+Dynarmic 直接译码并执行 FP16 和 FRINTTS 指令。JavaScriptCore 生成的 `FRINT32Z D31, D0` 与其他 `FRINT32X/Z`、`FRINT64X/Z` 标量和向量指令共用舍入逻辑。每个有效通道先舍入，再判断有符号整数范围。越界或输入为 NaN、无穷大时，结果为对应的有符号最小值，该通道置 `IOC`。仅范围内的非精确舍入置 `IXC`。用 `cargo test --locked --release --test vm_and_dynarmic frintts` 可单独复测。
 
 x64 分派器在查找和编译客体块时切换到宿主 MXCSR，并在执行客体块前恢复客体 MXCSR。`vm_and_dynarmic` 的 pairwise FADDP 用例覆盖了快速分派缓存未命中后的异常标志，信号 NaN 仅置位 `IOC`。
 

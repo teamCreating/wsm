@@ -25,6 +25,173 @@ fn map_code(vm: &mut VmSpace, base: u64, words: &[u32]) {
 }
 
 #[test]
+fn dynarmic_frintts_javascriptcore_scalar_and_flags() {
+    const DZC: u32 = 1 << 1;
+    const IXC: u32 = 1 << 4;
+    const IOC: u32 = 1;
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0x1e68_401f, // frint32z d31, d0 emitted by JavaScriptCore
+            SVC_80,
+            0x1e69_c01f, // frint64x d31, d0
+            SVC_80,
+            0x1e68_c01f, // frint32x d31, d0
+            SVC_80,
+            0x1e69_401f, // frint64z d31, d0
+            SVC_80,
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let min32 = f64::from(i32::MIN);
+    let min64 = i64::MIN as f64;
+    for (offset, mode, input, expected, flags) in [
+        (0, 1, -0.25f64, -0.0f64, IXC),
+        (0, 1, 2147483647.75, 2147483647.0, IXC),
+        (0, 0, -min32, min32, IOC),
+        (0, 0, min32, min32, 0),
+        (0, 0, f64::NAN, min32, IOC),
+        (8, 0, 2.5, 2.0, IXC),
+        (8, 1, 2.1, 3.0, IXC),
+        (8, 2, -2.1, -3.0, IXC),
+        (8, 3, -2.9, -2.0, IXC),
+        (8, 0, -min32, -min32, 0),
+        (8, 0, -min64, min64, IOC),
+        (8, 0, f64::INFINITY, min64, IOC),
+        (8, 0, min64, min64, 0),
+        // Invalid rounding suppresses IXC for that lane. A result exactly
+        // equal to the signed minimum is still valid.
+        (16, 0, 2147483647.5, min32, IOC),
+        (16, 2, min32 - 0.25, min32, IOC),
+        (16, 0, min32 - 0.5, min32, IXC),
+        (16, 1, f64::from_bits(1), 1.0, IXC),
+        (24, 2, -2.75, -2.0, IXC),
+        (24, 2, -0.0, -0.0, 0),
+        (24, 0, f64::NEG_INFINITY, min64, IOC),
+    ] {
+        let mut ctx = ThreadContext {
+            pc: text + offset,
+            fpcr: mode << 22,
+            fpsr: DZC,
+            ..Default::default()
+        };
+        ctx.v[0] = [input.to_bits(), u64::MAX];
+        ctx.v[31] = [u64::MAX; 2];
+        let mut block = ctx.clone();
+        let exit = cpu.step_one(&mut vm, &clock, &mut ctx);
+        assert!(matches!(exit, StepExit::Halted { .. }), "{exit:?}");
+        assert_eq!(ctx.pc, text + offset + 4);
+        assert_eq!(ctx.v[31], [expected.to_bits(), 0]);
+        assert_eq!(ctx.fpsr, DZC | flags);
+        assert_eq!(ctx.fpcr, mode << 22);
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut block),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(block.v[31], ctx.v[31]);
+        assert_eq!(block.fpsr, ctx.fpsr);
+    }
+}
+
+#[test]
+fn dynarmic_frintts_single_precision_block_and_guest_fpsr() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0x1e28_c001, // frint32x s1, s0
+            0x1e29_4002, // frint64z s2, s0
+            0x1e29_c003, // frint64x s3, s0
+            0x1e28_4004, // frint32z s4, s0
+            0x0e21_f808, // frint64z v8.2s, v0.2s
+            0xd53b_4423, // mrs x3, fpsr
+            0x0e21_e805, // frint32z v5.2s, v0.2s
+            0xd53b_4424, // mrs x4, fpsr
+            0xd51b_443f, // msr fpsr, xzr
+            0x6e21_f806, // frint64x v6.4s, v0.4s
+            0x6e21_e807, // frint32x v7.4s, v0.4s
+            0xd53b_4425, // mrs x5, fpsr
+            SVC_80,
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: text,
+        fpcr: (1 << 24) | (1 << 22), // FZ, round toward +infinity
+        fpsr: 2,                     // DZC
+        v: [[u64::MAX; 2]; 32],
+        ..Default::default()
+    };
+    // 2.5, 2^31, signaling NaN, negative subnormal
+    let input = [0x4f00_0000_4020_0000, 0x8000_0001_7f80_0001];
+    ctx.v[0] = input;
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::Svc(0x80)
+    );
+    assert_eq!(ctx.v[0], input);
+    assert_eq!(ctx.v[1], [0x4040_0000, 0]);
+    assert_eq!(ctx.v[2], [0x4000_0000, 0]);
+    assert_eq!(ctx.v[3], ctx.v[1]);
+    assert_eq!(ctx.v[4], ctx.v[2]);
+    assert_eq!(ctx.v[8], [0x4f00_0000_4000_0000, 0]);
+    assert_eq!(ctx.v[5], [0xcf00_0000_4000_0000, 0]);
+    assert_eq!(ctx.v[6], [0x4f00_0000_4040_0000, 0x8000_0000_df00_0000]);
+    assert_eq!(ctx.v[7], [0xcf00_0000_4040_0000, 0x8000_0000_cf00_0000]);
+    assert_eq!(ctx.x[3], 0x12); // inactive lanes cannot set IOC or IDC
+    assert_eq!(ctx.x[4], 0x13); // FRINT32Z rejects 2^31
+    assert_eq!(ctx.x[5], 0x91); // MSR cleared DZC before the full vectors
+    assert_eq!(ctx.fpsr, 0x91);
+}
+
+#[test]
+fn dynarmic_frintts_vector_in_place_and_reserved_encoding() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let text = 0x1_0000_0000;
+    map_code(
+        &mut vm,
+        text,
+        &[
+            0x6e21_e800, // frint32x v0.4s, v0.4s
+            0x0e21_f800, // frint64z v0.2s, v0.2s
+            0x6e61_f800, // frint64x v0.2d, v0.2d
+            0x0e61_e800, // reserved 1D encoding
+            0x1ee8_4000, // reserved scalar half precision
+            0x1ea9_c000, // reserved scalar type 10
+        ],
+    );
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: text,
+        fpcr: 1 << 24,
+        ..Default::default()
+    };
+    // -subnormal, 1.5, +Inf, -2.5
+    ctx.v[0] = [0x3fc0_0000_8000_0001, 0xc020_0000_7f80_0000];
+    cpu.step_one(&mut vm, &clock, &mut ctx);
+    assert_eq!(ctx.v[0], [0x4000_0000_8000_0000, 0xc000_0000_cf00_0000]);
+    assert_eq!(ctx.fpsr, 0x91); // IDC | IXC | IOC
+    cpu.step_one(&mut vm, &clock, &mut ctx);
+    assert_eq!(ctx.v[0], [0x4000_0000_8000_0000, 0]);
+    ctx.v[0] = [3.5f64.to_bits(), (-4.5f64).to_bits()];
+    cpu.step_one(&mut vm, &clock, &mut ctx);
+    assert_eq!(ctx.v[0], [4.0f64.to_bits(), (-4.0f64).to_bits()]);
+    for offset in [12, 16, 20] {
+        ctx.pc = text + offset;
+        let exit = cpu.step_one(&mut vm, &clock, &mut ctx);
+        assert!(matches!(exit, StepExit::UndefinedInsn { pc, .. } if pc == text + offset));
+    }
+}
+
+#[test]
 fn dynarmic_fcmgt_fp16_respects_active_lanes_fpcr_and_fpsr() {
     const FZ16: u32 = 1 << 19;
     const IOC: u32 = 1;
