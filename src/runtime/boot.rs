@@ -110,6 +110,8 @@ const MINIMAL_DEMAND_AGENTS: &[&str] = &[
 // can have clients during login. See docs/phase5-login-services.md.
 const DEMAND_DAEMONS: &[&str] = &[
     "com.apple.SCHelper",
+    "com.apple.mDNSResponder",
+    "com.apple.ContainerMigrationService",
     "com.apple.installandsetup.systemmigrationd",
     "com.apple.bsd.dirhelper",
     "com.apple.xpc.roleaccountd",
@@ -124,6 +126,9 @@ const DEMAND_DAEMONS: &[&str] = &[
     "com.apple.printtool.daemon",
 ];
 const DEMAND_AGENTS: &[&str] = &[
+    // libsystem_secinit asks for migration on first creation of a sandbox
+    // container. Keep the firmware's per-user session restrictions intact.
+    "com.apple.ContainerMigrationService",
     "com.apple.mbbackgrounduseragent",
     "com.apple.mbfloagent",
     "com.apple.mbuseragent",
