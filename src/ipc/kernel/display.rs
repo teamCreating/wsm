@@ -1,8 +1,10 @@
 //! A display shares the session's task IDs and wakeups. The queue owns each
 //! committed image until its consumer acknowledges or disconnects.
+mod cursor;
 use super::*;
 use crate::ipc::display::{Display, View};
 use crate::surface::SurfaceDesc;
+use cursor::{Cursor, ImageRect};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -27,6 +29,7 @@ pub(super) struct DisplayState {
 
 struct Entry {
     desc: SurfaceDesc,
+    image: Option<ImageRect>,
     mapping: Arc<SharedMapping>,
     state: SharedMapping,
     refs: BTreeMap<Id, u32>,
@@ -160,6 +163,7 @@ impl DisplayState {
             id,
             Entry {
                 desc,
+                image: None,
                 mapping: Arc::new(mapping),
                 state,
                 refs: BTreeMap::new(),
@@ -308,6 +312,11 @@ impl Kernel {
                     display.complete();
                     break;
                 }
+                Display::SetImageOriginAndExtents(id, image) => {
+                    let entry = display.owned(task, id)?;
+                    entry.image = ImageRect::checked(entry.desc.planes[0], image)?;
+                    break;
+                }
                 Display::UseCount(id, increment) => {
                     let entry = display.owned(task, id)?;
                     // The state mapping lives for this entire operation. IOSurface
@@ -354,7 +363,7 @@ pub(super) struct Presenter {
     nonuniform_count: u64,
     widespread: bool,
     widespread_count: u64,
-    cursor: Option<(u32, u32, Vec<u8>)>,
+    cursor: Option<Cursor>,
     capture_dir: Option<PathBuf>,
     watch: Option<FrameWatch>,
     pub(super) change_qpc: u64,
@@ -602,33 +611,39 @@ impl Presenter {
             || self.widespread && matches!(self.widespread_count, 1 | 8 | 64)
     }
 
+    fn set_cursor(&mut self, cursor: Cursor) -> Result<(), String> {
+        if let Some((_, _, window)) = &mut self.window {
+            if window.is_closed() {
+                return Err("WSM window closed".into());
+            }
+            if self
+                .cursor
+                .as_ref()
+                .is_none_or(|old| old.image != cursor.image)
+            {
+                cursor.apply(window)?;
+            }
+        }
+        self.cursor = Some(cursor);
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         kernel: &Arc<Kernel>,
         desc: &SurfaceDesc,
         mapping: &SharedMapping,
         cursor: bool,
+        image: Option<ImageRect>,
     ) -> Result<(), String> {
         let plane = desc.planes[0];
         let (w, h) = (plane.width, plane.height);
         if desc.format != crate::surface::BGRA {
             return Err(format!("unsupported scanout format {:#010x}", desc.format));
         }
-        if cursor && (w > MAX_CURSOR_EDGE || h > MAX_CURSOR_EDGE) {
-            return Err("cursor exceeds 256x256".into());
-        }
         if cursor {
-            let previous = self
-                .cursor
-                .as_ref()
-                .filter(|(cw, ch, _)| (w, h) == (*cw, *ch))
-                .map(|(_, _, bytes)| bytes.as_slice());
-            let mut pixels = Vec::new();
-            if snapshot_plane(mapping, plane, previous, &mut pixels) {
-                if let Some((_, _, window)) = &mut self.window {
-                    window.cursor(w, h, &pixels)?;
-                }
-                self.cursor = Some((w, h, pixels));
+            if let Some(next) = Cursor::snapshot(mapping, plane, image, self.cursor.as_ref())? {
+                self.set_cursor(next)?;
             } else if self
                 .window
                 .as_ref()
@@ -671,8 +686,8 @@ impl Presenter {
                     kernel.input(event);
                 }
             })?;
-            if let Some((cw, ch, bytes)) = &self.cursor {
-                window.cursor(*cw, *ch, bytes)?;
+            if let Some(cursor) = &self.cursor {
+                cursor.apply(&mut window)?;
             }
             self.window = Some((w, h, window));
         }
@@ -758,10 +773,7 @@ impl Kernel {
     ) -> Kr<()> {
         let mut presenter = self.presenter.lock().unwrap();
         if cursor && id == 0 {
-            if let Some((_, _, window)) = presenter.window.as_mut() {
-                window.cursor(0, 0, &[]).map_err(|_| 5u32)?;
-            }
-            presenter.cursor = Some((0, 0, Vec::new()));
+            presenter.set_cursor(Cursor::default()).map_err(|_| 5u32)?;
             self.state
                 .lock()
                 .unwrap()
@@ -769,7 +781,7 @@ impl Kernel {
                 .record_cursor(task, 0, destination);
             return Ok(());
         }
-        let (desc, mapping, image) = {
+        let (desc, mapping, image, rect) = {
             let mut state = self.state.lock().unwrap();
             let image = state
                 .tasks
@@ -784,10 +796,15 @@ impl Kernel {
                 return Err(TIMED_OUT);
             }
             entry.pending = true;
-            (entry.desc.clone(), Arc::clone(&entry.mapping), image)
+            (
+                entry.desc.clone(),
+                Arc::clone(&entry.mapping),
+                image,
+                entry.image,
+            )
         };
         // Neither input delivery nor other Mach traffic waits on the copy.
-        let result = presenter.submit(self, &desc, &mapping, cursor);
+        let result = presenter.submit(self, &desc, &mapping, cursor, rect);
         let mut state = self.state.lock().unwrap();
         // Pending keeps the backing alive even on simultaneous disconnect.
         let entry = state.display.surfaces.get_mut(&id).unwrap();

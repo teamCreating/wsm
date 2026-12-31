@@ -165,6 +165,7 @@ impl FdEntry {
             FdKind::FsEvents(st, watch) => FdKind::FsEvents(st.clone(), *watch),
             FdKind::Kqueue(q) => FdKind::Kqueue(q.clone()),
             FdKind::KernelEvent(socket) => FdKind::KernelEvent(socket.clone()),
+            FdKind::Socket(socket) => FdKind::Socket(socket.clone()),
             FdKind::Shm { file, stat } => FdKind::Shm {
                 file: file.try_clone().map_err(errno)?,
                 stat: stat.clone(),
@@ -224,7 +225,7 @@ impl FdEntry {
             FdKind::Dir {
                 guest_path, offset, ..
             } => (guest_path.as_str(), *offset as u64),
-            FdKind::Kqueue(_) | FdKind::Shm { .. } | FdKind::KernelEvent(_) => return Err(ENOTSUP),
+            FdKind::Kqueue(_) | FdKind::Shm { .. } | FdKind::KernelEvent(_) | FdKind::Socket(_) => return Err(ENOTSUP),
         };
         Ok(FdSnapshot {
             path: path.into(),
@@ -1377,7 +1378,7 @@ fn volume_names(dev: u32, ram: Option<&RamMount>) -> (&str, &str, &str) {
     match dev {
         GUEST_DEV_RAM => ("apfs", ram.map_or("", |m| &m.path), "/dev/disk4s1"),
         GUEST_DEV_DEVFS => ("devfs", "/dev", "devfs"),
-        GUEST_DEV_DATA => ("apfs", crate::vfs::DATA_MOUNT, "/dev/disk1"),
+        GUEST_DEV_DATA => ("apfs", crate::vfs::DATA_MOUNT, "/dev/disk1s1"),
         GUEST_DEV_PREBOOT => ("apfs", "/System/Volumes/Preboot", "/dev/disk2"),
         _ => ("apfs", "/", "/dev/disk0"),
     }

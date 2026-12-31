@@ -58,7 +58,10 @@ pub(super) fn write(file: &mut File, data: &[u8]) -> Result<usize, i32> {
 }
 
 impl DarwinProcess {
-    pub(super) fn sys_pipe(&mut self) {
+    pub(super) fn sys_pipe(&mut self, options: u32) {
+        if options & !0x01000004 != 0 {
+            return self.set_bsd_err(EINVAL);
+        }
         if self.fds.len() > 10238 {
             return self.set_bsd_err(24);
         }
@@ -69,8 +72,8 @@ impl DarwinProcess {
         let mut install = |file, flags| {
             self.alloc_fd(FdEntry {
                 kind: FdKind::Pipe(file),
-                flags,
-                cloexec: false,
+                flags: flags | (options & 4),
+                cloexec: options & 0x01000000 != 0,
             })
         };
         let (r, w) = (install(reader, 0), install(writer, 1));

@@ -13,6 +13,7 @@ mod events;
 pub(crate) mod files;
 mod fsevents;
 mod kernel_event;
+pub(crate) mod net;
 mod threads;
 use crate::ipc::Client;
 
@@ -111,6 +112,7 @@ enum FdKind {
     },
     Kqueue(events::Queue),
     KernelEvent(kernel_event::Socket),
+    Socket(net::Socket),
     FsEvents(GuestStat, Option<u32>),
 }
 
@@ -913,6 +915,9 @@ impl DarwinProcess {
                 Err(err) => self.set_bsd_err(err),
             },
             // read(fd, buf, count) / read_nocancel
+            3 | 4 | 120 | 121 | 396 | 397 | 411 | 412 if self.socket(a0 as i32).is_some() => {
+                self.network_syscall(num, [a0, a1, a2, a3, 0, 0])
+            }
             3 | 396 => self.sys_read(a0 as i32, a1, a2 as usize),
             // write(fd, buf, count) / write_nocancel
             4 | 397 => self.sys_write(a0 as i32, a1, a2 as usize),
@@ -1097,7 +1102,8 @@ impl DarwinProcess {
             }),
             // dup / dup2
             41 => self.sys_dup(a0 as i32, None),
-            42 => self.sys_pipe(),
+            42 => self.sys_pipe(0),
+            148 => self.sys_pipe(a1 as u32),
             90 => self.sys_dup(a0 as i32, Some(a1 as i32)),
             // sigaction / sigprocmask / sigaltstack / __disable_threadsignal
             46 | 48 | 53 | 331 => self.set_bsd_ok(0),
@@ -1110,7 +1116,11 @@ impl DarwinProcess {
             {
                 self.fs_ioctl(a0 as i32, a1 as u32, a2)
             }
-            54 | 97 | 105 | 118 => self.kernel_event_syscall(num, [a0, a1, a2, a3, a4]),
+            97 if a0 as u32 == 32 => self.kernel_event_syscall(num, [a0, a1, a2, a3, a4]),
+            54 | 105 | 118 if self.socket(a0 as i32).is_none() => self.kernel_event_syscall(num, [a0, a1, a2, a3, a4]),
+            27..=32 | 54 | 97 | 98 | 104..=106 | 118 | 133..=135 | 230 | 401..=404 | 409 | 413 | 417 | 447 => {
+                self.network_syscall(num, [a0, a1, a2, a3, a4, a5])
+            }
             // readlink(path, buf, bufsize)
             58 => self.sys_readlinkat(DARWIN_AT_FDCWD, a0, a1, a2 as usize),
             // munmap(addr, len)
@@ -2057,7 +2067,11 @@ impl DarwinProcess {
             // F_GETFL
             3 => {
                 if let Some(e) = self.fds.get(&fd) {
-                    self.set_bsd_ok(e.flags as u64);
+                    let flags = match &e.kind {
+                        FdKind::Socket(s) => s.flags(),
+                        _ => e.flags,
+                    };
+                    self.set_bsd_ok(flags as u64);
                 } else {
                     self.set_bsd_err(EBADF);
                 }
@@ -2066,6 +2080,7 @@ impl DarwinProcess {
             4 => {
                 if let Some(e) = self.fds.get_mut(&fd) {
                     e.flags = (e.flags & !0x4c) | (arg as u32 & 0x4c);
+                    if let FdKind::Socket(s) = &e.kind {s.set_flags(e.flags);}
                     self.set_bsd_ok(0);
                 } else {
                     self.set_bsd_err(EBADF);
@@ -2475,6 +2490,9 @@ impl DarwinProcess {
 
     fn query_sysctl(&mut self, mib: &[i32], oldp: u64, oldlenp: u64) {
         let bytes = match mib {
+            [4, 17, 0, family, kind @ (3 | 6), index] => {
+                Some(net::interfaces(*family, *kind == 6, *index))
+            }
             // CTL_KERN (1)
             [1, 1] => Some(b"Darwin\0".to_vec()), // kern.ostype
             [1, 2] => Some(b"26.3.0\0".to_vec()), // kern.osrelease
@@ -2650,6 +2668,23 @@ impl DarwinProcess {
         buf_va: u64,
         bufsize: usize,
     ) {
+        // PROC_INFO_CALL_SET_DYLD_INFO. dyld switches to the shared-cache
+        // copy and eventually makes its bootstrap mapping inaccessible.
+        if callnum == 15 {
+            if pid as u32 != self.ipc.pid() {
+                return self.set_bsd_err(EPERM);
+            }
+            let base = align_down_16k(buf_va);
+            let Some(end) = buf_va.checked_add(bufsize as u64).filter(|&v| v <= crate::vm::GUEST_VA_MAX) else {
+                return self.set_bsd_err(EFAULT);
+            };
+            if bufsize == 0 || self.vm.entry_protection(base, crate::vm::align_up_16k(end) - base).unwrap_or(0) & PROT_READ == 0 {
+                return self.set_bsd_err(EFAULT);
+            }
+            self.loaded.dyld_all_image_infos = buf_va;
+            self.loaded.dyld_all_image_infos_size = bufsize as u64;
+            return self.set_bsd_ok(0);
+        }
         if callnum == 7 {
             // PROC_INFO_CALL_TERMINATE returns the signal sent. Without
             // dirty tracking, XNU requests normal termination via SIGTERM.
@@ -2741,8 +2776,6 @@ impl DarwinProcess {
             }
             self.set_bsd_ok(0);
         } else {
-            // Do NOT clobber input buffers (e.g. callnum=15 PROC_INFO_CALL_SET_DYLD_INFO passes
-            // a pointer to `dyld_all_image_infos`).
             self.set_bsd_ok(0);
         }
     }
@@ -2771,6 +2804,8 @@ fn encode_stat64(
     b[16..20].copy_from_slice(&st.uid.to_le_bytes()); // st_uid
     b[20..24].copy_from_slice(&st.gid.to_le_bytes()); // st_gid
     let rdev: u32 = match st.canonical_path.as_str() {
+        "/dev/disk1s1" => crate::vfs::GUEST_DEV_DATA,
+        "/dev/rdisk1s1" => 0x0e00_0002,
         "/dev/disk3" => 0x0100_0003,
         "/dev/rdisk3" => 0x0e00_0003,
         "/dev/disk4" => 0x0100_0004,

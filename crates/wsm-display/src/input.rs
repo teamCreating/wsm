@@ -35,7 +35,7 @@ fn usage(scan: u8, extended: bool) -> Option<u16> {
 }
 
 use std::collections::BTreeSet;
-use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::{Controls::WM_MOUSELEAVE, WindowsAndMessaging::*};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Input {
@@ -48,33 +48,59 @@ pub enum Input {
 pub(super) struct Keys {
     pressed: BTreeSet<u16>,
     pub buttons: u32,
-    point: (f64, f64),
+    point: Option<(f64, f64)>,
     pub events: Vec<Input>,
 }
 
 impl Keys {
-    fn pointer(&mut self, buttons: u32) {
+    fn pointer(&mut self, x: f64, y: f64, buttons: u32) {
+        if self.point == Some((x, y)) && self.buttons == buttons {
+            return;
+        }
+        self.point = Some((x, y));
         self.buttons = buttons;
-        self.events.push(Input::Pointer {
-            x: self.point.0,
-            y: self.point.1,
-            buttons,
-        });
+        self.events.push(Input::Pointer { x, y, buttons });
     }
 
-    pub fn message(&mut self, msg: u32, w: usize, l: isize, width: i32, height: i32) {
+    fn leave(&mut self) {
+        if self.buttons != 0
+            && let Some((x, y)) = self.point
+        {
+            self.pointer(x, y, 0);
+        }
+        self.point = None;
+    }
+
+    /// Return true when this message takes the pointer outside the client.
+    pub fn message(&mut self, msg: u32, w: usize, l: isize, width: i32, height: i32) -> bool {
         match msg {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
-                let normalized = |value: i16, size: i32| {
-                    (value as f64 / (size - 1).max(1) as f64).clamp(0.0, 1.0)
+                // With capture, Windows keeps sending signed client coordinates
+                // outside the window. Never turn these into motion along an edge.
+                let (x, y) = (l as i16 as i32, (l >> 16) as i16 as i32);
+                if !(0..width).contains(&x) || !(0..height).contains(&y) {
+                    self.leave();
+                    return true;
+                }
+                // A button held across re-entry belongs to Windows until a new
+                // press here. A move can still report a missed remote button-up.
+                let mask = ((w & 3) | ((w >> 2) & 0x1c)) as u32;
+                let held = self.buttons & mask;
+                let extra = ((w >> 16) as u32 & 3) << 3;
+                let buttons = match msg {
+                    WM_LBUTTONDOWN => held | 1,
+                    WM_RBUTTONDOWN => held | 2,
+                    WM_MBUTTONDOWN => held | 4,
+                    WM_XBUTTONDOWN => held | extra,
+                    WM_LBUTTONUP => held & !1,
+                    WM_RBUTTONUP => held & !2,
+                    WM_MBUTTONUP => held & !4,
+                    WM_XBUTTONUP => held & !extra,
+                    _ => held,
                 };
-                self.point = (
-                    normalized(l as i16, width),
-                    normalized((l >> 16) as i16, height),
-                );
-                let mask = (w & 3) | ((w >> 2) & 0x1c);
-                self.pointer(mask as u32);
+                let normalized = |value: i32, size: i32| value as f64 / (size - 1).max(1) as f64;
+                self.pointer(normalized(x, width), normalized(y, height), buttons);
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let delta = (w >> 16) as i16 as f64 / WHEEL_DELTA as f64;
@@ -96,18 +122,17 @@ impl Keys {
                     self.events.push(Input::Key { usage, down });
                 }
             }
-            WM_KILLFOCUS | WM_CAPTURECHANGED | WM_CLOSE => {
-                if self.buttons != 0 {
-                    self.pointer(0);
-                }
-                if msg != WM_CAPTURECHANGED {
-                    for usage in std::mem::take(&mut self.pressed) {
-                        self.events.push(Input::Key { usage, down: false });
-                    }
+            WM_MOUSELEAVE | WM_CANCELMODE => self.leave(),
+            WM_CAPTURECHANGED if self.buttons != 0 => self.leave(),
+            WM_KILLFOCUS | WM_CLOSE => {
+                self.leave();
+                for usage in std::mem::take(&mut self.pressed) {
+                    self.events.push(Input::Key { usage, down: false });
                 }
             }
             _ => {}
         }
+        msg == WM_MOUSELEAVE
     }
 }
 
@@ -126,7 +151,7 @@ mod tests {
         assert_eq!(usage(0xff, false), None);
         let mut k = Keys::default();
         k.message(WM_KEYDOWN, 0, 0x1e << 16, 4, 5);
-        k.message(WM_MOUSEMOVE, 0x71, 0x0800_ffff, 4, 5);
+        k.message(WM_LBUTTONDOWN, 1, 4 << 16, 4, 5);
         k.message(WM_MOUSEHWHEEL, 0xffc4_0000, 0, 4, 5);
         k.message(WM_KILLFOCUS, 0, 0, 4, 5);
         assert_eq!(
@@ -139,7 +164,7 @@ mod tests {
                 Input::Pointer {
                     x: 0.,
                     y: 1.,
-                    buttons: 29
+                    buttons: 1
                 },
                 Input::Scroll { x: -0.5, y: 0. },
                 Input::Pointer {
@@ -152,6 +177,68 @@ mod tests {
                     down: false
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn leaving_releases_once_at_last_client_position_and_reentry_is_a_move() {
+        for outside in [5 << 16, 0xffff_0000, 4, 0xffff] {
+            let mut k = Keys::default();
+            let last = (4 << 16) | 3;
+            k.message(WM_LBUTTONDOWN, 1, last, 4, 5);
+            k.message(WM_MOUSEMOVE, 1, outside, 4, 5);
+            k.message(WM_CAPTURECHANGED, 0, 0, 4, 5);
+            k.message(WM_MOUSELEAVE, 0, 0, 4, 5);
+            k.message(WM_MOUSEMOVE, 1, outside, 4, 5);
+            k.message(WM_MOUSEMOVE, 1, last, 4, 5);
+            k.message(WM_LBUTTONUP, 0, last, 4, 5);
+            assert_eq!(
+                k.events,
+                [1, 0, 0].map(|buttons| Input::Pointer {
+                    x: 1.,
+                    y: 1.,
+                    buttons
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_a_drag_does_not_release_the_keyboard() {
+        let mut k = Keys::default();
+        k.message(WM_KEYDOWN, 0, 0x1e << 16, 1, 1);
+        k.message(WM_RBUTTONDOWN, 2, 0, 1, 1);
+        assert!(k.message(WM_MOUSELEAVE, 0, 0, 1, 1));
+        assert_eq!(k.buttons, 0);
+        assert!(k.pressed.contains(&4));
+        k.message(WM_LBUTTONDOWN, 1, 0, 1, 1);
+        k.message(WM_LBUTTONUP, 1, 0, 1, 1);
+        assert_eq!(k.buttons, 0);
+    }
+
+    #[test]
+    fn repeated_remote_moves_preserve_button_transitions() {
+        let mut k = Keys::default();
+        for (msg, w) in [
+            (WM_MOUSEMOVE, 0),
+            (WM_MOUSEMOVE, 0),
+            (WM_LBUTTONDOWN, 1),
+            (WM_MBUTTONDOWN, 0x11),
+            (WM_XBUTTONDOWN, 0x10031),
+            (WM_XBUTTONDOWN, 0x20071),
+            (WM_MOUSEMOVE, 0x71),
+            (WM_MOUSEMOVE, 0),
+            (WM_MOUSEMOVE, 0),
+        ] {
+            k.message(msg, w, 0, 1, 1);
+        }
+        assert_eq!(
+            k.events,
+            [0, 1, 5, 13, 29, 0].map(|buttons| Input::Pointer {
+                x: 0.,
+                y: 0.,
+                buttons
+            })
         );
     }
 }

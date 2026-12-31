@@ -405,6 +405,18 @@ fn mig_host_clock_and_task_info_validate_endpoints() {
     assert_eq!(p.vm.read_u32(msg + 32), Some((-303i32) as u32));
     call(&mut p, MACH_PORT_TASK_SELF, 3405, 40, 15, 8);
     assert_eq!(p.vm.read_u32(msg + 60), Some(p.ipc.pid()));
+    // The shared-cache dyld registers a new image list after bootstrap.
+    let pid = p.ipc.pid() as u64;
+    let info = msg - 512;
+    assert!(p.vm.write_u32(info, 17));
+    assert_eq!(trap(&mut p, 336, &[15, pid, 0, 0, info, 0x170]), 0);
+    assert_eq!(trap(&mut p, 336, &[15, pid, 0, 0, 0, 0x170]), 14);
+    assert_eq!(trap(&mut p, 336, &[15, pid + 1, 0, 0, info, 4]), 1);
+    call(&mut p, MACH_PORT_TASK_SELF, 3405, 40, 17, 5);
+    assert_eq!(p.vm.read_u32(msg + 36), Some(5));
+    assert_eq!(p.vm.read_u64(msg + 40), Some(info));
+    assert_eq!(p.vm.read_u64(msg + 48), Some(0x170));
+    assert_eq!(p.vm.read_u32(info), Some(17));
     call(&mut p, MACH_PORT_HOST_SELF, 206, 36, 1, 0);
     assert_eq!(p.vm.read_u32(msg + 28), Some(MACH_PORT_CLOCK_CALENDAR));
     call(&mut p, MACH_PORT_CLOCK_CALENDAR, 1000, 24, 0, 0);

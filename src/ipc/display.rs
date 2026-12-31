@@ -14,6 +14,7 @@ pub(crate) enum Display {
     Acquire(u32),
     Finish(u64),
     UseCount(u32, bool),
+    SetImageOriginAndExtents(u32, [u32; 6]),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +106,11 @@ impl Client {
     pub(crate) fn surface_use_count(&mut self, id: u32, increment: bool) -> Kr<()> {
         self.value(Request::Display(Display::UseCount(id, increment)))
             .map(drop)
+    }
+
+    pub(crate) fn set_surface_image(&mut self, id: u32, image: [u32; 6]) -> Kr<()> {
+        let request = Display::SetImageOriginAndExtents(id, image);
+        self.value(Request::Display(request)).map(drop)
     }
 
     /// Commit the current contents and hand any producer lock to the display.

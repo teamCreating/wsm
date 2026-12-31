@@ -252,7 +252,7 @@ impl DarwinProcess {
         }
         let mut values = vec![0u64; n];
         let mut bytes = Vec::new();
-        if self.trace_exec || matches!(node, KEY_STORE | SEP_MANAGER) {
+        if self.trace_exec {
             if kind == 0x52474658 && selector == 0x105 && data.len() >= 24 {
                 eprintln!(
                     "[wsm] RGFX command={:#x} size={}",
@@ -296,6 +296,13 @@ impl DarwinProcess {
                 if cap < bytes.len() {
                     return Err(0xe00002db);
                 }
+            }
+            // The persistent directory-backed Data slice is unencrypted.
+            // APFS asks for a u64 record count by zero-based volume index.
+            (DATA_CONTAINER, 0x37)
+                if kind == 0 && count == 0 && n == 0 && cap == 8 && data == [0; 4] =>
+            {
+                bytes.extend(0u64.to_le_bytes());
             }
             (APFS_CONTAINER, 0) if kind == 0 && count == 0 && n == 0 && cap == 4 => {
                 // APFSVolumeCreate supplies a UUID, optional reserve/quota,
@@ -401,6 +408,19 @@ impl DarwinProcess {
                 })?;
             }
             (3, 35) if n > 0 => values[0] = self.ipc.surface_port(scalar()?)?.into(),
+            // IOSurfaceClientSetImageOriginAndExtents passes seven u32s:
+            // surface ID, image origin, size and hotspot in surface pixels.
+            (3, 0x2e) => {
+                if count != 0 || data.len() != 28 || n != 0 || cap != 0 {
+                    return Err(BAD);
+                }
+                let id = word(data, 0);
+                if !self.iokit.surfaces.contains_key(&id) {
+                    return Err(NOT_FOUND);
+                }
+                let image = [4, 8, 12, 16, 20, 24].map(|at| word(data, at));
+                self.ipc.set_surface_image(id, image).map_err(|_| BAD)?;
+            }
             (3, 13) => {
                 bytes.resize(40, 0);
                 for (pos, val) in [(0, 63), (4, 63), (8, 262144), (16, 16384), (24, 16384)] {

@@ -109,6 +109,8 @@ const MINIMAL_DEMAND_AGENTS: &[&str] = &[
 // Admit additional app dependencies in batches. Even a Mach-only job
 // can have clients during login. See docs/phase5-login-services.md.
 const DEMAND_DAEMONS: &[&str] = &[
+    "com.apple.SCHelper",
+    "com.apple.installandsetup.systemmigrationd",
     "com.apple.bsd.dirhelper",
     "com.apple.xpc.roleaccountd",
     "com.apple.diskimagesiod.ram",
@@ -178,6 +180,9 @@ impl GraphicsJob {
 pub(super) fn prepare_data(vfs: &GuestVfs) -> io::Result<()> {
     seed_directory(vfs)?;
     if crate::system_services_enabled() {
+        if std::env::var_os("WSM_REIMS_DLL").is_some() {
+            super::net::prepare_network(&vfs.data_dir)?;
+        }
         for path in [
             "/Users",
             "/private/var/log",

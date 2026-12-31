@@ -64,6 +64,7 @@ pub struct ParsedMacho {
     pub main_entryoff: Option<u64>,
     pub uuid: Option<[u8; 16]>,
     pub all_image_infos_vmaddr: Option<u64>,
+    pub all_image_infos_size: u64,
 }
 
 /// Result of loading an executable + `/usr/lib/dyld` + `dyld_shared_cache` + Commpage into `VmSpace`.
@@ -74,6 +75,7 @@ pub struct LoadedImage {
     pub exe_mh_addr: u64,
     pub dyld_mh_addr: Option<u64>,
     pub dyld_all_image_infos: u64,
+    pub dyld_all_image_infos_size: u64,
     pub shared_cache_base: Option<u64>,
     pub shared_cache_size: u64,
     pub canonical_exe_path: String,
@@ -183,6 +185,7 @@ pub fn parse_macho64(data: &[u8]) -> Result<ParsedMacho, String> {
     let mut main_entryoff = None;
     let mut uuid = None;
     let mut all_image_infos_vmaddr = None;
+    let mut all_image_infos_size = 0;
 
     let mut pos = 32usize;
     for _ in 0..ncmds {
@@ -228,6 +231,9 @@ pub fn parse_macho64(data: &[u8]) -> Result<ParsedMacho, String> {
                         all_image_infos_vmaddr = Some(u64::from_le_bytes(
                             lc[soff + 32..soff + 40].try_into().unwrap(),
                         ));
+                        all_image_infos_size = u64::from_le_bytes(
+                            lc[soff + 40..soff + 48].try_into().unwrap(),
+                        );
                     }
                 }
 
@@ -295,6 +301,7 @@ pub fn parse_macho64(data: &[u8]) -> Result<ParsedMacho, String> {
         main_entryoff,
         uuid,
         all_image_infos_vmaddr,
+        all_image_infos_size,
     })
 }
 
@@ -680,6 +687,7 @@ pub fn load_guest_process(
     // 5. Load `/usr/lib/dyld` if `LC_LOAD_DYLINKER` is present
     let mut dyld_mh_addr = None;
     let mut dyld_all_image_infos = 0u64;
+    let mut dyld_all_image_infos_size = 0;
     let mut dyld_dev_ino = (exe_stat.dev, exe_stat.ino);
     let entry_pc = if let Some(dylinker_path) = &exe_parsed.dylinker {
         let dyld_stat = vfs
@@ -698,6 +706,7 @@ pub fn load_guest_process(
         dyld_mh_addr = Some(dmh);
         if let Some(aii) = dyld_parsed.all_image_infos_vmaddr {
             dyld_all_image_infos = aii.wrapping_add(dslide);
+            dyld_all_image_infos_size = dyld_parsed.all_image_infos_size;
         }
         // dyld MUST enter via LC_UNIXTHREAD (not LC_MAIN)
         let pc = dyld_parsed
@@ -749,6 +758,7 @@ pub fn load_guest_process(
         exe_mh_addr,
         dyld_mh_addr,
         dyld_all_image_infos,
+        dyld_all_image_infos_size,
         shared_cache_base: shared_cache.as_ref().map(|cache| cache.base),
         shared_cache_size: shared_cache.map_or(0, |cache| cache.size),
         canonical_exe_path: exe_stat.canonical_path,

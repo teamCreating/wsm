@@ -225,6 +225,16 @@ fn exercise(graphics: bool, test: &str) {
         .create_surface(wsm::surface::SurfaceDesc::bgra(16, 16))
         .unwrap()
         .id;
+    method(&mut p, root, 4, &[cursor_id.into()], &[], 0x120, 0);
+    let image = words(&[cursor_id, 2, 3, 12, 11, 4, 5]);
+    method(&mut p, root, 0x2e, &[], &image, 0, 0);
+    for bad in [
+        image[..24].to_vec(),
+        words(&[cursor_id, 2, 3, 12, 11, 4, 14]),
+    ] {
+        let request = method_body(0x2e, &[], &bad, 0, 0);
+        assert_eq!(rpc_status(&mut p, root, 2865, &request), 0xe00002c2);
+    }
     for (serial, x) in [(2, -3i32), (3, 45)] {
         method(&mut p, fb, 4, &[], &[], 0, 1);
         let token = p.vm.read_u32(BUF + 44).unwrap();
@@ -237,6 +247,7 @@ fn exercise(graphics: bool, test: &str) {
         assert_eq!(cursor.destination, Some([x, 25, 16, 16]));
         assert!(p.ipc.last_presentation().unwrap().is_none());
     }
+    assert_eq!(trap(&mut p, -100, &[root as u64, 5, cursor_id.into()]), 0);
     p.ipc.release_surface(cursor_id).unwrap();
     if graphics {
         let rgfx = connect(&mut p, main, "IOAccelerator", 0x52474658);

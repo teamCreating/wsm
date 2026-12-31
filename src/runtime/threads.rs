@@ -51,6 +51,7 @@ struct Thread {
     precedence: i32,
     time_constraint: [u32; 4],
     mach_wait: Option<Instant>,
+    socket_wait: Option<(Instant, Option<net::Socket>)>,
     pending_signals: u32,
     signal_mask: u32,
     polling: bool,
@@ -478,6 +479,15 @@ impl DarwinProcess {
         self.ctx.pc -= 4;
     }
 
+    pub(super) fn take_socket_wait(&mut self) -> Option<(Instant, Option<net::Socket>)> {
+        self.threads.current.socket_wait.take()
+    }
+
+    pub(super) fn retry_socket(&mut self, start: Instant, socket: Option<net::Socket>) {
+        self.threads.current.socket_wait = Some((start, socket));
+        self.yield_wait();
+    }
+
     fn all_siblings_polling(&self) -> bool {
         self.threads.ready.iter().all(|(thread, _)| thread.polling)
     }
@@ -783,6 +793,8 @@ impl DarwinProcess {
     // Darwin fd_set is an array of 32-bit words. Only copy the words covered
     // by nfds. PF_SYSTEM subscriptions have no input on our fixed topology.
     fn select_fds(&mut self, nfds: u32, sets: [u64; 3], tv: u64) -> Result<(), i32> {
+        let start = self.take_socket_wait().map_or_else(Instant::now, |(at,_)| at);
+        let mut sockets = false;
         if nfds > 1024 {
             return Err(EINVAL);
         }
@@ -818,6 +830,10 @@ impl DarwinProcess {
                 }
                 let entry = self.fds.get(&(fd as i32)).ok_or(EBADF)?;
                 let available = match entry.kind {
+                    FdKind::Socket(ref socket) => {
+                        sockets = true;
+                        socket.ready() & [1 | 8 | 16, 4 | 8, 2][which] != 0
+                    }
                     FdKind::KernelEvent(_) => which == 1,
                     FdKind::Kqueue(_) | FdKind::FsEvents(..) => return Err(ENOTSUP),
                     _ => which != 2,
@@ -828,7 +844,11 @@ impl DarwinProcess {
                 }
             }
         }
-        if ready == 0 && timeout != Some(Duration::ZERO) {
+        if ready == 0 && timeout.is_none_or(|d| start.elapsed() < d) {
+            if sockets {
+                self.retry_socket(start, None);
+                return Ok(());
+            }
             let deadline = timeout
                 .map(|d| Instant::now().checked_add(d).ok_or(EINVAL))
                 .transpose()?;

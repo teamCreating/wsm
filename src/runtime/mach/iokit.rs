@@ -36,6 +36,11 @@ const NODES: &[&str] = &[
     "AppleAPFSVolume",
     "IOResources",
     "AppleKeyStore",
+    "IOEthernetController",
+    "IOEthernetInterface",
+    "AppleAPFSVolume",
+    "IOBlockStorageDevice",
+    "AppleAPFSContainer",
 ];
 const POWER_ROOT: usize = 11;
 const TIME_SYNC: usize = 12;
@@ -53,7 +58,15 @@ const APFS_VOLUME: usize = 22;
 const IO_RESOURCES: usize = 23;
 const KEY_STORE: usize = 24;
 const KEY_STORE_PATH: &str = "IOService:/IOResources/AppleKeyStore";
-const SERVICES: [usize; 15] = [
+const ETHERNET: usize = 25;
+const EN0: usize = 26;
+const EN0_PATH: &str = "IOService:/IOEthernetController/IOEthernetInterface";
+const DATA_VOLUME: usize = 27;
+const DATA_DEVICE: usize = 28;
+const DATA_CONTAINER: usize = 29;
+const CONTAINER_PATH: &str = "IOService:/IOBlockStorageDevice/AppleAPFSContainer";
+const DATA_PATH: &str = "IOService:/IOBlockStorageDevice/AppleAPFSContainer/AppleAPFSVolume";
+const SERVICES: [usize; 20] = [
     1,
     2,
     3,
@@ -69,7 +82,22 @@ const SERVICES: [usize; 15] = [
     DISK_IMAGES,
     IO_RESOURCES,
     KEY_STORE,
+    ETHERNET,
+    EN0,
+    DATA_DEVICE,
+    DATA_CONTAINER,
+    DATA_VOLUME,
 ];
+
+fn nested_path(node: usize) -> Option<&'static str> {
+    match node {
+        KEY_STORE => Some(KEY_STORE_PATH),
+        EN0 => Some(EN0_PATH),
+        DATA_CONTAINER => Some(CONTAINER_PATH),
+        DATA_VOLUME => Some(DATA_PATH),
+        _ => None,
+    }
+}
 
 #[derive(Clone)]
 enum Object {
@@ -256,7 +284,7 @@ impl DarwinProcess {
         let nodes = |recursive: bool| {
             SERVICES
                 .into_iter()
-                .filter(|&i| registry::available(i) && (recursive || i != KEY_STORE))
+                .filter(|&i| registry::available(i) && (recursive || nested_path(i).is_none()))
                 .collect()
         };
         let mut args = Reader(b.get(32..).unwrap_or_default());
@@ -448,7 +476,7 @@ impl DarwinProcess {
                 } else {
                     SERVICES
                         .into_iter()
-                        .find(|&i| registry::conforms(i, class) && (i != KEY_STORE || path == KEY_STORE_PATH))
+                        .find(|&i| registry::conforms(i, class) && nested_path(i).is_none_or(|s| path == s))
                         .ok_or(NOT_FOUND)?
                 };
                 Ok(Port(self.io_object(Entry(idx))?, 17))
@@ -518,6 +546,16 @@ impl DarwinProcess {
                         (2814, KEY_STORE) if options & 1 != 0 => vec![IO_RESOURCES, 0],
                         (2814, KEY_STORE) => vec![IO_RESOURCES],
                         (2813 | 2833, IO_RESOURCES) => vec![KEY_STORE],
+                        (2814, EN0) if options & 1 != 0 => vec![ETHERNET, 0],
+                        (2814, EN0) => vec![ETHERNET],
+                        (2813 | 2833, ETHERNET) => vec![EN0],
+                        (2814, DATA_VOLUME) if options & 1 != 0 => vec![DATA_CONTAINER, DATA_DEVICE, 0],
+                        (2814, DATA_VOLUME) => vec![DATA_CONTAINER],
+                        (2814, DATA_CONTAINER) if options & 1 != 0 => vec![DATA_DEVICE, 0],
+                        (2814, DATA_CONTAINER) => vec![DATA_DEVICE],
+                        (2833, DATA_DEVICE) if options & 1 != 0 => vec![DATA_CONTAINER, DATA_VOLUME],
+                        (2813 | 2833, DATA_DEVICE) => vec![DATA_CONTAINER],
+                        (2813 | 2833, DATA_CONTAINER) => vec![DATA_VOLUME],
                         (2814, 1..) => vec![0],
                         (2813 | 2833, 0) => nodes(options & 1 != 0),
                         _ => vec![],
@@ -533,6 +571,7 @@ impl DarwinProcess {
                     .ok_or(NOT_FOUND)?;
                 Ok(cstring(&volume.name))
             }
+            (2810 | 2843, Entry(DATA_VOLUME)) => Ok(cstring("Data")),
             (2800 | 2810 | 2843, Entry(i)) => {
                 Ok(cstring(if id == 2800 && matches!(*i, 0 | 8..=10) {
                     "IORegistryEntry"
@@ -563,10 +602,10 @@ impl DarwinProcess {
             (2826, Entry(9)) => Ok(cstring("IODeviceTree:/arm-io/disp0")),
             (2826, Entry(10)) => Ok(cstring("IODeviceTree:/chosen")),
             (2826, Entry(POWER_ROOT)) if string_arg(b)? == "IOPower" => Ok(cstring(POWER_PATH)),
-            (2826, Entry(KEY_STORE)) => match string_arg(b)? {
-                "IOService" => Ok(cstring(KEY_STORE_PATH)),
-                _ => Err(NOT_FOUND),
-            },
+            (2826, Entry(i)) if nested_path(*i).is_some() => {
+                if string_arg(b)? != "IOService" { return Err(NOT_FOUND); }
+                Ok(cstring(nested_path(*i).unwrap()))
+            }
             (2826, Entry(i)) if matches!(*i, DISK_DEVICE..=APFS_VOLUME) => {
                 if string_arg(b)? != "IOService" {
                     return Err(NOT_FOUND);
@@ -592,7 +631,7 @@ impl DarwinProcess {
                     )
                 }
                 if !matches!(i, 1..=5 | 7)
-                    && !(matches!(i, POWER_ROOT | DISK_IMAGES | DISK_DEVICE | APFS_CONTAINER | KEY_STORE)
+                    && !(matches!(i, POWER_ROOT | DISK_IMAGES | DISK_DEVICE | APFS_CONTAINER | DATA_CONTAINER | KEY_STORE)
                         && word(b, 64) == 0)
                     && !(i == TIME_SYNC && word(b, 64) == 42)
                 {

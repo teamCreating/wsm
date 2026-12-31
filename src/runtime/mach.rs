@@ -748,7 +748,8 @@ impl DarwinProcess {
             3405 => match w(32) {
                 17 => {
                     let addr = self.loaded.dyld_all_image_infos;
-                    counted(vec![addr as u32, (addr >> 32) as u32, 0x100, 0, 1])
+                    let size = self.loaded.dyld_all_image_infos_size;
+                    counted(vec![addr as u32, (addr >> 32) as u32, size as u32, (size >> 32) as u32, 1])
                 }
                 15 => {
                     let pid = if port == 0 {

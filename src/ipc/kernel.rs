@@ -1717,6 +1717,13 @@ impl Kernel {
         self.state.lock().unwrap().setup_failures >= 2
     }
 
+    pub(crate) fn configd_pid(&self) -> Option<u32> {
+        self.state.lock().unwrap().tasks.iter().find_map(|(&pid, task)| {
+            let (image, _, _) = task.image.as_ref()?;
+            (image == "/usr/libexec/configd").then_some(pid as u32)
+        })
+    }
+
     pub(crate) fn detach(&self, t: Id) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {

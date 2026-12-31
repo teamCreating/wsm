@@ -46,7 +46,9 @@ pub(super) fn conforms(i: usize, class: &str) -> bool {
             || matches!(
                 (i, class),
                 (DISK_DEVICE, "IOBlockStorageDevice")
-                    | (APFS_MEDIA | APFS_VOLUME, "IOMedia")
+                    | (ETHERNET, "IONetworkController")
+                    | (EN0, "IONetworkInterface")
+                    | (APFS_MEDIA | APFS_VOLUME | DATA_VOLUME, "IOMedia")
                     | (APFS_SCHEME, "IOPartitionScheme")
                     | (1 | 2, "IOHIDEventService" | "IOHIDDevice")
                     | (
@@ -77,6 +79,23 @@ fn snapshot(i: usize) -> Dictionary {
         ("IORegistryEntryID", (0x1_0000_0000u64 + i as u64).into()),
     ]);
     match i {
+        ETHERNET => {
+            d.insert("IOMACAddress".into(), Value::Data(crate::runtime::net::MAC.to_vec()));
+            d.insert("IOLinkStatus".into(), 3.into());
+            d.insert("IOLinkSpeed".into(), 1_000_000_000.into());
+            d.insert("built-in".into(), Value::Data(vec![1]));
+        }
+        EN0 => {
+            d.insert("IOProviderClass".into(), NODES[ETHERNET].into());
+            d.insert("BSD Name".into(), "en0".into());
+            d.insert("IOInterfaceNamePrefix".into(), "en".into());
+            d.insert("IOInterfaceType".into(), 6.into());
+            d.insert("IOInterfaceUnit".into(), 0.into());
+            d.insert("IOInterfaceIndex".into(), crate::runtime::net::EN_INDEX.into());
+            d.insert("IOBuiltin".into(), true.into());
+            d.insert("IOPrimaryInterface".into(), true.into());
+            d.insert("IOInterfaceFlags".into(), 0x8863.into());
+        }
         IO_RESOURCES => {
             d.insert("IOKit".into(), true.into());
             d.insert("IOBSD".into(), true.into());
@@ -90,24 +109,27 @@ fn snapshot(i: usize) -> Dictionary {
                 "DIDeviceCreatorUserClient".into(),
             );
         }
-        DISK_DEVICE => {
-            d.insert("IOUnit".into(), 3.into());
+        DISK_DEVICE | DATA_DEVICE => {
+            let internal = i == DATA_DEVICE;
+            d.insert("IOUnit".into(), if internal {1} else {3}.into());
             d.insert(
                 "Protocol Characteristics".into(),
                 dict([
                     ("Physical Interconnect", "Virtual Interface".into()),
-                    ("Physical Interconnect Location", "File".into()),
+                    ("Physical Interconnect Location", if internal {"Internal"} else {"File"}.into()),
                 ])
                 .into(),
             );
             d.insert(
                 "Device Characteristics".into(),
-                dict([("Product Name", "RAM Disk".into())]).into(),
+                dict([("Product Name", if internal {"WSM Data"} else {"RAM Disk"}.into())]).into(),
             );
-            d.insert("DiskImageURL".into(), "ram://512m".into());
-            d.insert("IOProviderClass".into(), "AppleDiskImagesController".into());
+            if !internal {
+                d.insert("DiskImageURL".into(), "ram://512m".into());
+                d.insert("IOProviderClass".into(), "AppleDiskImagesController".into());
+            }
         }
-        DISK_MEDIA | APFS_MEDIA | APFS_VOLUME => {
+        DISK_MEDIA | APFS_MEDIA | APFS_VOLUME | DATA_VOLUME => {
             // Disk Arbitration requires the icon dictionary even for a
             // transient device without a mounted filesystem.
             d.insert(
@@ -131,7 +153,7 @@ fn snapshot(i: usize) -> Dictionary {
             d.insert("Leaf".into(), true.into());
             d.insert("Content".into(), "".into());
             d.insert("Content Hint".into(), "".into());
-            if i == APFS_VOLUME {
+            if matches!(i, APFS_VOLUME | DATA_VOLUME) {
                 d.insert("BSD Name".into(), "disk4s1".into());
                 d.insert("BSD Unit".into(), 4.into());
                 d.insert("BSD Minor".into(), 5.into());
@@ -145,6 +167,19 @@ fn snapshot(i: usize) -> Dictionary {
                 d.insert("CaseSensitive".into(), false.into());
                 d.insert("FSIndex".into(), 0.into());
                 d.insert("Encrypted".into(), false.into());
+                if i == DATA_VOLUME {
+                    // ADMSystem checks the role of statfs(/private/var/db)'s
+                    // source before looking up its Disk Arbitration mount.
+                    d.insert("BSD Name".into(), "disk1s1".into());
+                    d.insert("BSD Unit".into(), 1.into());
+                    d.insert("BSD Minor".into(), 2.into());
+                    d.insert("RoleValue".into(), 0x40.into());
+                    d.insert("Role".into(), Value::Array(vec!["Data".into()]));
+                    d.insert("VolName".into(), "Data".into());
+                    d.insert("Size".into(), (GUEST_PAGE_SIZE * 1_000_000).into());
+                    d.insert("Ejectable".into(), false.into());
+                    d.insert("Removable".into(), false.into());
+                }
             } else if i == APFS_MEDIA {
                 d.insert("BSD Name".into(), "disk4".into());
                 d.insert("BSD Unit".into(), 4.into());
@@ -231,6 +266,7 @@ fn snapshot(i: usize) -> Dictionary {
             d.insert("IOMFBUUID".into(), uuid.into());
             d.insert("DisplayContainerID".into(), uuid.into());
             // The shim scans out one BGRA8 desktop plus the Win32 cursor.
+            d.insert("CursorPlane".into(), 1.into());
             d.insert(
                 "IOMFBNumLayers".into(),
                 dict([
@@ -400,7 +436,7 @@ pub(super) fn accepts_with_container(
                     || (i == 4 && matches!(name, "disp0" | "display0" | "IOMobileFramebuffer"))
             })
         }),
-        "IOPathMatch" if i == KEY_STORE => v.as_string() == Some(KEY_STORE_PATH),
+        "IOPathMatch" if nested_path(i).is_some() => v.as_string() == nested_path(i),
         "IOPathMatch" => {
             v.as_string().and_then(|s| s.strip_prefix("IOService:/")) == Some(node_name(i))
         }
@@ -411,6 +447,9 @@ pub(super) fn accepts_with_container(
                         match i {
                             DISK_DEVICE..=APFS_VOLUME => i - 1,
                             KEY_STORE => IO_RESOURCES,
+                            EN0 => ETHERNET,
+                            DATA_VOLUME => DATA_CONTAINER,
+                            DATA_CONTAINER => DATA_DEVICE,
                             _ => 0,
                         },
                         parent,
@@ -514,6 +553,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persistent_data_slice_has_a_separate_internal_container() {
+        let provider = dict([("IOProviderClass", "IOBlockStorageDevice".into())]);
+        let container = dict([
+            ("IOProviderClass", "AppleAPFSContainer".into()),
+            ("IOParentMatch", provider.into()),
+        ]);
+        let query = dict([
+            ("BSD Name", "disk1s1".into()),
+            ("IOProviderClass", "IOMedia".into()),
+            ("IOParentMatch", container.into()),
+            ("IOPathMatch", DATA_PATH.into()),
+        ]);
+        assert_eq!(matches(&query), [DATA_VOLUME]);
+        assert!(!accepts(APFS_VOLUME, &query));
+        let props = snapshot(DATA_VOLUME);
+        assert_eq!(props["RoleValue"].as_unsigned_integer(), Some(0x40));
+        assert_eq!(props["BSD Minor"].as_unsigned_integer(), Some(2));
+        assert_eq!(props["Removable"].as_boolean(), Some(false));
+        assert!(!snapshot(DATA_DEVICE).contains_key("DiskImageURL"));
+    }
+
+    #[test]
+    fn ethernet_has_a_builtin_interface_and_a_controller() {
+        let parent = dict([("IOProviderClass", "IONetworkController".into())]);
+        let query = dict([
+            ("IOProviderClass", "IONetworkInterface".into()),
+            ("IOParentMatch", parent.into()),
+            ("IOPathMatch", EN0_PATH.into()),
+            ("BSD Name", "en0".into()),
+            ("IOBuiltin", true.into()),
+        ]);
+        assert_eq!(matches(&query), [EN0]);
+        assert_eq!(snapshot(ETHERNET)["IOMACAddress"].as_data(), Some(crate::runtime::net::MAC.as_slice()));
+    }
+
+    #[test]
     fn apfs_property_matching_uses_the_same_values_as_registry_reads() {
         let uuid = || {
             Some(Container {
@@ -577,6 +652,7 @@ mod tests {
             let props = codec::dictionary(&properties(4, None, binary).unwrap()).unwrap();
             assert_eq!(props["IOMFBUUID"], props["DisplayContainerID"]);
             assert_eq!(props["IOMFBDisplayExternal"].as_boolean(), Some(false));
+            assert_eq!(props["CursorPlane"].as_unsigned_integer(), Some(1));
             assert_eq!(
                 props["IOClassNameOverride"].as_string(),
                 Some("AppleParavirtDisplay")

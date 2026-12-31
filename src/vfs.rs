@@ -450,7 +450,7 @@ fn empty_index() -> FirmwareIndex {
     local_index(FsMetaIndex { entries: vec![] }.to_bytes()).unwrap()
 }
 
-// Project just the installer's PAM policy and default timezone link for a
+// Project the installer's PAM policy, CA bundle and default timezone link for a
 // fresh system. Keep the original link so the guest can select its zoneinfo
 // database and ICU can read the timezone name without scanning every zone.
 fn etc_defaults(index: &FirmwareIndex, rootfs: &Path, data: &Path) -> Vec<FsMetaEntry> {
@@ -472,7 +472,7 @@ fn etc_defaults(index: &FirmwareIndex, rootfs: &Path, data: &Path) -> Vec<FsMeta
         let guest = &path[TEMPLATE.len()..];
         let timezone = guest == "/private/etc/localtime";
         if !(timezone
-            || matches!(guest, "/private/etc" | "/private/etc/pam.d")
+            || matches!(guest, "/private/etc" | "/private/etc/pam.d" | "/private/etc/ssl" | "/private/etc/ssl/cert.pem")
             || guest.starts_with("/private/etc/pam.d/"))
             || index.find(guest).is_some()
             || (installed && !missing(rootfs, &guest[1..]))

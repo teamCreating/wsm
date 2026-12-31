@@ -15,7 +15,11 @@ use windows::{
         Foundation::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{GetCapture, GetDoubleClickTime, ReleaseCapture, SetCapture},
+            Controls::WM_MOUSELEAVE,
+            Input::KeyboardAndMouse::{
+                GetCapture, GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE,
+                TRACKMOUSEEVENT, TrackMouseEvent,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -35,6 +39,16 @@ struct State {
     closed: Cell<bool>,
     input: RefCell<input::Keys>,
     cursor: Cell<Option<HCURSOR>>,
+    tracking: Cell<bool>,
+}
+
+fn select_cursor(image: Option<HCURSOR>) {
+    unsafe {
+        // Remote desktop clients can retransmit the image on every SetCursor.
+        if GetCursor() != image.unwrap_or_default() {
+            SetCursor(image);
+        }
+    }
 }
 
 unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -48,7 +62,18 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 // Resume queued work when the outer pump gains control.
                 let _ = PostMessageW(Some(hwnd), RUN_JOB, WPARAM(0), LPARAM(0));
             } else if msg == WM_SETCURSOR && l.0 as u16 == HTCLIENT as u16 {
-                SetCursor(state.cursor.get());
+                // Arm on a real client hit, not on posted input from a test or
+                // remote controller whose local pointer may be elsewhere.
+                if !state.tracking.get() {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        ..Default::default()
+                    };
+                    state.tracking.set(TrackMouseEvent(&mut track).is_ok());
+                }
+                select_cursor(state.cursor.get());
                 return LRESULT(1);
             } else if msg == WM_NCDESTROY {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -62,31 +87,36 @@ unsafe extern "system" fn handler(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         | WM_SYSKEYDOWN
                         | WM_SYSKEYUP
                         | WM_KILLFOCUS
+                        | WM_MOUSELEAVE
+                        | WM_CANCELMODE
                         | WM_CAPTURECHANGED
                         | WM_CLOSE
             ) {
                 let mut rect = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rect);
-                state
-                    .input
-                    .borrow_mut()
-                    .message(msg, w.0, l.0, rect.right, rect.bottom);
+                let (was_held, held, left) = {
+                    let mut input = state.input.borrow_mut();
+                    let was_held = input.buttons != 0;
+                    let left = input.message(msg, w.0, l.0, rect.right, rect.bottom);
+                    (was_held, input.buttons != 0, left)
+                };
                 // SetCapture/ReleaseCapture can synchronously reenter handler.
-                let held = state.input.borrow().buttons != 0;
-                match msg {
-                    WM_CLOSE => {
-                        state.closed.set(true);
-                        return LRESULT(0);
+                if !was_held && held {
+                    let _ = SetCapture(hwnd);
+                } else if was_held && !held && GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                if left {
+                    state.tracking.set(false);
+                    // A captured move can precede WM_MOUSELEAVE. Restore the
+                    // host immediately, without replacing a resize cursor.
+                    if GetCursor() == state.cursor.get().unwrap_or_default() {
+                        select_cursor(LoadCursorW(None, IDC_ARROW).ok());
                     }
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-                        let _ = SetCapture(hwnd);
-                    }
-                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP | WM_KILLFOCUS
-                        if !held && GetCapture() == hwnd =>
-                    {
-                        let _ = ReleaseCapture();
-                    }
-                    _ => {}
+                }
+                if msg == WM_CLOSE {
+                    state.closed.set(true);
+                    return LRESULT(0);
                 }
             }
         }
@@ -227,14 +257,19 @@ impl Drop for OwnedCursor {
     fn drop(&mut self) {
         unsafe {
             if GetCursor() == self.0 {
-                SetCursor(None);
+                select_cursor(LoadCursorW(None, IDC_ARROW).ok());
             }
             let _ = DestroyCursor(self.0);
         }
     }
 }
 
-fn cursor_bitmap(width: u32, height: u32, pixels: &[u8]) -> windows::core::Result<OwnedCursor> {
+fn cursor_bitmap(
+    width: u32,
+    height: u32,
+    [hot_x, hot_y]: [u32; 2],
+    pixels: &[u8],
+) -> windows::core::Result<OwnedCursor> {
     let width = width as i32;
     let height = height as i32;
     let info = BITMAPINFO {
@@ -258,6 +293,8 @@ fn cursor_bitmap(width: u32, height: u32, pixels: &[u8]) -> windows::core::Resul
             Err(Error::from_thread())
         } else {
             let icon = CreateIconIndirect(&ICONINFO {
+                xHotspot: hot_x,
+                yHotspot: hot_y,
                 hbmColor: color,
                 hbmMask: mask,
                 ..Default::default()
@@ -272,7 +309,7 @@ fn cursor_bitmap(width: u32, height: u32, pixels: &[u8]) -> windows::core::Resul
 
 enum Job {
     Frame(Vec<u8>),
-    Cursor(u32, u32, Vec<u8>),
+    Cursor(u32, u32, [u32; 2], Vec<u8>),
 }
 type Reply = mpsc::Sender<Result<(Vec<u8>, u64), String>>;
 type Request = (Job, Reply);
@@ -351,11 +388,11 @@ impl Window {
                                         (bytes, now as u64)
                                     })
                                 }
-                                Job::Cursor(w, h, bytes) => {
+                                Job::Cursor(w, h, hotspot, bytes) => {
                                     let next = if w == 0 {
                                         Ok(None)
                                     } else {
-                                        cursor_bitmap(w, h, &bytes).map(Some)
+                                        cursor_bitmap(w, h, hotspot, &bytes).map(Some)
                                     };
                                     next.map(|next| {
                                         let image = next.as_ref().map(|c| c.0);
@@ -370,7 +407,7 @@ impl Window {
                                                 && (0..r.right).contains(&p.x)
                                                 && (0..r.bottom).contains(&p.y)
                                             {
-                                                SetCursor(image);
+                                                select_cursor(image);
                                             }
                                         }
                                         cursor = next;
@@ -417,7 +454,9 @@ impl Window {
 
     /// Whether the window thread has exited.
     pub fn is_closed(&self) -> bool {
-        self.worker.as_ref().is_none_or(thread::JoinHandle::is_finished)
+        self.worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
     }
 
     /// BGRA8, row-major, no row padding.
@@ -439,14 +478,27 @@ impl Window {
 
     /// Top-left hotspot. Passing an empty 0x0 image hides the cursor.
     pub fn cursor(&mut self, width: u32, height: u32, bgra: &[u8]) -> Result<(), String> {
+        self.cursor_with_hotspot(width, height, [0, 0], bgra)
+    }
+
+    /// The hotspot is relative to the image, in pixels. Windows owns the pointer position.
+    pub fn cursor_with_hotspot(
+        &mut self,
+        width: u32,
+        height: u32,
+        hotspot: [u32; 2],
+        bgra: &[u8],
+    ) -> Result<(), String> {
         if (width == 0) != (height == 0)
             || width > 256
             || height > 256
+            || hotspot[0] >= width.max(1)
+            || hotspot[1] >= height.max(1)
             || bgra.len() != (width * height * 4) as usize
         {
             return Err("invalid BGRA8 cursor".into());
         }
-        self.request(Job::Cursor(width, height, bgra.to_vec()))
+        self.request(Job::Cursor(width, height, hotspot, bgra.to_vec()))
             .map(drop)
     }
 }
@@ -542,6 +594,43 @@ mod tests {
     }
 
     #[test]
+    fn native_cursor_keeps_the_image_hotspot() {
+        let cursor = cursor_bitmap(23, 31, [4, 5], &[255; 23 * 31 * 4]).unwrap();
+        let mut info = ICONINFO::default();
+        unsafe {
+            GetIconInfo(HICON(cursor.0.0), &mut info).unwrap();
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+        }
+        assert!(!info.fIcon.as_bool());
+        assert_eq!([info.xHotspot, info.yHotspot], [4, 5]);
+    }
+
+    #[test]
+    fn native_capture_ends_at_client_boundary_even_without_button_up() {
+        let native = Native::new(320, 240).unwrap();
+        let hwnd = native.hwnd;
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rect) }.unwrap();
+        let bottom = (rect.bottom as isize) << 16;
+        let send = |msg, w, l| unsafe {
+            SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l)));
+        };
+        for (msg, w, l) in [
+            (WM_MOUSEMOVE, 1, bottom),
+            (WM_MOUSELEAVE, 0, 0),
+            (WM_CANCELMODE, 0, 0),
+            (WM_MOUSEMOVE, 0, 0),
+        ] {
+            send(WM_LBUTTONDOWN, 1, bottom - (1 << 16));
+            assert_eq!(unsafe { GetCapture() }, hwnd);
+            send(msg, w, l);
+            assert_ne!(unsafe { GetCapture() }, hwnd);
+            assert_eq!(native.state.input.borrow().buttons, 0);
+        }
+    }
+
+    #[test]
     fn hidden_window_events_and_cursor() {
         use std::time::Duration;
         let (tx, rx) = mpsc::channel();
@@ -564,6 +653,8 @@ mod tests {
         assert!(returned.iter().all(|&byte| byte == 0xab));
         assert!(window.cursor(0, 1, &[]).is_err());
         assert!(window.cursor(256, 256, &[0]).is_err());
+        assert!(window.cursor_with_hotspot(1, 2, [0, 2], &[255; 8]).is_err());
+        assert!(window.cursor_with_hotspot(0, 0, [1, 0], &[]).is_err());
         window.cursor(24, 24, &[255; 24 * 24 * 4]).unwrap();
         window.present(&[0xab; 320 * 240 * 4]).unwrap();
         window.cursor(0, 0, &[]).unwrap();

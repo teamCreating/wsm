@@ -412,12 +412,29 @@ fn launch_session(system_services: bool, desktop: Option<&Path>) -> io::Result<O
         worker.env("WSM_SYSTEM_SERVICES", "1");
     }
     job.configure(&mut worker);
+    let endpoint = listen_with(&kernel)?;
     let mut child = worker
         .args(env::args_os().skip(1))
-        .env(SESSION_ENV, listen_with(&kernel)?)
+        .env(SESSION_ENV, &endpoint)
         .spawn()?;
-    if desktop.is_some() {
+    if let (Some(runtime), Some((dir,_))) = (desktop, &volume) {
+        let mut published = None;
         while child.try_wait()?.is_none() {
+            if let Some(pid) = kernel.configd_pid() && published != Some(pid) {
+                published = Some(pid);
+                let mut cmd=Command::new(env::current_exe()?);
+                cache.configure(&mut cmd);
+                job.configure(&mut cmd);
+                cmd.env(SESSION_ENV, &endpoint).env("WSM_SYSTEM_SERVICES","1").env("WSM_DATA_DIR",dir)
+                   .args(["run","--runtime"]).arg(runtime)
+                   .args(["/usr/bin/env","XBS_DISABLE_LIBINFO=YES","OS_ACTIVITY_MODE=disable","/usr/sbin/scutil"])
+                   .stdin(Stdio::piped()).stdout(Stdio::piped());
+                thread::spawn(move || {
+                    if let Err(err)=crate::runtime::net::publish(cmd) {
+                        eprintln!("[wsm] configd network state: {err}");
+                    }
+                });
+            }
             if kernel.setup_failed_repeatedly() {
                 return Err(io::Error::other(
                     "Apple Setup Assistant failed twice. Desktop stopped to prevent a loginwindow restart loop.",

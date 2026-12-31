@@ -6,7 +6,7 @@ use crate::vfs::{GUEST_DEV_DEVFS, S_IFCHR};
 pub(super) fn is_device(path: &str) -> bool {
     matches!(
         path,
-        "/dev/disk3"
+        "/dev/disk1s1" | "/dev/rdisk1s1" | "/dev/disk3"
             | "/dev/rdisk3"
             | "/dev/disk4"
             | "/dev/rdisk4"
@@ -78,7 +78,9 @@ impl DarwinProcess {
         if self.trace_syscalls {
             eprintln!("[wsm] disk stat pid={} path={path}", self.ipc.pid());
         }
-        let stage = if path.ends_with("4s1") {
+        let stage = if path.ends_with("disk1s1") {
+            0
+        } else if path.ends_with("4s1") {
             6
         } else if path.ends_with('4') {
             4
@@ -129,7 +131,7 @@ impl DarwinProcess {
             return self.set_bsd_err(EBADF);
         }
         // A synthesized APFS volume has no linear block range in its store.
-        if stat.canonical_path.ends_with("4s1") {
+        if stat.canonical_path.ends_with("4s1") || stat.canonical_path.ends_with("disk1s1") {
             return self.set_bsd_err(ENOTSUP);
         }
         let start = offset.unwrap_or(*cursor);
@@ -216,6 +218,14 @@ impl DarwinProcess {
             eprintln!("[wsm] disk ioctl pid={} cmd={cmd:x}", self.ipc.pid());
         }
         let block_size = match &self.fds[&fd].kind {
+            FdKind::Disk(stat, _) if stat.canonical_path.ends_with("disk1s1") => {
+                let ok=match cmd {
+                    0x40046418 | 0x4004644d => self.vm.write_u32(arg,4096),
+                    0x40086419 => self.vm.write_u64(arg,GUEST_PAGE_SIZE*1_000_000/4096),
+                    _=>return self.set_bsd_err(ENOTTY),
+                };
+                return if ok {self.set_bsd_ok(0)} else {self.set_bsd_err(EFAULT)};
+            }
             FdKind::Disk(stat, _) if stat.canonical_path.ends_with("4s1") => {
                 if matches!(cmd, 0x4004644c | 0x8010641f) {
                     return self.set_bsd_err(ENOTTY);
