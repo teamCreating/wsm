@@ -134,6 +134,16 @@ cargo run --locked -p wsm-fwprep --release -- verify --dir .\runtime-out
 
 旧版运行目录可直接运行 `cargo run --locked -p wsm-fwprep --release -- trust-cache --ipsw $ipsw --dir .\runtime-out`，然后重复第 3 步。命令从同版本、同构建号、同板型的 IPSW 提取 `StaticTrustCache.bin`，把 SHA-256 写入 `manifest.json`，保留现有 `rootfs/`、`cache/` 和 `Data/`。
 
+### 修复旧运行目录中 Safari 的 Dock 问号
+
+部分固件将 Safari 放在单独的 `Cryptex1,AppOS` 镜像中。新版 `install` 会自动提取该镜像。已有运行目录若缺少 Safari，请先退出 WSM 桌面，再用准备该目录时的同一份 IPSW 补齐应用和框架路径。此操作保留 `Data/`、Dock 偏好和 dyld 缓存。
+
+```powershell
+cargo run --locked -p wsm-fwprep --release -- app-cryptex --ipsw $ipsw --dir runtime-out
+cargo run --locked -p wsm-fwprep --release -- verify --dir runtime-out
+cargo test --locked --release --test phase2_firmware -- safari_bundle --ignored
+```
+
 ## 设计资料
 
 - [开发路线图与阶段规划（Phase 0 – Phase 6）](docs/07-roadmap.md)定义从固件准备管线、Mach-O 装载、跨任务 Mach IPC 到桌面合成的里程碑与验收标准。

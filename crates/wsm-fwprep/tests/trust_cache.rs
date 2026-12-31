@@ -5,7 +5,7 @@ use sha2::{Digest, Sha384};
 use wsm_fwprep::{
     manifest::verify_prepared_dir,
     registry::build_im4p_der,
-    trust_cache::{FILENAME, add_to_runtime, validate_payload},
+    trust_cache::{Cryptex, FILENAME, add_to_runtime, validate_payload},
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -32,6 +32,75 @@ fn v2_requires_complete_ordered_entries() {
     }
     bytes.push(0);
     assert!(validate_payload(&bytes).is_err());
+}
+
+#[test]
+fn cryptex_caches_require_the_matching_envelope_and_manifest_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ipsw = dir.join("cache.ipsw");
+    let pack = |system_kind: &str| {
+        let mut zip = ZipWriter::new(fs::File::create(&ipsw).unwrap());
+        let mut entries = plist::Dictionary::new();
+        entries.insert("OS".into(), plist::plist!({"Info": {"Path": "os"}}));
+        for (i, (key, kind)) in [
+            ("StaticTrustCache", "trst"),
+            ("Cryptex1,SystemTrustCache", system_kind),
+            ("Cryptex1,AppTrustCache", "trca"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut data = payload();
+            data[4] = i as u8;
+            let im4p = build_im4p_der(kind, "1", &data);
+            let digest = plist::Value::Data(Sha384::digest(&im4p).to_vec());
+            entries.insert(
+                key.into(),
+                plist::plist!({"Info": {"Path": key}, "Digest": digest}),
+            );
+            zip.start_file(key, SimpleFileOptions::default()).unwrap();
+            zip.write_all(&im4p).unwrap();
+        }
+        let build = plist::plist!({
+            "ProductVersion": "27.3",
+            "ProductBuildVersion": "26C62",
+            "BuildIdentities": [{
+                "Info": {"DeviceClass": "j313ap"},
+                "Manifest": plist::Value::Dictionary(entries),
+            }],
+        });
+        zip.start_file("BuildManifest.plist", SimpleFileOptions::default())
+            .unwrap();
+        plist::to_writer_xml(&mut zip, &build).unwrap();
+        zip.finish().unwrap();
+    };
+    fs::write(
+        dir.join("manifest.json"),
+        json!({
+            "schema_version": 1, "product_version": "27.3", "product_build_version": "26C62",
+            "device_class": "j313ap", "data_initialized": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    pack("trca");
+    assert!(add_to_runtime(&ipsw, dir).is_err());
+    assert!(!dir.join(Cryptex::System.filename()).exists());
+    pack("trcs");
+    add_to_runtime(&ipsw, dir).unwrap();
+    assert_eq!(
+        verify_prepared_dir(dir)
+            .unwrap()
+            .verified_trust_cache_entries,
+        6
+    );
+    fs::copy(
+        dir.join(Cryptex::App.filename()),
+        dir.join(Cryptex::System.filename()),
+    )
+    .unwrap();
+    assert!(verify_prepared_dir(dir).is_err());
 }
 
 #[test]

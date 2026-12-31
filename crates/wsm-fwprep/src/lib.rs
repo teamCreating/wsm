@@ -12,20 +12,19 @@ pub mod registry;
 pub mod trust_cache;
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::aea::{
-    AeaKeySource, AeaRandomReader, decrypt_aea_to_writer, parse_aea_prologue_from_reader,
-    parse_fcs_pem_private_key,
+    AeaKeySource, AeaRandomReader, parse_aea_prologue_from_reader, parse_fcs_pem_private_key,
 };
 use crate::apfs::{ApfsContainer, ApfsNode};
 use crate::cache::dsc::{prepare_shared_cache_with_options, sha256_file};
 use crate::data::init_data_volume;
 use crate::dmg::{BlockReader, DmgReader, SubBlockReader, find_apfs_partition};
 use crate::error::{FwprepError, Result};
-use crate::fsmeta::{MaterializeStats, StreamingRootfsMaterializer};
+use crate::fsmeta::StreamingRootfsMaterializer;
 use crate::ipsw::IpswArchive;
 use crate::manifest::{
     ManifestCacheSummary, ManifestFsSummary, ManifestRegistrySummary, ManifestSubcache,
@@ -67,24 +66,63 @@ pub fn extract_nodes_from_block_reader<B: BlockReader>(reader: &mut B) -> Result
     }
 }
 
+const APP_LINK: &str = "/System/Cryptexes/App";
+const APP_PREBOOT: &str = "/System/Volumes/Preboot/Cryptexes/App";
+
+#[derive(Clone, Copy)]
+enum Volume {
+    System,
+    OsCryptex,
+    AppCryptex,
+}
+
 fn stream_container_to_rootfs<B: BlockReader>(
     container: &mut ApfsContainer<'_, B>,
     materializer: &mut StreamingRootfsMaterializer,
-    is_cryptex: bool,
+    volume: Volume,
 ) -> Result<()> {
+    // The System volume normally supplies a symlink here. GuestVfs follows
+    // it before looking up the bundle, so populate its target, not its children.
+    let app_root = match materializer.symlink_target(APP_LINK) {
+        Some("../../System/Volumes/Preboot/Cryptexes/App" | APP_PREBOOT) => APP_PREBOOT,
+        Some(target) if matches!(volume, Volume::AppCryptex) => {
+            return Err(FwprepError::unsupported(
+                "AppOS",
+                format!("mount link {target}"),
+            ));
+        }
+        _ => APP_LINK,
+    };
     container.stream_volume_to_rootfs(0, |meta, write_cb| {
         let norm = crate::fsmeta::normalize_guest_path(&meta.path);
-        if is_cryptex {
-            if norm == "/" {
-                return Ok(());
+        match volume {
+            Volume::System => materializer.add_node(&norm, &meta, write_cb)?,
+            Volume::OsCryptex => {
+                if norm == "/" {
+                    return Ok(());
+                }
+                let cryptex_path = format!("/System/Cryptexes/OS{norm}");
+                materializer.add_node(&cryptex_path, &meta, write_cb)?;
+                if norm.starts_with("/System/") {
+                    materializer.add_alias(&norm, &cryptex_path);
+                }
             }
-            let cryptex_path = format!("/System/Cryptexes/OS{norm}");
-            materializer.add_node(&cryptex_path, &meta, write_cb)?;
-            if norm.starts_with("/System/") && !materializer.has_guest_path(&norm) {
-                materializer.add_alias(&norm, &cryptex_path);
+            Volume::AppCryptex => {
+                if norm == "/" {
+                    let (parent, _) = app_root.rsplit_once('/').unwrap();
+                    if !materializer.has_guest_path(parent) {
+                        materializer.add_node(parent, &meta, None)?;
+                    }
+                }
+                let path = format!("{app_root}{norm}");
+                materializer.add_node(&path, &meta, write_cb)?;
+                if norm == "/System/Applications/Safari.app" {
+                    materializer.add_alias(
+                        "/Applications/Safari.app",
+                        "/System/Library/Templates/Data/Applications/Safari.app",
+                    );
+                }
             }
-        } else {
-            materializer.add_node(&norm, &meta, write_cb)?;
         }
         Ok(())
     })?;
@@ -97,13 +135,26 @@ pub fn stream_block_reader_to_rootfs<B: BlockReader>(
     materializer: &mut StreamingRootfsMaterializer,
     is_cryptex: bool,
 ) -> Result<()> {
+    let volume = if is_cryptex {
+        Volume::OsCryptex
+    } else {
+        Volume::System
+    };
+    stream_volume(reader, materializer, volume)
+}
+
+fn stream_volume<B: BlockReader>(
+    reader: &mut B,
+    materializer: &mut StreamingRootfsMaterializer,
+    volume: Volume,
+) -> Result<()> {
     if let Some(part) = find_apfs_partition(reader)? {
         let mut sub = SubBlockReader::new(reader, part.byte_offset(), part.byte_length());
         let mut container = ApfsContainer::open(&mut sub)?;
-        stream_container_to_rootfs(&mut container, materializer, is_cryptex)
+        stream_container_to_rootfs(&mut container, materializer, volume)
     } else {
         let mut container = ApfsContainer::open(reader)?;
-        stream_container_to_rootfs(&mut container, materializer, is_cryptex)
+        stream_container_to_rootfs(&mut container, materializer, volume)
     }
 }
 
@@ -226,64 +277,214 @@ impl Seek for FileRangeReader {
     }
 }
 
+impl BlockReader for FileRangeReader {
+    fn total_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+fn stream_image<R: BlockReader + Read + Seek>(
+    mut reader: R,
+    materializer: &mut StreamingRootfsMaterializer,
+    volume: Volume,
+) -> Result<()> {
+    // AppOS can be a raw APFS container despite the .dmg suffix.
+    // A UDIF with an uncompressed first chunk can also start with NXSB.
+    let len = reader.total_len();
+    if len >= 512 && reader.read_vec(len - 512, 4)? == dmg::KOLY_MAGIC {
+        let mut dmg = DmgReader::open(reader)?;
+        stream_volume(&mut dmg, materializer, volume)
+    } else {
+        stream_volume(&mut reader, materializer, volume)
+    }
+}
+
 fn stream_ipsw_image_to_rootfs(
     archive: &mut IpswArchive,
     entry_name: &str,
     work_dir: &Path,
-    temp_stem: &str,
     opts: &InstallOptions,
     materializer: &mut StreamingRootfsMaterializer,
-    is_cryptex: bool,
+    volume: Volume,
 ) -> Result<()> {
-    let is_aea = entry_name.to_ascii_lowercase().ends_with(".aea");
-
-    if let Some((start, len)) = archive.stored_entry_range(entry_name)? {
-        if is_aea {
-            let mut f = File::open(&opts.ipsw_path)?;
-            let key_src = resolve_aea_key_for_reader(&mut f, start, opts)?;
-            let mut aea_reader = AeaRandomReader::open_range(f, start, len, &key_src)?;
-            let mut dmg = DmgReader::open(&mut aea_reader);
-            match dmg {
-                Ok(ref mut d) => stream_block_reader_to_rootfs(d, materializer, is_cryptex),
-                Err(_) => stream_block_reader_to_rootfs(&mut aea_reader, materializer, is_cryptex),
-            }
-        } else {
-            let range = FileRangeReader::open(&opts.ipsw_path, start, len)?;
-            let mut dmg = DmgReader::open(range)?;
-            stream_block_reader_to_rootfs(&mut dmg, materializer, is_cryptex)
-        }
+    let extracted;
+    let (path, start, len) = if let Some((start, len)) = archive.stored_entry_range(entry_name)? {
+        (opts.ipsw_path.clone(), start, len)
     } else {
-        // Deflate-compressed entry (e.g. small synthetic test IPSWs)
-        let extracted_path =
-            archive.extract_entry_to_file(entry_name, work_dir.join(format!("{temp_stem}.bin")))?;
-        if is_aea {
-            let mut f = File::open(&extracted_path)?;
-            let key_src = resolve_aea_key_for_reader(&mut f, 0, opts)?;
-            let file_len = f.metadata()?.len();
-            if file_len <= 64 * 1024 * 1024 {
-                let aea_bytes = fs::read(&extracted_path)?;
-                let dec_dmg_path = work_dir.join(format!("{temp_stem}.dmg"));
-                let mut out_f = File::create(&dec_dmg_path)?;
-                decrypt_aea_to_writer(&aea_bytes, &key_src, &mut out_f)?;
-                let dec_file = File::open(&dec_dmg_path)?;
-                let mut dmg = DmgReader::open(dec_file)?;
-                stream_block_reader_to_rootfs(&mut dmg, materializer, is_cryptex)
-            } else {
-                let mut aea_reader = AeaRandomReader::open(f, &key_src)?;
-                let mut dmg = DmgReader::open(&mut aea_reader);
-                match dmg {
-                    Ok(ref mut d) => stream_block_reader_to_rootfs(d, materializer, is_cryptex),
-                    Err(_) => {
-                        stream_block_reader_to_rootfs(&mut aea_reader, materializer, is_cryptex)
-                    }
-                }
-            }
-        } else {
-            let f = File::open(&extracted_path)?;
-            let mut dmg = DmgReader::open(f)?;
-            stream_block_reader_to_rootfs(&mut dmg, materializer, is_cryptex)
-        }
+        // Deflated entries need a seekable copy only for the duration of this mount.
+        extracted = tempfile::NamedTempFile::new_in(work_dir)?.into_temp_path();
+        let path = archive.extract_entry_to_file(entry_name, &extracted)?;
+        let len = path.metadata()?.len();
+        (path, 0, len)
+    };
+    if entry_name.to_ascii_lowercase().ends_with(".aea") {
+        let mut f = File::open(path)?;
+        let key_src = resolve_aea_key_for_reader(&mut f, start, opts)?;
+        let aea = AeaRandomReader::open_range(f, start, len, &key_src)?;
+        stream_image(aea, materializer, volume)
+    } else {
+        stream_image(
+            FileRangeReader::open(&path, start, len)?,
+            materializer,
+            volume,
+        )
     }
+}
+
+fn extract_volumes(
+    opts: &InstallOptions,
+    archive: &mut IpswArchive,
+    ipsw_manifest: &ipsw::IpswManifest,
+    work_dir: &Path,
+) -> Result<ManifestFsSummary> {
+    let rootfs_dir = opts.out_dir.join("rootfs");
+    let fsmeta_path = opts.out_dir.join("fsmeta.bin");
+    let mut materializer = if opts.skip_system_os && fsmeta_path.exists() {
+        let existing = crate::fsmeta::FsMetaIndex::read_from_file(&fsmeta_path)?;
+        StreamingRootfsMaterializer::from_existing(&rootfs_dir, existing)?
+    } else {
+        StreamingRootfsMaterializer::new(&rootfs_dir)?
+    };
+
+    if !opts.skip_system_os {
+        stream_ipsw_image_to_rootfs(
+            archive,
+            &ipsw_manifest.system_os_path,
+            work_dir,
+            opts,
+            &mut materializer,
+            Volume::System,
+        )?;
+    }
+
+    if let Some(override_dmg) = &opts.cryptex_dmg_override {
+        let f = File::open(override_dmg)?;
+        let mut dmg = DmgReader::open(f)?;
+        stream_block_reader_to_rootfs(&mut dmg, &mut materializer, true)?;
+    } else if let Some(cryptex_entry) = &ipsw_manifest.cryptex_system_os_path {
+        stream_ipsw_image_to_rootfs(
+            archive,
+            cryptex_entry,
+            work_dir,
+            opts,
+            &mut materializer,
+            Volume::OsCryptex,
+        )?;
+    }
+    extract_app_cryptex(archive, ipsw_manifest, work_dir, opts, &mut materializer)?;
+    write_catalog(&fsmeta_path, materializer)
+}
+
+fn extract_app_cryptex(
+    archive: &mut IpswArchive,
+    ipsw_manifest: &ipsw::IpswManifest,
+    work_dir: &Path,
+    opts: &InstallOptions,
+    materializer: &mut StreamingRootfsMaterializer,
+) -> Result<()> {
+    if let Some(entry) = &ipsw_manifest.cryptex_app_os_path {
+        stream_ipsw_image_to_rootfs(
+            archive,
+            entry,
+            work_dir,
+            opts,
+            materializer,
+            Volume::AppCryptex,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_catalog(
+    path: &Path,
+    mut materializer: StreamingRootfsMaterializer,
+) -> Result<ManifestFsSummary> {
+    // Keep the physical dyld cache where the loader expects it. macOS
+    // accesses Safari.framework and WebKit through the Preboot symlink.
+    const OS: &str = "/System/Cryptexes/OS";
+    const MOUNT: &str = "/System/Volumes/Preboot/Cryptexes/OS";
+    if matches!(
+        materializer.symlink_target(OS),
+        Some("../../System/Volumes/Preboot/Cryptexes/OS" | MOUNT)
+    ) {
+        materializer.alias_mount(OS, MOUNT)?;
+    }
+    let (index, stats) = materializer.finish();
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(&index.to_bytes())?;
+    let fsmeta_sha256 = sha256_file(tmp.path())?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(ManifestFsSummary {
+        fsmeta_sha256,
+        total_entries: stats.total_entries,
+        files: stats.files,
+        dirs: stats.dirs,
+        symlinks: stats.symlinks,
+        remapped_host_names: stats.remapped_host_names,
+    })
+}
+
+/// Extract the selected IPSW's read-only volumes without rebuilding dyld or Data.
+pub fn extract_ipsw(opts: &InstallOptions) -> Result<ManifestFsSummary> {
+    let mut archive = IpswArchive::open(&opts.ipsw_path)?;
+    let source = archive.parse_manifest(&opts.board)?;
+    fs::create_dir_all(&opts.out_dir)?;
+    extract_volumes(opts, &mut archive, &source, &opts.out_dir)
+}
+
+/// Upgrade an existing runtime without replacing its OS, caches or user data.
+pub fn add_app_cryptex(ipsw: &Path, dir: &Path) -> Result<ManifestFsSummary> {
+    let manifest_path = dir.join("manifest.json");
+    let bytes = fs::read(&manifest_path)?;
+    let prepared: PrepManifest = serde_json::from_slice(&bytes)?;
+    let mut archive = IpswArchive::open(ipsw)?;
+    let source = archive.parse_manifest(&prepared.device_class)?;
+    trust_cache::check_identity(&prepared, &source)?;
+    if source.cryptex_app_os_path.is_none() {
+        return Err(FwprepError::NotFound("Cryptex1,AppOS".into()));
+    }
+    let path = dir.join("fsmeta.bin");
+    let old = prepared
+        .fs
+        .ok_or_else(|| FwprepError::invalid("AppOS", "no fsmeta digest"))?;
+    if sha256_file(&path)? != old.fsmeta_sha256 {
+        return Err(FwprepError::integrity("AppOS", "fsmeta SHA-256 mismatch"));
+    }
+    // Windows holds a read-only mapping while the desktop is running.
+    fs::OpenOptions::new().write(true).open(&path)?;
+    let existing = fsmeta::FsMetaIndex::read_from_file(&path)?;
+    let mut materializer =
+        StreamingRootfsMaterializer::from_existing(dir.join("rootfs"), existing)?;
+    let opts = InstallOptions {
+        ipsw_path: ipsw.to_owned(),
+        out_dir: dir.to_owned(),
+        board: prepared.device_class,
+        aea_key: None,
+        fcs_key_pem: None,
+        cryptex_dmg_override: None,
+        rewrite_code: false,
+        skip_system_os: true,
+    };
+    let cryptexes = trust_cache::install_cryptexes(
+        &mut archive, &source, dir, &prepared.cryptex_trust_cache_sha256,
+    )?;
+    extract_app_cryptex(&mut archive, &source, dir, &opts, &mut materializer)?;
+    let summary = write_catalog(&path, materializer)?;
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    json["fs"] = serde_json::to_value(&summary)?;
+    if !cryptexes.is_empty() {
+        json["cryptex_trust_cache_sha256"] = serde_json::to_value(cryptexes)?;
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut tmp, &json)?;
+    tmp.persist(manifest_path).map_err(|e| e.error)?;
+    Ok(summary)
 }
 
 /// Run the full Phase 1/2 offline preparation pipeline from an Apple Silicon macOS IPSW.
@@ -310,55 +511,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
         ));
     }
 
-    // 1 & 2 & 3. Stream System OS + Cryptex1,SystemOS directly into rootfs/ + fsmeta.bin
     let rootfs_dir = opts.out_dir.join("rootfs");
-    let fsmeta_path = opts.out_dir.join("fsmeta.bin");
-    let mut materializer = if opts.skip_system_os && fsmeta_path.exists() {
-        let existing = crate::fsmeta::FsMetaIndex::read_from_file(&fsmeta_path)?;
-        StreamingRootfsMaterializer::from_existing(&rootfs_dir, existing)?
-    } else {
-        StreamingRootfsMaterializer::new(&rootfs_dir)?
-    };
-
-    if !opts.skip_system_os {
-        stream_ipsw_image_to_rootfs(
-            &mut archive,
-            &ipsw_manifest.system_os_path,
-            &work_dir,
-            "system_os",
-            opts,
-            &mut materializer,
-            false,
-        )?;
-    }
-
-    if let Some(override_dmg) = &opts.cryptex_dmg_override {
-        let f = File::open(override_dmg)?;
-        let mut dmg = DmgReader::open(f)?;
-        stream_block_reader_to_rootfs(&mut dmg, &mut materializer, true)?;
-    } else if let Some(cryptex_entry) = &ipsw_manifest.cryptex_system_os_path {
-        stream_ipsw_image_to_rootfs(
-            &mut archive,
-            cryptex_entry,
-            &work_dir,
-            "cryptex_os",
-            opts,
-            &mut materializer,
-            true,
-        )?;
-    }
-
-    let (fsmeta_idx, fs_stats): (_, MaterializeStats) = materializer.finish();
-    fsmeta_idx.write_to_file(&fsmeta_path)?;
-
-    let fs_summary = ManifestFsSummary {
-        fsmeta_sha256: sha256_file(&fsmeta_path)?,
-        total_entries: fs_stats.total_entries,
-        files: fs_stats.files,
-        dirs: fs_stats.dirs,
-        symlinks: fs_stats.symlinks,
-        remapped_host_names: fs_stats.remapped_host_names,
-    };
+    let fs_summary = extract_volumes(opts, &mut archive, &ipsw_manifest, &work_dir)?;
 
     // 4. Prepare dyld_shared_cache_arm64e if present in rootfs
     let cache_summary = if let Some(main_dsc) = find_shared_cache_in_rootfs(&rootfs_dir) {
@@ -412,6 +566,9 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
     let _ = fs::remove_dir_all(&work_dir);
 
     // 7. Write manifest.json
+    let cryptex_trust_cache_sha256 = trust_cache::install_cryptexes(
+        &mut archive, &ipsw_manifest, &opts.out_dir, &Default::default(),
+    )?;
     let manifest = PrepManifest {
         schema_version: 1,
         product_version: ipsw_manifest.product_version,
@@ -420,6 +577,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
         fs: Some(fs_summary),
         cache: cache_summary,
         registry: registry_summary,
+        cryptex_trust_cache_sha256,
         static_trust_cache_sha256: trust_payload
             .as_deref()
             .map(|payload| trust_cache::install(&opts.out_dir, payload))

@@ -15,12 +15,13 @@ use wsm_fwprep::apfs::{
 use wsm_fwprep::codec::lzfse::encode_lzfse_lzvn;
 use wsm_fwprep::data::init_data_volume;
 use wsm_fwprep::dmg::build_synthetic_dmg;
+use wsm_fwprep::fsmeta::{FsMetaEntry, FsMetaIndex};
 use wsm_fwprep::manifest::verify_prepared_dir;
 use wsm_fwprep::registry::{
     DeviceTreeNode, build_im4p_der, build_registry_from_im4p, deserialize_registry_bin,
     serialize_apple_devicetree,
 };
-use wsm_fwprep::{InstallOptions, run_install};
+use wsm_fwprep::{InstallOptions, add_app_cryptex, run_install};
 
 #[test]
 fn im4p_devicetree_registry_and_data_init() {
@@ -151,6 +152,10 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
         zip.write_all(&sys_dmg).unwrap();
         zip.start_file("000-00002.dmg.aea", opts).unwrap();
         zip.write_all(&cry_aea).unwrap();
+        // The AppOS .dmg in 26C62 is deflated in the ZIP and contains raw APFS.
+        zip.start_file("app.dmg", opts).unwrap();
+        zip.write_all(&make_single_file_apfs("Safari", b"app-os"))
+            .unwrap();
         zip.start_file("Firmware/all_flash/DeviceTree.j313ap.im4p", opts)
             .unwrap();
         zip.write_all(&im4p).unwrap();
@@ -161,7 +166,7 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
 
     // 6. Run full install pipeline
     let manifest = run_install(&InstallOptions {
-        ipsw_path,
+        ipsw_path: ipsw_path.clone(),
         out_dir: out_dir.clone(),
         board: "j313ap".to_string(),
         aea_key: Some(sym_key),
@@ -186,6 +191,15 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
     assert!(vrep.verified_fsmeta_entries >= 3);
     assert!(vrep.verified_registry_nodes >= 4);
     assert_eq!(vrep.verified_trust_cache_entries, 1);
+    let app = out_dir.join("rootfs/System/Cryptexes/App/Safari");
+    assert_eq!(fs::read(&app).unwrap(), b"app-os");
+    assert!(!out_dir.join("rootfs/System/Cryptexes/OS/Safari").exists());
+    assert!(!out_dir.join("rootfs/Safari").exists());
+    fs::remove_file(&app).unwrap();
+    let repaired = add_app_cryptex(&ipsw_path, &out_dir).unwrap();
+    assert_eq!(repaired.total_entries, vrep.verified_fsmeta_entries);
+    assert_eq!(fs::read(app).unwrap(), b"app-os");
+    verify_prepared_dir(&out_dir).unwrap();
     payload[24] ^= 1;
     fs::write(trust_path, payload).unwrap();
     assert!(verify_prepared_dir(&out_dir).is_err());
@@ -208,6 +222,7 @@ fn build_synthetic_manifest_plist(cache: &[u8]) -> Vec<u8> {
     manifest.insert("StaticTrustCache".into(), trust_cache);
     manifest.insert("OS".into(), make_entry("000-00001.dmg"));
     manifest.insert("Cryptex1,SystemOS".into(), make_entry("000-00002.dmg.aea"));
+    manifest.insert("Cryptex1,AppOS".into(), make_entry("app.dmg"));
     manifest.insert(
         "DeviceTree".into(),
         make_entry("Firmware/all_flash/DeviceTree.j313ap.im4p"),
@@ -231,6 +246,102 @@ fn build_synthetic_manifest_plist(cache: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     plist::to_writer_xml(&mut out, &Value::Dictionary(root)).unwrap();
     out
+}
+
+#[test]
+fn app_upgrade_respects_the_system_link_and_preserves_other_volumes() {
+    use wsm_fwprep::cache::dsc::sha256_file;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ipsw = dir.join("test.ipsw");
+    let mut zip = ZipWriter::new(File::create(&ipsw).unwrap());
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("BuildManifest.plist", stored).unwrap();
+    zip.write_all(&build_synthetic_manifest_plist(&[])).unwrap();
+    zip.start_file("app.dmg", stored).unwrap();
+    zip.write_all(&make_single_file_apfs("Safari", b"app-os"))
+        .unwrap();
+    zip.finish().unwrap();
+
+    let link = "/System/Cryptexes/App";
+    let mount = "/System/Volumes/Preboot/Cryptexes/App";
+    let path = dir.join("fsmeta.bin");
+    let symlink = FsMetaEntry {
+        guest_path: link.into(),
+        host_rel_path: String::new(),
+        symlink_target: format!("../..{mount}"),
+        mode: wsm_fwprep::apfs::S_IFLNK | 0o755,
+        uid: 0,
+        gid: 0,
+        bsd_flags: 0,
+        size: 0,
+        xattrs: BTreeMap::new(),
+    };
+    let os = "/System/Cryptexes/OS";
+    let os_mount = "/System/Volumes/Preboot/Cryptexes/OS";
+    let parent = FsMetaEntry {
+        guest_path: "/System/Cryptexes".into(),
+        host_rel_path: "System/Cryptexes".into(),
+        symlink_target: String::new(),
+        mode: wsm_fwprep::apfs::S_IFDIR | 0o755,
+        ..symlink.clone()
+    };
+    let framework = FsMetaEntry {
+        guest_path: format!("{os}/WebKit.framework/Resources"),
+        symlink_target: "Versions/Current/Resources".into(),
+        ..symlink.clone()
+    };
+    FsMetaIndex {
+        entries: vec![
+            parent,
+            symlink.clone(),
+            FsMetaEntry {
+                guest_path: os.into(),
+                symlink_target: format!("../..{os_mount}"),
+                ..symlink.clone()
+            },
+            framework.clone(),
+        ],
+    }
+    .write_to_file(&path)
+    .unwrap();
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest = serde_json::json!({
+        "schema_version":1, "device_class":"j313ap", "product_version":"15.3",
+        "product_build_version":"wrong", "data_initialized":false, "other":42,
+        "fs":{"fsmeta_sha256":sha256_file(&path).unwrap(), "total_entries":4,
+              "files":0, "dirs":1, "symlinks":3, "remapped_host_names":0}
+    });
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    assert!(add_app_cryptex(&ipsw, dir).is_err());
+    assert!(!dir.join("rootfs").exists());
+    manifest["product_build_version"] = "24D60".into();
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    add_app_cryptex(&ipsw, dir).unwrap();
+    let idx = FsMetaIndex::read_from_file(path).unwrap();
+    assert_eq!(idx.lookup(link), Some(&symlink));
+    assert!(idx.lookup(os).unwrap().is_symlink());
+    assert_eq!(
+        idx.lookup(os_mount).unwrap().host_rel_path,
+        "System/Cryptexes/OS"
+    );
+    let alias = idx
+        .lookup(&format!("{os_mount}/WebKit.framework/Resources"))
+        .unwrap();
+    assert!(alias.is_symlink());
+    assert_eq!(alias.symlink_target, framework.symlink_target);
+    assert!(idx.lookup(mount).unwrap().is_dir());
+    let file = idx.lookup(&format!("{mount}/Safari")).unwrap();
+    assert_eq!(
+        fs::read(dir.join("rootfs").join(&file.host_rel_path)).unwrap(),
+        b"app-os"
+    );
+    assert!(!dir.join("Data").exists());
+    assert!(!dir.join("cache").exists());
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+    assert_eq!(json["other"], 42);
+    verify_prepared_dir(dir).unwrap();
 }
 
 fn make_single_file_apfs(filename: &str, data: &[u8]) -> Vec<u8> {

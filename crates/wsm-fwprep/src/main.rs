@@ -105,11 +105,19 @@ enum Commands {
         board: String,
     },
 
-    /// Add the matching StaticTrustCache from an IPSW to an existing runtime
+    /// Add matching static and Cryptex trust caches from an IPSW to an existing runtime
     TrustCache {
         #[arg(long)]
         ipsw: PathBuf,
         /// Runtime containing manifest.json, which supplies the board and build
+        #[arg(long)]
+        dir: PathBuf,
+    },
+
+    /// Add the matching App cryptex (including Safari) to an existing runtime
+    AppCryptex {
+        #[arg(long)]
+        ipsw: PathBuf,
         #[arg(long)]
         dir: PathBuf,
     },
@@ -205,22 +213,33 @@ fn run(cli: Cli) -> wsm_fwprep::error::Result<()> {
             board,
             out,
         } => {
-            let sys_nodes = if let Some(dmg_path) = system_dmg {
-                extract_nodes_from_dmg(&dmg_path)?
-            } else if let Some(ipsw_path) = ipsw {
-                let mut arch = wsm_fwprep::ipsw::IpswArchive::open(&ipsw_path)?;
-                let m = arch.parse_manifest(&board)?;
-                let tmp = out.join(".work/system_os.dmg");
-                let p = arch.extract_entry_to_file(&m.system_os_path, tmp)?;
-                let nodes = extract_nodes_from_dmg(&p)?;
-                let _ = fs::remove_dir_all(out.join(".work"));
-                nodes
-            } else {
+            if system_dmg.is_none()
+                && let Some(ipsw_path) = ipsw
+            {
+                let summary = wsm_fwprep::extract_ipsw(&InstallOptions {
+                    ipsw_path,
+                    out_dir: out.clone(),
+                    board,
+                    aea_key: None,
+                    fcs_key_pem: None,
+                    cryptex_dmg_override: cryptex_dmg,
+                    rewrite_code: false,
+                    skip_system_os: false,
+                })?;
+                println!(
+                    "Extracted {} entries -> {}",
+                    summary.total_entries,
+                    out.display()
+                );
+                return Ok(());
+            }
+            let Some(dmg_path) = system_dmg else {
                 return Err(wsm_fwprep::error::FwprepError::invalid(
                     "cli",
                     "extract requires either --ipsw or --system-dmg",
                 ));
             };
+            let sys_nodes = extract_nodes_from_dmg(&dmg_path)?;
 
             let cry_nodes = if let Some(cdmg) = cryptex_dmg {
                 extract_nodes_from_dmg(&cdmg)?
@@ -275,9 +294,20 @@ fn run(cli: Cli) -> wsm_fwprep::error::Result<()> {
         }
         Commands::TrustCache { ipsw, dir } => {
             let count = wsm_fwprep::trust_cache::add_to_runtime(&ipsw, &dir)?;
+            let prepared = wsm_fwprep::manifest::PrepManifest::read_from_file(dir.join("manifest.json"))?;
             println!(
                 "Prepared {} ({count} entries)",
                 dir.join(wsm_fwprep::trust_cache::FILENAME).display()
+            );
+            for volume in prepared.cryptex_trust_cache_sha256.keys() {
+                println!("Prepared {}", dir.join(volume.filename()).display());
+            }
+        }
+        Commands::AppCryptex { ipsw, dir } => {
+            let summary = wsm_fwprep::add_app_cryptex(&ipsw, &dir)?;
+            println!(
+                "Installed App cryptex, {} catalog entries",
+                summary.total_entries
             );
         }
         Commands::RepairInline { dir, apply } => {

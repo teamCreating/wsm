@@ -628,6 +628,45 @@ impl StreamingRootfsMaterializer {
         self.entries.contains_key(&norm)
     }
 
+    pub(crate) fn symlink_target(&self, path: &str) -> Option<&str> {
+        let entry = self.entries.get(path)?;
+        entry.is_symlink().then_some(entry.symlink_target.as_str())
+    }
+
+    /// Older catalogs put the OS payload beneath a symlink. Expose those
+    /// same host files at the link target, including framework symlinks.
+    pub(crate) fn alias_mount(&mut self, source: &str, target: &str) -> Result<()> {
+        let prefix = format!("{source}/");
+        let paths: Vec<_> = self
+            .entries
+            .range(prefix.clone()..)
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(&prefix))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let (parent, _) = split_parent(source);
+        self.add_alias(split_parent(target).0, parent);
+        if !self.has_guest_path(target) {
+            let host = resolve_or_create_parent_host_rel(
+                source,
+                &mut self.dir_host_map,
+                &mut self.used_host_names,
+                &self.rootfs_dir,
+            )?;
+            self.add_alias(target, parent);
+            if let Some(root) = self.entries.get_mut(target) {
+                root.host_rel_path = host;
+            }
+        }
+        for path in paths {
+            self.add_alias(&format!("{target}{}", &path[source.len()..]), &path);
+        }
+        Ok(())
+    }
+
     /// Register an additional guest path pointing to the same materialized `host_rel_path`
     /// and metadata as `source_guest_path` without duplicating file data on disk.
     pub fn add_alias(&mut self, alias_guest_path: &str, source_guest_path: &str) {

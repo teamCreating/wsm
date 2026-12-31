@@ -60,6 +60,8 @@ pub struct PrepManifest {
     pub registry: Option<ManifestRegistrySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_trust_cache_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cryptex_trust_cache_sha256: crate::trust_cache::CryptexDigests,
     pub data_initialized: bool,
 }
 
@@ -103,6 +105,11 @@ pub fn verify_prepared_dir(dir: impl AsRef<Path>) -> Result<VerifyReport> {
     if let Some(expected) = &manifest.static_trust_cache_sha256 {
         let payload = fs::read(dir.join(crate::trust_cache::FILENAME))?;
         report.verified_trust_cache_entries =
+            crate::trust_cache::verify_payload(&payload, expected)?;
+    }
+    for (volume, expected) in &manifest.cryptex_trust_cache_sha256 {
+        let payload = fs::read(dir.join(volume.filename()))?;
+        report.verified_trust_cache_entries +=
             crate::trust_cache::verify_payload(&payload, expected)?;
     }
 

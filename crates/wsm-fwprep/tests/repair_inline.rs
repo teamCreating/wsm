@@ -49,6 +49,7 @@ fn prepare(dir: &Path, entries: Vec<FsMetaEntry>) {
         cache: None,
         registry: None,
         static_trust_cache_sha256: None,
+        cryptex_trust_cache_sha256: Default::default(),
         data_initialized: false,
     }
     .write_to_file(dir.join("manifest.json"))

@@ -44,6 +44,25 @@ fn run(runtime: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+#[ignore = "requires a local IPSW runtime with Cryptex1,AppOS"]
+fn safari_bundle_and_frameworks_resolve_through_cryptex_links() {
+    let dir = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
+    let paths = [
+        "/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+        "/Applications/Safari.app/Contents/Info.plist",
+        "/Applications/Safari.app/Contents/Resources/AppIconUpdated.icns",
+        "/System/Library/PrivateFrameworks/Safari.framework/Resources/Info.plist",
+        "/System/Library/Frameworks/WebKit.framework/Resources/Info.plist",
+    ];
+    let mut args = vec!["/bin/ls", "-1L"];
+    args.extend(paths);
+    let output = run(Path::new(&dir), &args);
+    for path in paths {
+        assert!(output.lines().any(|line| line == path), "{path}: {output}");
+    }
+}
+
+#[test]
 #[ignore = "requires local wsm-fwprep output (WSM_RUNTIME_DIR or runtime-out)"]
 fn official_arm64e_cli() {
     let dir = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());

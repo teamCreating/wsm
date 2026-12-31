@@ -6,6 +6,7 @@ use plist::Value;
 use zip::ZipArchive;
 
 use crate::error::{FwprepError, Result};
+use crate::trust_cache::Cryptex;
 
 #[derive(Debug, Clone)]
 pub struct StaticTrustCache {
@@ -22,8 +23,10 @@ pub struct IpswManifest {
     pub board_id: Option<String>,
     pub system_os_path: String,
     pub cryptex_system_os_path: Option<String>,
+    pub cryptex_app_os_path: Option<String>,
     pub device_tree_path: Option<String>,
     pub static_trust_cache: Option<StaticTrustCache>,
+    pub cryptex_trust_caches: Vec<(Cryptex, StaticTrustCache)>,
 }
 
 /// Reader over an Apple IPSW (ZIP64) archive.
@@ -181,22 +184,33 @@ pub fn parse_build_manifest(plist_bytes: &[u8], preferred_board: &str) -> Result
     let system_os_path = extract_manifest_path(manifest, "OS")
         .ok_or_else(|| FwprepError::NotFound("Manifest.OS.Info.Path".into()))?;
     let cryptex_system_os_path = extract_manifest_path(manifest, "Cryptex1,SystemOS");
+    let cryptex_app_os_path = extract_manifest_path(manifest, "Cryptex1,AppOS");
     let device_tree_path = extract_manifest_path(manifest, "DeviceTree");
-    let static_trust_cache = if let Some(entry) = manifest.get("StaticTrustCache") {
-        let path = extract_manifest_path(manifest, "StaticTrustCache")
-            .ok_or_else(|| FwprepError::NotFound("Manifest.StaticTrustCache.Info.Path".into()))?;
+    let trust_cache = |key: &str| -> Result<Option<StaticTrustCache>> {
+        let Some(entry) = manifest.get(key) else {
+            return Ok(None);
+        };
+        let path = extract_manifest_path(manifest, key)
+            .ok_or_else(|| FwprepError::NotFound(format!("Manifest.{key}.Info.Path")))?;
         let digest = entry
             .as_dictionary()
             .and_then(|d| d.get("Digest"))
             .and_then(Value::as_data)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| {
-                FwprepError::invalid("ipsw", "expected StaticTrustCache SHA-384 Digest")
+                FwprepError::invalid("ipsw", format!("expected {key} SHA-384 Digest"))
             })?;
-        Some(StaticTrustCache { path, digest })
-    } else {
-        None
+        Ok(Some(StaticTrustCache { path, digest }))
     };
+    let mut cryptex_trust_caches = Vec::new();
+    for (volume, key) in [
+        (Cryptex::System, "Cryptex1,SystemTrustCache"),
+        (Cryptex::App, "Cryptex1,AppTrustCache"),
+    ] {
+        if let Some(asset) = trust_cache(key)? {
+            cryptex_trust_caches.push((volume, asset));
+        }
+    }
 
     Ok(IpswManifest {
         product_version,
@@ -205,8 +219,10 @@ pub fn parse_build_manifest(plist_bytes: &[u8], preferred_board: &str) -> Result
         board_id,
         system_os_path,
         cryptex_system_os_path,
+        cryptex_app_os_path,
         device_tree_path,
-        static_trust_cache,
+        static_trust_cache: trust_cache("StaticTrustCache")?,
+        cryptex_trust_caches,
     })
 }
 
