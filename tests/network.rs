@@ -36,6 +36,35 @@ fn necp_loopback_results_are_scoped_and_consumed_once() {
     assert_eq!(trap(&mut p, 502, &[dup, 4, id, 16, buf, 256]), 2);
 }
 
+#[test]
+fn socket_filter_signals_connection_and_accepts_deferred_delete() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let fd = trap(&mut p, 97, &[2, 1, 6]) as u64;
+    let queue = trap(&mut p, 362, &[]) as u64;
+    let change = p.ctx.sp - 512;
+    let out = change + 64;
+    let timeout = change + 128;
+    let addr = change + 192;
+    assert!(p.vm.guest_write_bytes(change, &[0; 256]));
+    assert!(p.vm.write_u64(change, fd));
+    assert!(p.vm.write_u32(change + 8, 0x03a5_fff3));
+    assert!(p.vm.write_u32(change + 12, 0x180f));
+    assert!(p.vm.write_u64(change + 24, 42));
+    assert!(p.vm.guest_write_bytes(addr, &localhost(listener.local_addr().unwrap().port())));
+    let apply = [queue, change, 1, out, 1, timeout];
+    assert_eq!(trap(&mut p, 363, &apply), 0);
+    assert_eq!(trap(&mut p, 92, &[fd, 4, 4]), 0);
+    assert!(matches!(trap(&mut p, 98, &[fd, addr, 16]), 0 | 36));
+    let (_peer, _) = listener.accept().unwrap();
+    assert_eq!(trap(&mut p, 363, &[queue, 0, 0, out, 1, timeout]), 1);
+    assert_eq!(p.vm.read_u32(out + 12), Some(0x800));
+    assert_eq!(trap(&mut p, 6, &[fd]), 0);
+    assert!(p.vm.write_u32(change + 8, 0x01a6_fff3));
+    assert_eq!(trap(&mut p, 363, &apply), 0);
+}
+
 fn localhost(port:u16)->[u8;16]{
     let [hi,lo]=port.to_be_bytes();
     [16,2,hi,lo,127,0,0,1,0,0,0,0,0,0,0,0]

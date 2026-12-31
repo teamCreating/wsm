@@ -83,6 +83,21 @@ impl Socket {
         unsafe { ws::ioctlsocket(host.as_raw_socket() as usize,ws::FIONREAD,&mut count); }
         count
     }
+    // EVFILT_SOCK is how Network.framework observes connectx completion.
+    // Query readiness first so SO_ERROR remains available to getsockopt.
+    pub(in crate::runtime) fn connection_events(&self) -> (u32, i32) {
+        let ready = self.ready();
+        if self.0.connecting.get() {return (0, 0);}
+        let err = self.0.error.get();
+        if err != 0 {return (0x1000, err);}
+        if self.0.host().is_ok_and(|s| s.peer_addr().is_ok()) {
+            if !self.0.udp && ready & 1 != 0 && self.available() == 0 {
+                return (0x1002, 0);
+            }
+            return (0x800, 0);
+        }
+        (0, 0)
+    }
     pub(in crate::runtime) fn event(&self,write:bool)->(i64,bool) {
         let r=self.ready();
         if write {return (i64::from(r&4!=0),r&8!=0);}

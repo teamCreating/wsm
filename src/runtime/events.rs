@@ -12,6 +12,7 @@ use windows_sys::Win32::System::Threading::{
 
 const READ: i16 = -1;
 const WRITE: i16 = -2;
+const SOCK: i16 = -13;
 const PROC: i16 = -5;
 const SIGNAL: i16 = -6;
 const SIGCHLD: u64 = 20;
@@ -190,6 +191,7 @@ impl Timer {
 
 #[derive(Clone, Debug, Default)]
 struct Registration {
+    vanished: bool,
     exec_generation: u32,
     reported_children: std::collections::BTreeSet<u32>,
     event: Event,
@@ -710,6 +712,12 @@ impl DarwinProcess {
         scan: &mut Scan,
     ) -> Option<Event> {
         let mut ev = note.event;
+        if note.vanished {
+            ev.flags |= VANISHED | ONESHOT;
+            ev.fflags = 0;
+            ev.data = 0;
+            return Some(ev);
+        }
         // EV_VANISHED on input requests notification on teardown. Echoing
         // this flag on readiness makes libdispatch treat a live port as dead.
         ev.flags &= !VANISHED;
@@ -783,6 +791,16 @@ impl DarwinProcess {
                     _ => return None,
                 }
                 ev.data = 0;
+            }
+            SOCK => {
+                let socket = self.socket(ev.id as i32)?;
+                let (state, error) = socket.connection_events();
+                ev.fflags &= state;
+                if ev.fflags == 0 || note.last_data == Some(i64::from(ev.fflags)) {
+                    return None;
+                }
+                note.last_data = Some(i64::from(ev.fflags));
+                ev.data = i64::from(error);
             }
             READ | WRITE => {
                 let entry = self.fds.get_mut(&(ev.id as i32))?;
@@ -924,10 +942,17 @@ impl DarwinProcess {
 
     pub(super) fn forget_fd(&mut self, fd: i32) {
         let forget = |queue: &Queue| {
-            queue
-                .0
-                .borrow_mut()
-                .retain(|&(id, filter, _), _| id != fd as u64 || !matches!(filter, READ | WRITE));
+            queue.0.borrow_mut().retain(|&(id, filter, _), note| {
+                if id != fd as u64 || !matches!(filter, READ | WRITE | SOCK) {
+                    return true;
+                }
+                // libdispatch can close the descriptor before submitting its
+                // deferred EV_DELETE. Keep EV_DISPATCH2 registrations detached
+                // from any reused file number until the acknowledgement.
+                const NOTIFY: u16 = VANISHED | DISPATCH | UDATA_SPECIFIC;
+                note.vanished = note.event.flags & NOTIFY == NOTIFY;
+                note.vanished
+            });
         };
         for entry in self.fds.values() {
             if let FdKind::Kqueue(q) = &entry.kind {
@@ -1019,6 +1044,10 @@ impl DarwinProcess {
         if ev.flags & ADD != 0 {
             let mut note = Registration::default();
             match ev.filter {
+                SOCK => {
+                    let fd = i32::try_from(ev.id).map_err(|_| EBADF)?;
+                    self.socket(fd).ok_or(EBADF)?;
+                }
                 READ | WRITE => {
                     let fd = i32::try_from(ev.id).map_err(|_| EBADF)?;
                     let desc = self.fds.get(&fd).ok_or(EBADF)?;
