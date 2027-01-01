@@ -49,10 +49,13 @@ enum Request {
     },
     Create {
         name: String,
+        #[serde(default)]
+        catalog_only: bool,
         #[serde(flatten)]
         source: FirmwareSource,
     },
     PrepareFirmware {
+        cancel_event: Option<String>,
         #[serde(flatten)]
         source: FirmwareSource,
     },
@@ -133,7 +136,8 @@ mod tests {
         for op in ["create", "prepareFirmware"] {
             let request: Request =
                 serde_json::from_value(json!({"op":op,"name":"test","ipsw":"local.ipsw"})).unwrap();
-            let (Request::Create { source, .. } | Request::PrepareFirmware { source }) = request
+            let (Request::Create { source, .. } | Request::PrepareFirmware { source, .. }) =
+                request
             else {
                 panic!("unexpected request");
             };

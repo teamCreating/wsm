@@ -838,6 +838,13 @@ fn read_header_prefix(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
+    sha256_file_with_progress(path, |_| Ok(()))
+}
+
+pub(crate) fn sha256_file_with_progress(
+    path: impl AsRef<Path>,
+    mut consumed: impl FnMut(u64) -> Result<()>,
+) -> Result<String> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -847,6 +854,7 @@ pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+        consumed(n as u64)?;
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);

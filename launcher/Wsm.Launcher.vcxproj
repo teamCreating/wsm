@@ -29,6 +29,7 @@
     <ClCompile Include="Launcher.cpp" />
     <ClInclude Include="Creation.h" />
     <ClCompile Include="Creation.cpp" />
+    <ClCompile Include="Firmware.cpp" />
     <ClCompile Include="Preflight.cpp" />
     <ClInclude Include="Preflight.h" />
     <ClCompile Include="Details.cpp" />

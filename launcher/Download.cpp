@@ -5,6 +5,7 @@
 #include <winhttp.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -21,6 +22,7 @@ namespace fs = std::filesystem;
 using Bytes = std::vector<uint8_t>;
 using Progress = std::function<void(uint64_t, uint64_t)>;
 constexpr size_t chunk = 8 * 1024 * 1024;
+constexpr DWORD readSize = 256 * 1024;
 constexpr wchar_t server[] = L"updates.cdn-apple.com";
 constexpr std::wstring_view origin = L"https://updates.cdn-apple.com";
 
@@ -65,9 +67,65 @@ struct CloseHttp {
 };
 using Http = std::unique_ptr<void, CloseHttp>;
 
+struct CloseFile {
+    void operator()(HANDLE h) const { CloseHandle(h); }
+};
+using File = std::unique_ptr<void, CloseFile>;
+
+// The worker can stop waiting immediately, even during DNS, TLS or a stalled
+// read. WinHTTP may still be writing to its buffer after WinHttpCloseHandle
+// returns, so the last callback owns the state and never touches the worker.
+struct RequestState {
+    File ready{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    DWORD completed{}, count{};
+    std::array<uint8_t, readSize> buffer;
+
+    static void CALLBACK notify(HINTERNET, DWORD_PTR context, DWORD status, void*, DWORD bytes) noexcept {
+        auto self = reinterpret_cast<RequestState*>(context);
+        if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+            delete self;
+            return;
+        }
+        self->completed = status;
+        self->count = bytes;
+        SetEvent(self->ready.get());
+    }
+
+    DWORD wait(BOOL started, DWORD expected, std::atomic_bool const& pause) const {
+        checkPause(pause);
+        if (!started) error("download_network");
+        DWORD result;
+        do {
+            result = WaitForSingleObject(ready.get(), 50);
+            checkPause(pause);
+        } while (result == WAIT_TIMEOUT);
+        if (result != WAIT_OBJECT_0 || completed != expected) error("download_network");
+        return count;
+    }
+};
+
 struct Response {
     Http request;
     Headers headers;
+    std::atomic_bool const& pause;
+    RequestState* state{};
+
+    void send(std::wstring const& values) {
+        checkPause(pause);
+        auto h = request.get();
+        auto pending = std::make_unique<RequestState>();
+        auto context = reinterpret_cast<DWORD_PTR>(pending.get());
+        constexpr DWORD events = WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
+            WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
+            WINHTTP_CALLBACK_FLAG_REQUEST_ERROR | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+        if (!pending->ready || !WinHttpSetOption(h, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) ||
+            WinHttpSetStatusCallback(h, RequestState::notify, events, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
+            error("download_network");
+        state = pending.release();
+        state->wait(WinHttpSendRequest(h, values.c_str(), static_cast<DWORD>(values.size()),
+                                       nullptr, 0, 0, context), WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, pause);
+        state->wait(WinHttpReceiveResponse(h, nullptr), WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, pause);
+    }
 
     std::wstring header(DWORD query) {
         wchar_t value[8193]{};
@@ -84,8 +142,10 @@ struct Response {
     }
 
     DWORD read(uint8_t* bytes, DWORD size) {
-        DWORD n{};
-        if (!WinHttpReadData(request.get(), bytes, size, &n)) error("download_network");
+        checkPause(pause);
+        auto n = state->wait(WinHttpReadData(request.get(), state->buffer.data(), std::min(size, readSize), nullptr),
+                             WINHTTP_CALLBACK_STATUS_READ_COMPLETE, pause);
+        std::memcpy(bytes, state->buffer.data(), n);
         return n;
     }
 };
@@ -93,6 +153,7 @@ struct Response {
 struct Network {
     std::wstring path;
     Http session, connection;
+    std::atomic_bool const& pause;
 
     Response get(uint64_t start, uint64_t end, std::wstring const& validator, bool ranged) const {
         auto target = path;
@@ -102,14 +163,14 @@ struct Network {
             if (!validator.empty()) requestHeaders += L"If-Range: " + validator + L"\r\n";
         }
         for (unsigned redirects = 0; redirects <= 5; ++redirects) {
+            checkPause(pause);
             Response reply{Http(WinHttpOpenRequest(connection.get(), L"GET", target.c_str(),
-                nullptr, nullptr, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)), {}};
+                nullptr, nullptr, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)), {}, pause};
             auto h = reply.request.get();
             DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-            if (!h || !WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)) ||
-                !WinHttpSendRequest(h, requestHeaders.c_str(), static_cast<DWORD>(requestHeaders.size()),
-                                    nullptr, 0, 0, 0) || !WinHttpReceiveResponse(h, nullptr))
+            if (!h || !WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
                 error("download_network");
+            reply.send(requestHeaders);
             auto& status = reply.headers.status;
             DWORD bytes = sizeof(status);
             if (!WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -130,9 +191,9 @@ struct Network {
         error("download_source");
     }
 
-    explicit Network(std::wstring const& url, DWORD threads) : path(pathFor(url)) {
+    Network(std::wstring const& url, DWORD threads, std::atomic_bool const& paused) : path(pathFor(url)), pause(paused) {
         session.reset(WinHttpOpen(L"WSM/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  nullptr, nullptr, 0));
+                                  nullptr, nullptr, WINHTTP_FLAG_ASYNC));
         if (!session || !WinHttpSetTimeouts(session.get(), 10000, 10000, 15000, 15000)) error("download_network");
         if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &threads, sizeof(threads)))
             error("download_network");
@@ -148,11 +209,6 @@ void disk(BOOL success) {
     if (e == ERROR_SHARING_VIOLATION) error("download_busy");
     error("download_io");
 }
-
-struct CloseFile {
-    void operator()(HANDLE h) const { CloseHandle(h); }
-};
-using File = std::unique_ptr<void, CloseFile>;
 
 File openFile(fs::path const& path, bool writable) {
     auto raw = CreateFileW(path.c_str(), writable ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
@@ -208,6 +264,7 @@ bool verify(File const& file, uint64_t total, std::wstring const& expected, std:
         digest += hex[b >> 4];
         digest += hex[b & 15];
     }
+    checkPause(pause);
     return digest == expected;
 }
 
@@ -276,6 +333,7 @@ struct Transfer {
     }
 
     void begin(std::wstring const& etag, bool reset) {
+        checkPause(pause);
         std::wstring trusted = strong(etag) ? etag : L"";
         if (reset || tag != trusted) done = 0;
         tag = std::move(trusted);
@@ -291,10 +349,11 @@ struct Transfer {
         while (pos < bytes.size()) {
             checkPause(pause);
             auto n = response.read(bytes.data() + pos,
-                static_cast<DWORD>(std::min<size_t>(256 * 1024, bytes.size() - pos)));
+                static_cast<DWORD>(std::min<size_t>(readSize, bytes.size() - pos)));
             if (!n) error("download_network");
             pos += n;
         }
+        checkPause(pause);
         uint8_t extra{};
         if (last && response.read(&extra, 1)) throw Changed{};
         return bytes;
@@ -375,6 +434,7 @@ struct Transfer {
             try {
                 receive(network, attempt < 2);
             } catch (Changed const&) {
+                checkPause(pause);
                 if (attempt >= 2) error("download_source");
             }
         }
@@ -399,8 +459,9 @@ std::wstring download(std::wstring const& url, std::wstring const& sha256, uint6
                       std::wstring const& storage, std::atomic_bool const& pause, Progress progress, unsigned threads) {
     try {
         if (!threads || threads > maxDownloadThreads) error("invalid_threads");
+        checkPause(pause);
         Transfer transfer{url, sha256, total, storage, pause, std::move(progress), prepareSpace, threads};
-        return transfer.run(Network(url, threads));
+        return transfer.run(Network(url, threads, pause));
     } catch (fs::filesystem_error const&) {
         error("download_io");
     }

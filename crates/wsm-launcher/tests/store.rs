@@ -35,10 +35,19 @@ fn request(root: &Path, input: Value) -> Value {
         .collect::<Vec<_>>();
     let result = lines.pop().unwrap();
     if input["progress"] == true {
-        assert_eq!(
-            lines,
-            [json!({"stage":"verify"}), json!({"stage":"create"})]
-        );
+        let mut expected = Vec::new();
+        if input["catalogOnly"] != true {
+            expected.push(json!({"stage":"verify","version":"27.3","build":"26C62",
+                "board":"j313ap","model":"MacBook Air (M1, Late 2020)"}));
+            if result["verificationCancelled"] != true {
+                expected.push(json!({"stage":"verify","done":0,"total":512}));
+                expected.push(json!({"stage":"verify","done":512,"total":512}));
+            }
+        }
+        if input["op"] == "create" {
+            expected.push(json!({"stage":"create"}));
+        }
+        assert_eq!(lines, expected);
     } else {
         assert!(lines.is_empty());
     }
@@ -189,6 +198,12 @@ fn firmware_catalog_keeps_distinct_model_and_build() {
     expected["runtimes"][1]["model"] = cache[1]["name"].clone();
     expected["runtimes"][1]["variant"] = cache[1]["identifier"].clone();
     assert_eq!(catalog(), expected);
+    let selected = request(
+        root,
+        json!({"op":"prepareFirmware","runtime":root.join("j575cap")}),
+    );
+    assert_eq!(selected["model"], expected["runtimes"][1]["model"]);
+    assert_eq!(selected["variant"], expected["runtimes"][1]["variant"]);
 
     fs::write(&devices, b"invalid").unwrap();
     assert_eq!(catalog(), original);
@@ -222,10 +237,13 @@ fn firmware_registration_survives_restart_without_creating_an_instance() {
     );
     let mut expected = entry.clone();
     expected["ok"] = json!(true);
+    expected["verificationCancelled"] = json!(false);
+    expected["model"] = json!("MacBook Air (M1, Late 2020)");
     assert_eq!(response, expected);
     assert_eq!(request(root, json!({"op":"list"}))["instances"], json!([]));
     let linked = catalog();
     entry["model"] = json!("MacBook Air (M1, Late 2020)");
+    entry["ready"] = json!(true);
     assert_eq!(linked["runtimes"], json!([entry]));
     let offline = root.join("offline");
     fs::rename(&runtime, &offline).unwrap();
@@ -309,6 +327,22 @@ fn firmware_catalog_prefers_managed_system_and_rechecks_registered_identities() 
     assert_eq!(register(&runtime)["runtime"], instance["runtime"]);
     assert_eq!(catalog(), discovered);
 
+    // A managed directory name alone cannot override a registered identity.
+    let file = managed.join("manifest.json");
+    let original = fs::read(&file).unwrap();
+    let mut replacement = original.clone();
+    replacement.push(b' ');
+    fs::write(&file, &replacement).unwrap();
+    let replacement_id = format!("{:x}", Sha256::digest(&replacement));
+    assert_eq!(catalog()["runtimes"].as_array().unwrap().len(), 1);
+    let rejected = request(
+        root,
+        json!({"op":"create","name":"A","catalogOnly":true,
+        "runtime":managed,"runtimeId":replacement_id}),
+    );
+    assert_eq!(rejected["error"], "invalid_runtime");
+    fs::write(&file, original).unwrap();
+
     // A replacement at the same path is unavailable until explicitly verified.
     let path = runtime.join("manifest.json");
     let mut changed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -345,10 +379,9 @@ fn firmware_registration_rejects_invalid_sources_and_preserves_broken_index() {
         "invalid_ipsw"
     );
     assert_eq!(fs::read(ipsw).unwrap(), b"bad");
-    assert_eq!(
-        request(root, json!({"op":"catalog"}))["runtimes"],
-        json!([])
-    );
+    let catalog = request(root, json!({"op":"catalog"}));
+    assert_eq!(catalog["runtimes"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["runtimes"][0]["ready"], false);
     prepared(&runtime);
     let index = root.join("WSM/runtimes.json");
     fs::write(&index, b"corrupt").unwrap();
@@ -358,6 +391,159 @@ fn firmware_registration_rejects_invalid_sources_and_preserves_broken_index() {
         "library_error"
     );
     assert_eq!(fs::read(index).unwrap(), b"corrupt");
+}
+
+#[test]
+fn catalog_only_creation_requires_an_available_matching_system() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let runtime = root.join("external");
+    let storage = root.join("custom");
+    fs::create_dir(&storage).unwrap();
+    prepared(&runtime);
+    let id = format!(
+        "{:x}",
+        Sha256::digest(fs::read(runtime.join("manifest.json")).unwrap())
+    );
+    let create =
+        || json!({"op":"create","catalogOnly":true,"name":"A","runtime":runtime,"runtimeId":id});
+    let catalog = || request(root, json!({"op":"catalog"}));
+    let check = || {
+        request(
+            root,
+            json!({"op":"prepareFirmware","runtime":runtime,"runtimeId":id,"storage":storage}),
+        )
+    };
+    assert_eq!(request(root, create())["error"], "invalid_runtime");
+    let mut missing_id = create();
+    missing_id.as_object_mut().unwrap().remove("runtimeId");
+    assert_eq!(request(root, missing_id)["error"], "invalid_request");
+    assert_eq!(check()["ok"], true);
+    assert_eq!(catalog()["runtimes"][0]["ready"], true);
+    let mut first = create();
+    first["progress"] = true.into();
+    let created = request(root, first);
+    assert_eq!(created["instances"][0]["runtimeId"], id);
+
+    // A live check blocks a stale picker. The OS releases the lock if its
+    // worker is interrupted, with no persistent verification requirement.
+    let path = fs::read_dir(root.join("WSM"))
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("verify-"))
+        .unwrap()
+        .path();
+    let held = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    held.try_lock().unwrap();
+    assert_eq!(catalog()["runtimes"][0]["ready"], false);
+    assert_eq!(request(root, create())["error"], "busy");
+    assert_eq!(check()["error"], "busy");
+    drop(held);
+    assert_eq!(catalog()["runtimes"][0]["ready"], true);
+
+    // A known failed hash must outweigh an existing instance pointing at the
+    // same unchanged manifest. Only a successful retry clears that failure.
+    let file = runtime.join("registry.bin");
+    let valid = fs::read(&file).unwrap();
+    fs::write(&file, b"corrupt").unwrap();
+    assert_eq!(check()["error"], "invalid_runtime");
+    fs::write(&file, valid).unwrap();
+    assert_eq!(catalog()["runtimes"][0]["ready"], false);
+    assert_eq!(request(root, create())["error"], "invalid_runtime");
+    let launch = || request(root, json!({"op":"launch","id":created["selected"]}));
+    assert_eq!(launch()["error"], "invalid_runtime");
+    assert_eq!(check()["ok"], true);
+    assert_eq!(catalog()["runtimes"][0]["ready"], true);
+    assert_eq!(launch()["ok"], true);
+    let mut wrong_id = create();
+    wrong_id["runtimeId"] = json!("a".repeat(64));
+    assert_eq!(request(root, wrong_id)["error"], "runtime_changed");
+    assert_eq!(request(root, json!({"op":"list"})), created);
+}
+
+#[cfg(windows)]
+#[test]
+fn cancelling_verification_preserves_basic_checks_and_allows_catalog_creation() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let runtime = root.join("system");
+    prepared(&runtime);
+    let name = format!(
+        r"Local\WSM.Verify.{{{:08x}-1111-2222-3333-123456789abc}}",
+        std::process::id()
+    );
+    let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let raw = unsafe { CreateEventW(std::ptr::null(), 1, 1, wide.as_ptr()) };
+    assert!(!raw.is_null());
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let add = || json!({"op":"prepareFirmware","runtime":runtime,"cancelEvent":name});
+    let mut action = add();
+    action["progress"] = true.into();
+    let result = request(root, action.clone());
+    assert_eq!(result["verificationCancelled"], true, "{result}");
+    assert_eq!(
+        request(root, json!({"op":"catalog"}))["runtimes"][0]["ready"],
+        true
+    );
+    let create = json!({"op":"create","name":"A","runtime":runtime,"runtimeId":result["runtimeId"],
+        "catalogOnly":true,"progress":true});
+    assert_eq!(request(root, create)["ok"], true);
+    action["runtimeId"] = result["runtimeId"].clone();
+    assert_ne!(unsafe { ResetEvent(event.as_raw_handle()) }, 0);
+    assert_eq!(
+        request(root, action.clone())["verificationCancelled"],
+        false
+    );
+    assert_ne!(unsafe { SetEvent(event.as_raw_handle()) }, 0);
+    assert_eq!(request(root, action)["verificationCancelled"], true);
+    let mut stale = add();
+    stale["runtimeId"] = json!("b".repeat(64));
+    assert_eq!(request(root, stale)["error"], "runtime_changed");
+    fs::remove_file(runtime.join("rootfs/sbin/launchd")).unwrap();
+    assert_eq!(request(root, add())["error"], "invalid_runtime");
+    // Restoring the file allows a retry, but cancelling a retry cannot erase
+    // an actual failure even when the manifest and basic checks now match.
+    prepared(&runtime);
+    assert_eq!(request(root, add())["error"], "invalid_runtime");
+    assert_eq!(
+        request(root, json!({"op":"catalog"}))["runtimes"][0]["ready"],
+        false
+    );
+}
+
+#[test]
+fn verification_can_stop_inside_a_cache_file() {
+    use wsm_fwprep::{error::FwprepError, manifest::verify_prepared_dir_with_progress};
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path();
+    prepared(runtime);
+    let size = 2 << 20;
+    let cache = vec![0u8; size];
+    fs::write(runtime.join("cache/dyld_shared_cache_arm64e"), &cache).unwrap();
+    let path = runtime.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let entry = &mut manifest["cache"]["subcaches"][0];
+    entry["size_bytes"] = size.into();
+    entry["sha256"] = json!(format!("{:x}", Sha256::digest(&cache)));
+    fs::write(&path, manifest.to_string()).unwrap();
+    let mut seen = 0;
+    let result = verify_prepared_dir_with_progress(runtime, |done, total| {
+        if done != 0 {
+            assert_eq!(total, size as u64);
+            seen = done;
+            return Err(FwprepError::VerificationCancelled);
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(FwprepError::VerificationCancelled)));
+    assert!(seen > 0 && seen < size as u64);
+    wsm_fwprep::manifest::verify_prepared_dir(runtime).unwrap();
 }
 
 #[test]

@@ -462,15 +462,21 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                 .map(|i| (i.runtime.as_path(), i.runtime_id.as_str()));
             Ok(firmware::catalog(root, &storage, linked))
         }
-        Request::Create { ref source, .. } | Request::PrepareFirmware { ref source } => {
-            let prefs = match &request {
-                Request::Create { name, .. } => Some(Preferences::new(name.clone())?),
-                _ => None,
+        Request::Create { ref source, .. } | Request::PrepareFirmware { ref source, .. } => {
+            let (prefs, catalog_only) = match &request {
+                Request::Create {
+                    name, catalog_only, ..
+                } => (Some(Preferences::new(name.clone())?), *catalog_only),
+                _ => (None, false),
             };
             let storage = storage_path(root, source.storage.as_deref().unwrap_or(&lib.storage))?;
             lib.check_storage(&storage)?;
             drop(guard);
-            let events = firmware::Events(source.progress);
+            let cancel = match &request {
+                Request::PrepareFirmware { cancel_event, .. } => cancel_event.as_deref(),
+                _ => None,
+            };
+            let events = firmware::Events::new(source.progress, cancel)?;
             let runtime = match (&source.runtime, &source.ipsw) {
                 (Some(path), None) => {
                     let path = storage::directory(path).ok_or("invalid_runtime")?;
@@ -478,9 +484,21 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                         return Err("invalid_storage");
                     }
                     storage::probe(&storage)?;
-                    // A catalog selection is bound to the manifest shown to the user.
-                    // Manually linking a directory has no prior identity.
-                    let runtime = firmware::verify(&path, events)?;
+                    let runtime = if prefs.is_none() {
+                        firmware::prepare_existing(
+                            root,
+                            &path,
+                            source.runtime_id.as_deref(),
+                            &events,
+                        )?
+                    } else if catalog_only {
+                        if source.runtime_id.is_none() {
+                            return Err("invalid_request");
+                        }
+                        firmware::quick_check(&path)?
+                    } else {
+                        firmware::verify(root, &path, &events)?
+                    };
                     if let Some(expected) = &source.runtime_id
                         && expected != &runtime.id
                     {
@@ -488,7 +506,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                     }
                     runtime
                 }
-                (None, Some(path)) if source.runtime_id.is_none() => {
+                (None, Some(path)) if !catalog_only && source.runtime_id.is_none() => {
                     storage::probe(&storage)?;
                     firmware::install(
                         root,
@@ -496,15 +514,35 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                         path,
                         source.release.as_ref(),
                         source.allow_network,
-                        events,
+                        &events,
                     )?
                 }
                 _ => return Err("invalid_request"),
             };
             let _guard = lock()?;
             if let Some(prefs) = prefs {
+                let mut latest = Library::open(root)?;
+                if catalog_only {
+                    // Recheck the catalog membership under the publication lock.
+                    use firmware::Membership;
+                    let mut links = latest
+                        .instances
+                        .iter()
+                        .filter(|i| i.runtime == runtime.path)
+                        .peekable();
+                    let source = if links.peek().is_none()
+                        && firmware::is_managed(root, &latest.storage, &runtime)
+                    {
+                        Membership::Managed
+                    } else if links.any(|i| i.runtime_id == runtime.id) {
+                        Membership::Linked
+                    } else {
+                        Membership::Registered
+                    };
+                    firmware::require_ready(root, &runtime.path, &runtime.id, source)?;
+                }
                 events.stage("create");
-                Library::open(root)?.create(root, &storage, runtime, prefs)
+                latest.create(root, &storage, runtime, prefs)
             } else {
                 firmware::register(root, &runtime)
             }
@@ -522,7 +560,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
             // Catch a busy source promptly without preventing another launcher
             // from starting it while we verify a large shared runtime.
             drop(instance.idle_volume()?);
-            let runtime = firmware::verify(&instance.runtime, firmware::Events(false))?;
+            let runtime = firmware::verify(root, &instance.runtime, &firmware::Events::default())?;
             if runtime.id != instance.runtime_id
                 || runtime.version != instance.version
                 || runtime.build != instance.build
@@ -584,6 +622,12 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
         }
         Request::Launch { id } => {
             let instance = lib.find(&id)?.current()?;
+            firmware::require_ready(
+                root,
+                &instance.runtime,
+                &instance.runtime_id,
+                firmware::Membership::Linked,
+            )?;
             drop(guard);
             let _pin = instance.pin_data()?;
             if firmware::quick_check(&instance.runtime)?.id != instance.runtime_id {

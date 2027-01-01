@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::arm64e_rewrite::read_cache_patches;
-use crate::cache::dsc::sha256_file;
+use crate::cache::dsc::sha256_file_with_progress;
 use crate::error::{FwprepError, Result};
 use crate::fsmeta::FsMetaIndex;
 use crate::registry::deserialize_registry_bin;
@@ -90,6 +90,16 @@ pub struct VerifyReport {
 /// Offline integrity verification of a prepared runtime directory (`manifest.json`, `fsmeta.bin`,
 /// `registry.bin`, `StaticTrustCache.bin`, `cache/`, `cache_patches.bin`, and `Data/`).
 pub fn verify_prepared_dir(dir: impl AsRef<Path>) -> Result<VerifyReport> {
+    verify_prepared_dir_with_progress(dir, |_, _| Ok(()))
+}
+
+/// Report bytes hashed across the prepared shared cache files. Other stages
+/// have no byte total and poll the same callback for cancellation.
+pub fn verify_prepared_dir_with_progress(
+    dir: impl AsRef<Path>,
+    mut progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<VerifyReport> {
+    progress(0, 0)?;
     let dir = dir.as_ref();
     let manifest_path = dir.join("manifest.json");
     let manifest = PrepManifest::read_from_file(&manifest_path)?;
@@ -115,7 +125,7 @@ pub fn verify_prepared_dir(dir: impl AsRef<Path>) -> Result<VerifyReport> {
 
     if let Some(fs_sum) = &manifest.fs {
         let fsmeta_path = dir.join("fsmeta.bin");
-        let actual_sha = sha256_file(&fsmeta_path)?;
+        let actual_sha = sha256_file_with_progress(&fsmeta_path, |_| progress(0, 0))?;
         if actual_sha != fs_sum.fsmeta_sha256 {
             return Err(FwprepError::integrity(
                 "verify",
@@ -141,7 +151,7 @@ pub fn verify_prepared_dir(dir: impl AsRef<Path>) -> Result<VerifyReport> {
 
     if let Some(reg_sum) = &manifest.registry {
         let reg_path = dir.join("registry.bin");
-        let actual_sha = sha256_file(&reg_path)?;
+        let actual_sha = sha256_file_with_progress(&reg_path, |_| progress(0, 0))?;
         if actual_sha != reg_sum.registry_sha256 {
             return Err(FwprepError::integrity(
                 "verify",
@@ -167,9 +177,22 @@ pub fn verify_prepared_dir(dir: impl AsRef<Path>) -> Result<VerifyReport> {
 
     if let Some(cache_sum) = &manifest.cache {
         let cache_dir = dir.join("cache");
+        let total = cache_sum
+            .subcaches
+            .iter()
+            .try_fold(0u64, |sum, sc| sum.checked_add(sc.size_bytes))
+            .ok_or_else(|| FwprepError::integrity("verify", "cache size overflow"))?;
+        let mut done = 0u64;
+        progress(done, total)?;
         for sc in &cache_sum.subcaches {
             let p = cache_dir.join(&sc.filename);
-            let actual = sha256_file(&p)?;
+            let actual = sha256_file_with_progress(&p, |n| {
+                done += n;
+                if done < total {
+                    progress(done, total)?;
+                }
+                Ok(())
+            })?;
             if actual != sc.sha256 {
                 return Err(FwprepError::integrity(
                     "verify",
@@ -181,8 +204,11 @@ pub fn verify_prepared_dir(dir: impl AsRef<Path>) -> Result<VerifyReport> {
             }
             report.verified_subcaches += 1;
         }
+        if done == total {
+            progress(done, total)?;
+        }
         let patches_path = cache_dir.join("cache_patches.bin");
-        let actual_p_sha = sha256_file(&patches_path)?;
+        let actual_p_sha = sha256_file_with_progress(&patches_path, |_| progress(0, 0))?;
         if actual_p_sha != cache_sum.patches_sha256 {
             return Err(FwprepError::integrity(
                 "verify",

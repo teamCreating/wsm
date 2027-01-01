@@ -16,16 +16,20 @@
   <data name="FirmwareTitle.Text" xml:space="preserve"><value>固件库</value></data>
   <data name="FirmwareEmpty.Text" xml:space="preserve"><value>无固件</value></data>
   <data name="AddFirmware.Text" xml:space="preserve"><value>添加固件</value></data>
-  <data name="FirmwareStorage" xml:space="preserve"><value>固件存储目录</value></data>
+  <data name="FirmwareStorage.Header" xml:space="preserve"><value>固件存储目录</value></data>
   <data name="FirmwareItemName" xml:space="preserve"><value>{0}，{1}，{2}</value></data>
-  <data name="UseFirmware.Text" xml:space="preserve"><value>新建实例</value></data>
+  <data name="UseFirmware.Text" xml:space="preserve"><value>从该固件新建实例</value></data>
   <data name="CheckFirmware.Text" xml:space="preserve"><value>校验</value></data>
-  <data name="PrepareDownload" xml:space="preserve"><value>下载并准备</value></data>
-  <data name="PrepareLocal" xml:space="preserve"><value>导入并准备</value></data>
-  <data name="LinkFirmware" xml:space="preserve"><value>校验并添加</value></data>
-  <data name="VerifyFirmware" xml:space="preserve"><value>重新校验</value></data>
-  <data name="FirmwareReady" xml:space="preserve"><value>macOS {0} ({1}) 已通过校验</value></data>
+  <data name="AddButton" xml:space="preserve"><value>添加</value></data>
+  <data name="CancelVerify.Content" xml:space="preserve"><value>取消校验</value></data>
+  <data name="CancellingVerify" xml:space="preserve"><value>正在取消校验</value></data>
+  <data name="NeedsVerification" xml:space="preserve"><value>请重新校验此固件。</value></data>
+  <data name="DismissTask.Content" xml:space="preserve"><value>移除</value></data>
+  <data name="FirmwareChoice.Header" xml:space="preserve"><value>固件</value></data>
+  <data name="NoFirmware" xml:space="preserve"><value>暂无可用固件，请先在固件库中添加。</value></data>
+  <data name="FirmwareLabel" xml:space="preserve"><value>{0}，{1}</value></data>
   <data name="Settings.Content" xml:space="preserve"><value>设置</value></data>
+  <data name="InstanceGroup.Text" xml:space="preserve"><value>实例</value></data>
   <data name="NewInstance.Content" xml:space="preserve"><value>新建实例</value></data>
   <data name="Preferences.Text" xml:space="preserve"><value>设置</value></data>
   <data name="CreateTitle" xml:space="preserve"><value>新建实例</value></data>
@@ -42,7 +46,7 @@
   <data name="Create.Content" xml:space="preserve"><value>创建实例</value></data>
   <data name="Save.Content" xml:space="preserve"><value>保存</value></data>
   <data name="Cancel.Content" xml:space="preserve"><value>取消</value></data>
-  <data name="Pause.Content" xml:space="preserve"><value>暂停</value></data>
+  <data name="PauseDownload" xml:space="preserve"><value>暂停下载</value></data>
   <data name="DefaultStorage.Header" xml:space="preserve"><value>默认实例目录</value></data>
   <data name="Storage.Header" xml:space="preserve"><value>实例目录</value></data>
   <data name="Name.Header" xml:space="preserve"><value>实例名称</value></data>
@@ -103,7 +107,6 @@
   <data name="DownloadSize" xml:space="preserve"><value>下载大小 {0} GiB</value></data>
   <data name="RequiredSpace" xml:space="preserve"><value>所需空间 {0} GiB</value></data>
   <data name="Reusing" xml:space="preserve"><value>复用已有固件</value></data>
-  <data name="SaveOK" xml:space="preserve"><value>已保存</value></data>
   <data name="EditTitle" xml:space="preserve"><value>“{0}”的实例详情</value></data>
   <data name="Unsaved" xml:space="preserve"><value>保存对“{0}”的更改？</value></data>
   <data name="SaveButton" xml:space="preserve"><value>保存</value></data>
@@ -122,7 +125,6 @@
   <data name="Stage_verify" xml:space="preserve"><value>正在校验运行目录</value></data>
   <data name="Stage_create" xml:space="preserve"><value>正在创建数据卷</value></data>
   <data name="StageAmount" xml:space="preserve"><value>{0} / {1} GiB</value></data>
-  <data name="StageElapsed" xml:space="preserve"><value>已用 {0} 秒</value></data>
   <data name="Diagnostics.Content" xml:space="preserve"><value>查看诊断</value></data>
   <data name="NoSessionLog" xml:space="preserve"><value>本次启动未生成会话记录。</value></data>
   <data name="SetupRecorded" xml:space="preserve"><value>已记录安装进度</value></data>
@@ -135,9 +137,7 @@
   <data name="ExitUnknown" xml:space="preserve"><value>未记录退出原因</value></data>
   <data name="ExitCode" xml:space="preserve"><value>退出代码 {0}</value></data>
   <data name="LastSession" xml:space="preserve"><value>最近会话 {0} 秒&#10;{1}&#10;{2}&#10;{3}</value></data>
-  <data name="RetryCreate" xml:space="preserve"><value>重试</value></data>
-  <data name="ResumeButton" xml:space="preserve"><value>继续</value></data>
-  <data name="CreateButton" xml:space="preserve"><value>创建实例</value></data>
+  <data name="ResumeButton" xml:space="preserve"><value>继续下载</value></data>
   <data name="Error_invalid_request" xml:space="preserve"><value>请求格式不兼容，请检查启动器和实例库版本。</value></data>
   <data name="Error_invalid_instance" xml:space="preserve"><value>请选择含有有效 instance.json 和 Data 的 WSM 实例目录。</value></data>
   <data name="Error_instance_picker" xml:space="preserve"><value>无法打开实例目录选择器，请重试。</value></data>

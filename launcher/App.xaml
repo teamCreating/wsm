@@ -12,19 +12,43 @@
                     <ContentPresenter x:Name="Body" Grid.Row="1" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
                 </Grid>
             </DataTemplate>
+            <DataTemplate x:Key="InstanceIcon">
+                <PathIcon Data="M10,0 L19,5 L19,15 L10,20 L1,15 L1,5 Z M10,1.7 L3.3,5.4 L10,9.1 L16.7,5.4 Z M2.5,6.7 L2.5,14.1 L9.25,17.85 L9.25,10.45 Z M17.5,6.7 L10.75,10.45 L10.75,17.85 L17.5,14.1 Z"/>
+            </DataTemplate>
             <DataTemplate x:Key="Library">
                 <NavigationView x:Name="Nav" PaneDisplayMode="Auto" OpenPaneLength="238" CompactPaneLength="48"
                     ExpandedModeThresholdWidth="1008" CompactModeThresholdWidth="641" IsBackButtonVisible="Collapsed"
                     IsSettingsVisible="False" IsPaneToggleButtonVisible="False" IsTitleBarAutoPaddingEnabled="False">
                     <NavigationView.MenuItems>
                         <NavigationViewItem x:Name="HomeItem" x:Uid="HomeNav" Icon="Home"/>
-                        <NavigationViewItem x:Name="Add" x:Uid="NewInstance" Icon="Add" SelectsOnInvoked="False" IsEnabled="False"/>
-                    </NavigationView.MenuItems>
-                    <NavigationView.FooterMenuItems>
                         <NavigationViewItem x:Name="Firmware" x:Uid="FirmwareNav" IsEnabled="False">
                             <NavigationViewItem.Icon><FontIcon Glyph="&#xE950;"/></NavigationViewItem.Icon>
                         </NavigationViewItem>
-                        <NavigationViewItem x:Name="Settings" x:Uid="Settings" Icon="Setting"/>
+                        <NavigationViewItemSeparator/>
+                        <NavigationViewItemHeader>
+                            <NavigationViewItemHeader.Template>
+                                <ControlTemplate TargetType="NavigationViewItemHeader">
+                                    <Grid x:Name="NavigationViewItemHeaderRootGrid">
+                                        <VisualStateManager.VisualStateGroups>
+                                            <VisualStateGroup x:Name="PaneStates">
+                                                <VisualState x:Name="HeaderTextVisible"/>
+                                                <VisualState x:Name="HeaderTextCollapsed">
+                                                    <VisualState.Setters>
+                                                        <Setter Target="HeaderText.Visibility" Value="Collapsed"/>
+                                                    </VisualState.Setters>
+                                                </VisualState>
+                                            </VisualStateGroup>
+                                        </VisualStateManager.VisualStateGroups>
+                                        <TextBlock x:Name="HeaderText" x:Uid="InstanceGroup" Margin="16,6,16,2"
+                                                   Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}"/>
+                                    </Grid>
+                                </ControlTemplate>
+                            </NavigationViewItemHeader.Template>
+                        </NavigationViewItemHeader>
+                        <NavigationViewItem x:Name="Add" x:Uid="NewInstance" Icon="Add" SelectsOnInvoked="False" IsEnabled="False"/>
+                    </NavigationView.MenuItems>
+                    <NavigationView.FooterMenuItems>
+                        <NavigationViewItem x:Name="Settings" x:Uid="Settings" Icon="Setting" IsEnabled="False"/>
                     </NavigationView.FooterMenuItems>
                     <Grid RowDefinitions="Auto,Auto,*">
                         <InfoBar x:Name="Problem" Severity="Error" Margin="16,12,16,0">
@@ -45,11 +69,11 @@
             </Style>
             <DataTemplate x:Key="Home">
                 <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel x:Name="Welcome" Padding="32" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="28">
+                    <StackPanel x:Name="Welcome" Padding="32" HorizontalAlignment="Center" VerticalAlignment="Top" Spacing="28">
                         <Grid x:Name="WelcomeHeader" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto">
-                            <TextBlock x:Name="WelcomeTitle" x:Uid="WelcomeTitle" Grid.Row="1" MaxWidth="420"
+                            <TextBlock x:Name="WelcomeTitle" x:Uid="WelcomeTitle" Grid.Row="1"
                                        HorizontalAlignment="Left" VerticalAlignment="Center"
-                                       Style="{ThemeResource TitleLargeTextBlockStyle}" TextWrapping="Wrap"/>
+                                       Style="{ThemeResource TitleTextBlockStyle}" TextWrapping="Wrap"/>
                             <Image x:Name="WorkspaceArt" Grid.Row="1" Grid.Column="1" MaxWidth="256" Stretch="Uniform"
                                    IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
                                 <Image.Source>
@@ -128,8 +152,7 @@
                         </Grid>
                         <NumberBox x:Name="DownloadThreads" x:Uid="DownloadThreads" Minimum="1" Maximum="16" Value="6"
                                    SpinButtonPlacementMode="Compact" Width="210" HorizontalAlignment="Left"/>
-                        <Button x:Name="Save" x:Uid="Save" Style="{ThemeResource AccentButtonStyle}" MinWidth="112"/>
-                        <InfoBar x:Name="Result"/>
+                        <InfoBar x:Name="Result" Severity="Error"/>
                     </StackPanel>
                 </ScrollViewer>
             </DataTemplate>
@@ -138,15 +161,10 @@
             </DataTemplate>
             <DataTemplate x:Key="SystemFields">
                 <StackPanel x:Name="Fields" Spacing="12">
-                    <Grid>
-                        <TextBox x:Name="Name" x:Uid="Name" MaxLength="128"/>
-                        <TeachingTip x:Name="NameTip" PreferredPlacement="Bottom" IsLightDismissEnabled="False"/>
-                    </Grid>
                     <Grid x:Name="StorageRow" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                        <TextBox x:Name="Storage" x:Uid="Storage"/>
+                        <TextBox x:Name="Storage" x:Uid="FirmwareStorage"/>
                         <Button Grid.Column="1" x:Name="BrowseStorage" x:Uid="Browse" VerticalAlignment="Bottom"/>
                     </Grid>
-                    <Rectangle x:Name="Divider" Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" Margin="0,4"/>
                     <RadioButtons x:Name="Source" x:Uid="Source" MaxColumns="3" SelectedIndex="0">
                         <RadioButton x:Name="Online" x:Uid="Online" MinWidth="0"/>
                         <RadioButton x:Name="Local" x:Uid="Local" MinWidth="0"/>
@@ -175,48 +193,56 @@
             </DataTemplate>
             <DataTemplate x:Key="Create">
                 <Grid RowDefinitions="*,Auto" Background="{ThemeResource LayerFillColorDefaultBrush}">
-                    <ScrollViewer x:Name="SystemScroll">
-                        <StackPanel x:Name="SystemContent" Padding="28,24" HorizontalAlignment="Center">
-                            <ContentPresenter x:Name="FieldsHost" HorizontalContentAlignment="Stretch"/>
+                    <ScrollViewer>
+                        <StackPanel x:Name="SystemContent" Padding="28,24" HorizontalAlignment="Center" Spacing="16">
+                            <Grid>
+                                <TextBox x:Name="Name" x:Uid="Name" MaxLength="128"/>
+                                <TeachingTip x:Name="NameTip" PreferredPlacement="Bottom" IsLightDismissEnabled="False"/>
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                <TextBox x:Name="Storage" x:Uid="Storage"/>
+                                <Button Grid.Column="1" x:Name="BrowseStorage" x:Uid="Browse" VerticalAlignment="Bottom"/>
+                            </Grid>
+                            <StackPanel Spacing="6">
+                                <ComboBox x:Name="FirmwareChoice" x:Uid="FirmwareChoice" HorizontalAlignment="Stretch"
+                                          IsEnabled="False" ItemTemplate="{StaticResource FirmwareOption}"/>
+                                <TextBlock x:Name="FirmwarePath" TextWrapping="Wrap" Visibility="Collapsed"
+                                           Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            </StackPanel>
+                            <InfoBar x:Name="Error" Severity="Error"/>
                         </StackPanel>
                     </ScrollViewer>
-                    <Grid x:Name="FirmwareHeader" Visibility="Collapsed" MaxWidth="760" Padding="28,24"
-                          RowDefinitions="Auto,*,Auto,Auto,*" ColumnDefinitions="*,Auto">
-                        <TextBlock x:Name="FirmwareCatalog" x:Uid="FirmwareTitle" Style="{ThemeResource TitleTextBlockStyle}"/>
-                        <ListView x:Name="Runtimes" Grid.Row="1" Grid.RowSpan="4" Grid.ColumnSpan="2" Margin="0,20,0,0"
-                                  SelectionMode="None" Visibility="Collapsed"/>
-                        <StackPanel x:Name="Empty" Grid.Row="2" Grid.ColumnSpan="2" HorizontalAlignment="Center"
-                                    Spacing="16" Margin="0,0,0,20" Visibility="Collapsed">
-                            <FontIcon Glyph="&#xE950;" FontSize="56" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                      AutomationProperties.AccessibilityView="Raw"/>
-                            <TextBlock x:Name="EmptyLabel" x:Uid="FirmwareEmpty" Style="{ThemeResource SubtitleTextBlockStyle}" TextAlignment="Center"/>
-                        </StackPanel>
-                        <Button x:Name="AddFirmware" Grid.Column="1" Style="{ThemeResource AccentButtonStyle}" VerticalAlignment="Center" Visibility="Collapsed">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <FontIcon Glyph="&#xE710;" FontSize="14"/>
-                                <TextBlock x:Name="AddLabel" x:Uid="AddFirmware"/>
-                            </StackPanel>
-                        </Button>
+                    <!-- A light-dismiss popup takes keyboard focus from the instance name. -->
+                    <TeachingTip x:Name="FirmwareTip" PreferredPlacement="Bottom" IsLightDismissEnabled="False"/>
+                    <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10" Padding="24,16"
+                          Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
+                        <ProgressRing x:Name="Creating" Width="20" Height="20" IsActive="False" HorizontalAlignment="Left"/>
+                        <Button Grid.Column="1" x:Name="Create" x:Uid="Create" Style="{ThemeResource AccentButtonStyle}" MinWidth="110"
+                                IsEnabled="False" Background="{ThemeResource AccentButtonBackgroundDisabled}"/>
+                        <Button Grid.Column="2" x:Name="Cancel" x:Uid="Cancel" MinWidth="110"/>
                     </Grid>
-                    <StackPanel x:Name="ActionBar" Grid.Row="1" Padding="24,16" Spacing="12" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
-                        <StackPanel x:Name="Progress" Spacing="8" Visibility="Collapsed">
-                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-                                <TextBlock x:Name="Stage" TextWrapping="Wrap"/>
-                                <TextBlock x:Name="StageValue" Grid.Column="1"/>
-                            </Grid>
-                            <ProgressBar x:Name="Bar" />
-                        </StackPanel>
-                        <InfoBar x:Name="Error" Severity="Error">
-                            <InfoBar.ActionButton>
-                                <Button x:Name="RetryLibrary" x:Uid="Retry" Visibility="Collapsed"/>
-                            </InfoBar.ActionButton>
-                        </InfoBar>
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10">
-                            <Button x:Name="Create" x:Uid="Create" Style="{ThemeResource AccentButtonStyle}" MinWidth="110"/>
-                            <Button x:Name="Pause" x:Uid="Pause" MinWidth="110" Visibility="Collapsed"/>
-                            <Button x:Name="Cancel" x:Uid="Cancel" MinWidth="110"/>
-                        </StackPanel>
+                </Grid>
+            </DataTemplate>
+            <DataTemplate x:Key="FirmwarePage">
+                <Grid MaxWidth="760" Padding="28,24" RowDefinitions="Auto,Auto,*,Auto,Auto,*" ColumnDefinitions="*,Auto">
+                    <TextBlock x:Name="FirmwareCatalog" x:Uid="FirmwareTitle" Style="{ThemeResource TitleTextBlockStyle}"/>
+                    <InfoBar x:Name="LibraryError" Severity="Error" Grid.Row="1" Grid.ColumnSpan="2">
+                        <InfoBar.ActionButton><Button x:Name="RetryLibrary" x:Uid="Retry"/></InfoBar.ActionButton>
+                    </InfoBar>
+                    <ListView x:Name="Runtimes" Grid.Row="2" Grid.RowSpan="4" Grid.ColumnSpan="2" Margin="0,20,0,0"
+                              SelectionMode="None" Visibility="Collapsed"/>
+                    <StackPanel x:Name="Empty" Grid.Row="3" Grid.ColumnSpan="2" HorizontalAlignment="Center"
+                                Spacing="16" Margin="0,0,0,20" Visibility="Collapsed">
+                        <FontIcon Glyph="&#xE950;" FontSize="56" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                  AutomationProperties.AccessibilityView="Raw"/>
+                        <TextBlock x:Name="EmptyLabel" x:Uid="FirmwareEmpty" Style="{ThemeResource SubtitleTextBlockStyle}" TextAlignment="Center"/>
                     </StackPanel>
+                    <Button x:Name="AddFirmware" Grid.Column="1" Style="{ThemeResource AccentButtonStyle}" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE710;" FontSize="14"/>
+                            <TextBlock x:Name="AddLabel" x:Uid="AddFirmware"/>
+                        </StackPanel>
+                    </Button>
                 </Grid>
             </DataTemplate>
             <Style x:Key="InfoCard" TargetType="Border">
@@ -232,7 +258,9 @@
                     <ListViewItem.ContextFlyout>
                         <MenuFlyout>
                             <MenuFlyoutItem x:Name="UseFirmware" x:Uid="UseFirmware" Icon="Add"/>
-                            <MenuFlyoutItem x:Name="CheckFirmware" x:Uid="CheckFirmware" Icon="Accept"/>
+                            <MenuFlyoutItem x:Name="CheckFirmware" x:Uid="CheckFirmware">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEA18;"/></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
                         </MenuFlyout>
                     </ListViewItem.ContextFlyout>
                     <Border Style="{StaticResource InfoCard}">
@@ -242,6 +270,26 @@
                                 <TextBlock x:Name="SystemVersion" Grid.Column="1" TextAlignment="Right" TextWrapping="Wrap"/>
                             </Grid>
                             <TextBlock x:Name="SystemPath" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            <Grid x:Name="RowProgress" Visibility="Collapsed" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                <StackPanel VerticalAlignment="Center" Spacing="6">
+                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                        <TextBlock x:Name="Stage" TextWrapping="Wrap" Style="{ThemeResource CaptionTextBlockStyle}"/>
+                                        <TextBlock x:Name="StageValue" Grid.Column="1" Style="{ThemeResource CaptionTextBlockStyle}"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    </Grid>
+                                    <ProgressBar x:Name="Bar" IsHitTestVisible="False"/>
+                                </StackPanel>
+                                <Button x:Name="Pause" Grid.Column="1" Visibility="Collapsed" Width="36" Height="36" Padding="0"
+                                        VerticalAlignment="Center" Style="{ThemeResource SubtleButtonStyle}">
+                                    <SymbolIcon x:Name="TransferIcon" Symbol="Pause"/>
+                                </Button>
+                                <Button x:Name="CancelVerify" Grid.Column="1" x:Uid="CancelVerify" Visibility="Collapsed" VerticalAlignment="Center"/>
+                            </Grid>
+                            <Grid x:Name="RowProblem" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Visibility="Collapsed">
+                                <TextBlock x:Name="RowError" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                <Button x:Name="RetryFirmware" x:Uid="Retry" Grid.Column="1"/>
+                                <Button x:Name="DismissTask" x:Uid="DismissTask" Grid.Column="2" Style="{ThemeResource SubtleButtonStyle}"/>
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </ListViewItem>

@@ -19,7 +19,7 @@ tempfile = "3"
 wsm-fwprep = { path = "../wsm-fwprep" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Networking_WinHttp", "Win32_System_Threading", "Win32_Security"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 wsm-vgpu = { path = "../wsm-vgpu" }

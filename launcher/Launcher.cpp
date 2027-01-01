@@ -40,7 +40,7 @@ void label(FrameworkElement const& control, hstring const& key) {
 
 struct Launcher {
     wsm::LauncherChannel inbox;
-    DispatcherTimer timer;
+    DispatcherTimer timer, settingsDelay;
     Window main{nullptr};
     FrameworkElement library{nullptr}, overview{nullptr}, prefs{nullptr}, home{nullptr};
     TitleBar caption{nullptr};
@@ -61,6 +61,8 @@ struct Launcher {
     std::set<hstring> starting;
     hstring selected, subscribed, storage, pendingSelection;
     unsigned downloadThreads{6};
+    bool settingsDirty{}, savingSettings{}, closeAfterSave{};
+    std::vector<std::function<void()>> settingsWaiters;
     WriteableBitmap bitmap{nullptr};
     bool switching{}, loading{}, selecting{}, hasFrame{}, locked{};
     uint64_t retryAfter{};
@@ -68,6 +70,16 @@ struct Launcher {
     static LRESULT CALLBACK sessionMessage(HWND h, UINT msg, WPARAM w, LPARAM l,
                                             UINT_PTR id, DWORD_PTR context) noexcept {
         auto self = reinterpret_cast<Launcher*>(context);
+        if (msg == WM_GETMINMAXINFO) {
+            auto result = DefSubclassProc(h,msg,w,l);
+            // Leave room for the title bar and both navigation groups. WinUI
+            // can fail layout while shrinking through a near-empty viewport.
+            auto& minimum = reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize;
+            auto dpi = GetDpiForWindow(h);
+            minimum.x = std::max<LONG>(minimum.x,MulDiv(360,dpi,96));
+            minimum.y = std::max<LONG>(minimum.y,MulDiv(280,dpi,96));
+            return result;
+        }
         if (msg == WM_WTSSESSION_CHANGE) {
             if (w == WTS_SESSION_LOCK || w == WTS_CONSOLE_DISCONNECT || w == WTS_REMOTE_DISCONNECT) {
                 self->locked = true;
@@ -91,6 +103,8 @@ struct Launcher {
         timer.Interval(150ms);
         timer.Tick([this](auto&&,auto&&) { tick(); });
         timer.Start();
+        settingsDelay.Interval(400ms);
+        settingsDelay.Tick([this](auto&&,auto&&) { saveSettings(); });
     }
 
     void handleCommand(wsm::LauncherCommand const& cmd) {
@@ -134,9 +148,10 @@ struct Launcher {
         auto title = find<TextBlock>(home,L"WelcomeTitle");
         find<Grid>(home,L"WelcomeHeader").SizeChanged([art,title](auto&&,auto const& args) {
             double width = args.NewSize().Width;
-            bool stacked = width < 560;
-            // Leave room for "Windows Subsystem" on the first line beside the art.
-            art.MaxWidth(stacked ? std::min(192.0, width * 0.4) : std::clamp(width - 390, 170.0, 256.0));
+            // Reserve one line for the title before sizing the illustration.
+            constexpr double titleWidth = 430, minArtWidth = 170;
+            bool stacked = width < titleWidth + minArtWidth;
+            art.MaxWidth(stacked ? std::min(192.0, width * 0.4) : std::min(width - titleWidth, 256.0));
             if (stacked == (Grid::GetRow(art) == 0)) return;
             Grid::SetRow(art,stacked ? 0 : 1);
             Grid::SetColumn(art,stacked ? 0 : 1);
@@ -159,6 +174,9 @@ struct Launcher {
         caption.IsPaneToggleButtonVisible(true);
         caption.PaneToggleRequested([this](auto&&,auto&&) { nav.IsPaneOpen(!nav.IsPaneOpen()); });
         caption.BackRequested([this](auto&&,auto&&) { back(); });
+        // The navigation view spans the whole page. Its back shortcuts must not
+        // create an automatic tooltip over unrelated controls.
+        library.KeyboardAcceleratorPlacementMode(Input::KeyboardAcceleratorPlacementMode::Hidden);
         auto accelerator = [this](Windows::System::VirtualKey key, Windows::System::VirtualKeyModifiers mods) {
             Input::KeyboardAccelerator shortcut;
             shortcut.Key(key);
@@ -206,14 +224,31 @@ struct Launcher {
             try { browse(hwnd(main),find<TextBox>(prefs,L"Storage")); }
             catch (hresult_error const&) { problem(L"picker"); }
         });
-        find<Button>(prefs,L"Save").Click([this](auto&&,auto&&) { settings(); });
+        auto changed = [this](auto&&,auto&&) {
+            // Initial values are populated before switching to the settings page.
+            if (current != L"settings") return;
+            find<InfoBar>(prefs,L"Result").IsOpen(false);
+            settingsDirty = true;
+            settingsDelay.Stop();
+            settingsDelay.Start();
+        };
+        find<TextBox>(prefs,L"Storage").TextChanging(changed);
+        find<NumberBox>(prefs,L"DownloadThreads").ValueChanged(changed);
         main.AppWindow().Closing([this](auto&&,auto const& args) {
+            // NumberBox commits typed input on focus loss.
+            if (current == L"settings") find<Button>(prefs,L"Browse").Focus(FocusState::Programmatic);
             if (firmware && !firmware->canClose()) {
                 args.Cancel(true);
                 navigate(L"firmware");
             }
         });
-        main.Closed([this](auto&&,auto&&) {
+        main.Closed([this](auto&&,auto const& args) {
+            if (settingsDirty) saveSettings();
+            if (savingSettings) {
+                args.Handled(true);
+                closeAfterSave = true;
+                return;
+            }
             clearPreview();
             firmware.reset();
             main = nullptr;
@@ -230,17 +265,19 @@ struct Launcher {
         main.Activate();
     }
 
-    void record(hstring const& destination) {
+    float record(hstring const& destination) {
+        float offset{};
         if (!current.empty() && current != destination) {
+            if (current == L"settings" && settingsDirty) saveSettings();
             if (!goingBack) {
                 if (history.size() == 100) history.erase(history.begin());
                 history.push_back(current);
             }
-            // Different instances share the same overview in the frame.
-            animateNavigation(frame, goingBack ? -28.0f : 28.0f, 0);
+            offset = goingBack ? -28.0f : 28.0f;
         }
         current = destination;
         caption.IsBackButtonEnabled(!history.empty());
+        return offset;
     }
 
     void navigate(hstring const& destination) {
@@ -250,15 +287,23 @@ struct Launcher {
         switching = true;
         nav.SelectedItem(find<NavigationViewItem>(library,welcome ? L"HomeItem" : systems ? L"Firmware" : L"Settings"));
         switching = false;
-        if (systems) {
-            if (!firmware) firmware = firmwarePage(main,storage,[this](auto const& runtime) { create(runtime); });
-            firmware->refresh(storage);
-        } else if (!welcome && current != destination) {
+        if (destination == L"settings" && current != destination && !savingSettings && !settingsDirty) {
+            find<InfoBar>(prefs,L"Result").IsOpen(false);
             find<TextBox>(prefs,L"Storage").Text(storage);
             find<NumberBox>(prefs,L"DownloadThreads").Value(downloadThreads);
         }
-        record(destination);
-        show(welcome ? home : systems ? firmware->content() : prefs);
+        auto offset = record(destination);
+        if (!systems) return show(welcome ? home : prefs,offset);
+        withSettings([this,offset] {
+            if (current != L"firmware") return;
+            if (!firmware) firmware = firmwarePage(main,storage,[this](auto const& runtime) { create(runtime); },
+                [this] { if (form) form->refresh(); });
+            // Attach the populated list and start the frame slide in the same
+            // UI turn so WinUI's item entrance runs alongside navigation.
+            firmware->refresh(storage,[this,offset] {
+                if (current == L"firmware") show(firmware->content(),offset);
+            });
+        });
     }
 
     bool back() {
@@ -283,7 +328,9 @@ struct Launcher {
         bitmap = nullptr;
     }
 
-    void show(FrameworkElement const& content) {
+    void show(FrameworkElement const& content, float offset) {
+        // Different instances share the same overview in the frame.
+        if (offset) animateNavigation(frame,offset,0);
         if (frame.Content() == content) return;
         clearPreview();
         frame.Content(content);
@@ -321,7 +368,7 @@ struct Launcher {
                 auto& item = pos->second;
                 if (added) {
                     item.Tag(box_value(id));
-                    item.Icon(SymbolIcon(Symbol::Remote));
+                    item.Icon(view(L"InstanceIcon").as<PathIcon>());
                     nav.MenuItems().Append(item);
                 }
                 if (changed || added) item.Content(box_value(obj.GetNamedString(L"name")));
@@ -331,6 +378,7 @@ struct Launcher {
         if (!main) return;
         find<NavigationViewItem>(library,L"Add").IsEnabled(true);
         find<NavigationViewItem>(library,L"Firmware").IsEnabled(true);
+        find<NavigationViewItem>(library,L"Settings").IsEnabled(true);
         if (frame.Content() == overview) describe();
     }
 
@@ -351,7 +399,7 @@ struct Launcher {
         }
         if (!main) { openMain(); apply(result); }
         if (cmd.show && !cmd.id.empty() && items.contains(hstring{cmd.id})) select(hstring{cmd.id},true);
-        else if (!frame.Content()) {
+        else if (!frame.Content() && current.empty()) {
             auto id = result.GetNamedString(L"selected");
             if (items.contains(id)) select(id,false);
             else navigate(L"home");
@@ -362,11 +410,11 @@ struct Launcher {
         if (!items.contains(id)) return;
         if (id != selected) clearPreview();
         selected = id;
-        record(id);
+        auto offset = record(id);
         switching = true;
         nav.SelectedItem(items.at(id));
         switching = false;
-        show(overview);
+        show(overview,offset);
         describe();
         if (!sessions.contains(id)) readReport(id);
         if (remember) rememberSelection(id);
@@ -454,13 +502,17 @@ struct Launcher {
 
     void create(RuntimeRef const& prepared = {}) {
         afterInvoke([this,prepared] {
-            if (!form) {
-                RuntimeRef runtime;
-                if (records.contains(selected)) runtime = RuntimeRef::from(records.at(selected));
-                form = createWindow(main,storage,runtime,[this](auto const& snapshot) { added(snapshot); },
-                                    [this] { form.reset(); });
-            }
-            form->show(prepared);
+            if (form) return form->show(prepared);
+            withSettings([this,prepared] {
+                if (!form) {
+                    RuntimeRef runtime;
+                    if (records.contains(selected)) runtime = RuntimeRef::from(records.at(selected));
+                    form = createWindow(main,storage,runtime,
+                        [this](auto const& ref) { return !firmware || firmware->available(ref); },
+                        [this](auto const& snapshot) { added(snapshot); },[this] { form.reset(); });
+                }
+                form->show(prepared);
+            });
         });
     }
 
@@ -511,35 +563,50 @@ struct Launcher {
         editors.emplace(id,editor);
     }
 
-    fire_and_forget settings() {
-        auto page = prefs;
-        auto button = find<Button>(page,L"Save");
-        auto threads = find<NumberBox>(page,L"DownloadThreads");
-        auto count = threads.Value();
-        if (!std::isfinite(count) || count != std::floor(count) || count < 1 || count > 16) {
-            auto warning = find<InfoBar>(page,L"Result");
-            warning.Severity(InfoBarSeverity::Error);
-            warning.Message(error(L"invalid_threads"));
-            warning.IsOpen(true);
-            threads.Focus(FocusState::Programmatic);
-            co_return;
-        }
-        button.IsEnabled(false);
-        auto req = op(L"settings");
-        req.SetNamedValue(L"downloadThreads",JsonValue::CreateNumberValue(count));
-        put(req,L"storage",find<TextBox>(page,L"Storage").Text());
+    // New forms and catalog queries need the validated directory, even if
+    // the user invoked them before the debounce timer fired.
+    void withSettings(std::function<void()> action) {
+        if (settingsDirty) saveSettings();
+        if (savingSettings) settingsWaiters.push_back(std::move(action));
+        else action();
+    }
+
+    fire_and_forget saveSettings() {
+        settingsDelay.Stop();
+        if (savingSettings || !settingsDirty) co_return;
+        savingSettings = true;
         apartment_context ui;
-        co_await resume_background();
-        auto result = call(req);
-        co_await ui;
-        if (page != prefs) co_return;
-        button.IsEnabled(true);
-        bool ok = result.GetNamedBoolean(L"ok");
-        if (ok) apply(result);
-        auto bar = find<InfoBar>(page,L"Result");
-        bar.Message(ok ? tr(L"SaveOK") : error(result.GetNamedString(L"error")));
-        bar.Severity(ok ? InfoBarSeverity::Success : InfoBarSeverity::Error);
-        bar.IsOpen(true);
+        // Serialize writes and re-read the controls if another edit became due
+        // while the store was validating the directory.
+        while (settingsDirty && !settingsDelay.IsEnabled()) {
+            settingsDirty = false;
+            auto directory = find<TextBox>(prefs,L"Storage").Text();
+            auto count = find<NumberBox>(prefs,L"DownloadThreads").Value();
+            if (directory == storage && count == downloadThreads) break;
+            hstring failure;
+            if (!std::isfinite(count) || count != std::floor(count) || count < 1 || count > 16) {
+                failure = L"invalid_threads";
+            } else {
+                auto req = op(L"settings");
+                req.SetNamedValue(L"downloadThreads",JsonValue::CreateNumberValue(count));
+                put(req,L"storage",directory);
+                co_await resume_background();
+                auto result = call(req);
+                co_await ui;
+                if (result.GetNamedBoolean(L"ok")) apply(result);
+                else failure = result.GetNamedString(L"error");
+            }
+            if (!failure.empty() && !settingsDirty) {
+                auto bar = find<InfoBar>(prefs,L"Result");
+                bar.Message(error(failure));
+                bar.IsOpen(true);
+            }
+        }
+        savingSettings = false;
+        if (settingsDirty) co_return;
+        auto waiters = std::exchange(settingsWaiters,{});
+        if (std::exchange(closeAfterSave,false)) main.Close();
+        else for (auto& action : waiters) action();
     }
 
     fire_and_forget start(hstring id) {

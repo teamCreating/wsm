@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum FwprepError {
+    #[error("Prepared directory verification cancelled")]
+    VerificationCancelled,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

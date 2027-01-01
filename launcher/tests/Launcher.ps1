@@ -33,6 +33,7 @@ public static class LauncherFixture {
     [DllImport("user32")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, int flags);
+    [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr h, IntPtr process);
     [DllImport("user32")] static extern bool GetGUIThreadInfo(int thread, ref GuiInfo info);
     [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, int flags);
@@ -192,6 +193,52 @@ function Invoke-FirmwareMenu($id) {
     }
     $selected.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
+function Confirm-UiFirmwareProgress([scriptblock]$start, [switch]$cancelCheck, $draft) {
+    # Hold the store request before verification so even an invalid or tiny
+    # directory must have its own visible, non-usable row immediately.
+    $lock = [IO.File]::Open((Join-Path $env:LOCALAPPDATA 'WSM/library.lock'),'Open','ReadWrite','ReadWrite')
+    try {
+        $lock.Lock(0,1)
+        & $start
+        $row = Wait-UiState 'firmware progress inside the pending row' {
+            if ((Find-UiControl $main 'BrowseSource') -or (Find-UiControl $main 'EmptyLabel')) { return }
+            $item = Find-UiControl $main 'RuntimeItem'
+            if (!$item) { return }
+            $bar = Find-UiControl $item 'Bar'
+            if ($bar -and !$bar.Current.IsOffscreen -and $bar.Current.BoundingRectangle.Width -gt 0 -and
+                (Find-UiControl $item 'Stage').Current.Name) { $item }
+        }
+        if (Find-UiControl $row 'Pause') { throw 'Verification exposed a download pause control' }
+        if ((Find-UiControl $row 'StageValue').Current.Name) { throw 'Verification showed an elapsed time' }
+        $blocked = if ($draft) { $draft } else { Open-UiCreation }
+        if ((Get-UiControl $blocked 'Create').Current.IsEnabled) { throw 'Pending firmware was usable' }
+        if (!$draft) {
+            Invoke-UiButton $blocked 'Cancel'
+            [void](Wait-UiState 'cancel creation while verifying' { @(Get-UiWindows).Count -eq 1 })
+        }
+        if ($cancelCheck) {
+            $row = Get-UiControl $main 'RuntimeItem'
+            $cancel = Get-UiControl $row 'CancelVerify'
+            $text = $strings.SelectSingleNode("/root/data[@name='CancelVerify.Content']/value").InnerText
+            if (!$text -or $cancel.Current.Name -ne $text -or !$cancel.Current.IsEnabled -or $cancel.Current.IsOffscreen) {
+                throw 'Missing labeled verification cancel button on the row'
+            }
+            $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            [void](Wait-UiState 'verification responded to cancellation before unlocking' {
+                $item = Find-UiControl $main 'RuntimeItem'
+                $item -and !(Find-UiControl $item 'CancelVerify').Current.IsEnabled
+            })
+        }
+    } finally { $lock.Dispose() }
+}
+function Wait-UiFirmwareReady([int]$seconds = 12) {
+    [void](Wait-UiState 'firmware available' {
+        $row = Find-UiControl $main 'RuntimeItem'
+        if (!$row -or (Find-UiControl $row 'Bar')) { return }
+        if (Find-UiControl $row 'RetryFirmware') { throw 'Firmware verification failed' }
+        $row.Current.IsEnabled -and (Find-UiControl $row 'SystemPath').Current.Name -eq $RuntimeDirectory
+    } $seconds)
+}
 function Select-UiPage($item) { $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
 function Get-UiValue($window, $id) {
     (Get-UiControl $window $id).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
@@ -222,6 +269,28 @@ function Confirm-UiExit {
     if (!$app.WaitForExit(8000)) { throw 'Timed out waiting for launcher exit' }
     if ($app.ExitCode) { throw "Launcher exited with code $($app.ExitCode)" }
 }
+function Confirm-UiCornerResize {
+    $handle = $main.Current.NativeWindowHandle
+    $original = $main.Current.BoundingRectangle
+    $scale = [LauncherFixture]::GetDpiForWindow($handle) / 96.0
+    # A single jump to the smallest size misses the WinUI layout failure
+    # near 381 x 205. Shrink both axes in steps, as in a bottom-right drag.
+    for ($height = 321; $height -ge 197; $height -= 4) {
+        [LauncherFixture]::Resize($handle, ($height + 176) * $scale, $height * $scale)
+        if ($app.WaitForExit(20)) { throw "Launcher exited while resizing at height $height" }
+    }
+    [LauncherFixture]::Resize($handle, 1, 1)
+    [void](Wait-UiState 'DPI-scaled minimum window size' {
+        $bounds = $main.Current.BoundingRectangle
+        [Math]::Abs($bounds.Width - 360 * $scale) -le 1 -and [Math]::Abs($bounds.Height - 280 * $scale) -le 1
+    })
+    [LauncherFixture]::Resize($handle, $original.Width, $original.Height)
+    [void](Wait-UiState 'restored main window' {
+        $bounds = $main.Current.BoundingRectangle
+        $bounds.Width -eq $original.Width -and $bounds.Height -eq $original.Height
+    })
+    Write-Result 'Corner resize to minimum and restore passed'
+}
 function Open-UiEditor($name) {
     Invoke-UiButton $main 'Edit'
     Wait-UiState "editor $name" { Get-UiWindows | Where-Object { ([string]$_.Current.Name).Contains($name) } | Select-Object -First 1 }
@@ -236,7 +305,7 @@ function Select-UiSection($window, $tab, $field) {
         return $true
     })
 }
-function Open-UiCreation {
+function Invoke-UiCreation {
     $add = Get-UiControl $main 'Add'
     $invoke = $null
     if ($add.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
@@ -244,8 +313,8 @@ function Open-UiCreation {
     } else {
         Select-UiPage $add
     }
-    Get-UiCreation
 }
+function Open-UiCreation { Invoke-UiCreation; Get-UiCreation }
 function Get-UiCreation {
     Wait-UiState 'independent creation window' {
         Get-UiWindows | Where-Object {
@@ -258,6 +327,38 @@ function Select-UiSource($window, $key) {
     $pattern = $choice.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
     $pattern.Select()
     [void](Wait-UiState "active source $key" { $pattern.Current.IsSelected })
+    Confirm-UiAddButton $window
+}
+function Confirm-UiAddButton($window) {
+    $text = $strings.SelectSingleNode("/root/data[@name='AddButton']/value").InnerText
+    if (!$text -or (Get-UiControl $window 'PrimaryButton').Current.Name -ne $text) {
+        throw 'Expected the same Add button for every firmware source'
+    }
+}
+function Confirm-UiFirmwareChoice($window, [bool]$ready) {
+    foreach ($id in 'Source','Online','Local','Prepared','Device','Version','Path','BrowseSource','OpenFirmware') {
+        if (Find-UiControl $window $id) { throw "Unexpected firmware source control $id in creation" }
+    }
+    $submit = Get-UiControl $window 'Create'
+    $choice = Get-UiControl $window 'FirmwareChoice'
+    if ($choice.Current.ControlType -ne [Windows.Automation.ControlType]::ComboBox) { throw 'Missing firmware selector' }
+    $name = Get-UiControl $window 'Name'
+    [void](Wait-UiState 'full-width firmware selector' {
+        $name.Current.BoundingRectangle.Width -gt 0 -and
+            $choice.Current.BoundingRectangle.Width -ge $name.Current.BoundingRectangle.Width - 4
+    })
+    if ($ready) {
+        [void](Wait-UiState 'selected available firmware' {
+            $submit.Current.IsEnabled -and $choice.Current.IsEnabled -and
+                (Find-UiControl $window 'FirmwarePath').Current.Name -eq $RuntimeDirectory -and
+                !(Find-UiTeachingTip 'NoFirmware')
+        })
+    } else {
+        if ($submit.Current.IsEnabled -or $choice.Current.IsEnabled) { throw 'Creation was enabled without ready firmware' }
+        if ((Find-UiControl $window 'NoFirmware') -or (Find-UiControl $window 'FirmwarePath')) {
+            throw 'Unexpected text below the empty firmware selector'
+        }
+    }
 }
 function Confirm-UiOnlineSource($window) {
     $online = Get-UiControl $window 'Online'
@@ -294,9 +395,9 @@ function Confirm-UiOnlineSource($window) {
         if (Find-UiControl $window $id) { throw "Unexpected online control $id" }
     }
 }
-function Find-UiNameTip {
+function Find-UiTeachingTip($resource) {
     # WinUI can host a TeachingTip in a separate popup.
-    $title = $strings.SelectSingleNode("/root/data[@name='NameRequired']/value").InnerText
+    $title = $strings.SelectSingleNode("/root/data[@name='$resource']/value").InnerText
     $owner = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$app.Id)
     $label = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$title)
     foreach ($root in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children',$owner)) {
@@ -320,6 +421,12 @@ try {
     $heading = Get-UiControl $main 'WelcomeTitle'
     $title = $strings.SelectSingleNode("/root/data[@name='WelcomeTitle.Text']/value").InnerText
     if (!$title -or $heading.Current.Name -ne $title) { throw 'Incorrect home title' }
+    [void](Wait-UiState 'single-line home title in the upper third of the default window' {
+        $window = $main.Current.BoundingRectangle
+        $lines = $heading.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern).DocumentRange.GetBoundingRectangles()
+        $lines.Count -eq 1 -and $lines[0].Top -ge $window.Top -and $lines[0].Bottom -le $window.Top + $window.Height / 3
+    })
+    Confirm-UiCornerResize
     foreach ($id in 'NewInstance','ImportInstance','ManageFirmware') {
         # All home actions should have an accessible name and support invocation.
         # Do not invoke ImportInstance here. It opens the native folder picker.
@@ -327,12 +434,18 @@ try {
         if (!$action.Current.IsEnabled -or !$action.Current.Name) { throw "Unavailable home action $id" }
         [void]$action.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
     }
+    $homeItem = Get-UiControl $main 'HomeItem'
     $firmware = Get-UiControl $main 'Firmware'
+    $newInstance = Get-UiControl $main 'Add'
     $settings = Get-UiControl $main 'Settings'
-    [void](Wait-UiState 'Firmware above Settings' {
+    [void](Wait-UiState 'Home and Firmware above the instance group' {
+        $homeBounds = $homeItem.Current.BoundingRectangle
         $firmwareBounds = $firmware.Current.BoundingRectangle
+        $newBounds = $newInstance.Current.BoundingRectangle
         $settingsBounds = $settings.Current.BoundingRectangle
-        !$firmwareBounds.IsEmpty -and !$settingsBounds.IsEmpty -and $firmwareBounds.Bottom -le $settingsBounds.Top
+        $homeBounds.Height -gt 0 -and $firmwareBounds.Height -gt 0 -and $newBounds.Height -gt 0 -and $settingsBounds.Height -gt 0 -and
+            $homeBounds.Bottom -le $firmwareBounds.Top -and $newBounds.Bottom -le $settingsBounds.Top -and
+            ($newBounds.Top - $firmwareBounds.Bottom) -gt ($firmwareBounds.Top - $homeBounds.Bottom)
     })
     Invoke-UiButton $main 'ManageFirmware'
     [void](Get-UiControl $main 'FirmwareCatalog')
@@ -351,56 +464,75 @@ try {
     Invoke-UiButton $main 'AddFirmware'
     [void](Get-UiControl $main 'PrimaryButton')
     if (@(Get-UiWindows).Count -ne 1) { throw 'Adding firmware opened a separate window' }
+    Confirm-UiAddButton $main
+    if ((Get-UiControl $main 'PrimaryButton').Current.IsEnabled) { throw 'Add enabled before version selection' }
     Confirm-UiOnlineSource $main
     $bounds = $main.Current.BoundingRectangle
     [LauncherFixture]::Resize($main.Current.NativeWindowHandle, 385, 580)
     [void](Wait-UiState 'compact firmware form' { (Find-UiControl $main 'Storage').Current.BoundingRectangle.Width -lt 260 })
     Confirm-UiOnlineSource $main
     [LauncherFixture]::Resize($main.Current.NativeWindowHandle, $bounds.Width, $bounds.Height)
+    Select-UiSource $main 'Local'
+    [void](Wait-UiState 'IPSW source' {
+        (Find-UiControl $main 'Path').Current.Name -eq $strings.SelectSingleNode("/root/data[@name='FilePath']/value").InnerText
+    })
+    if (Find-UiControl $main 'Network') { throw 'Unexpected network option for local IPSW' }
+    if ((Get-UiControl $main 'PrimaryButton').Current.IsEnabled) { throw 'Add enabled before IPSW inspection' }
+    Select-UiSource $main 'Online'
+    if ((Get-UiControl $main 'PrimaryButton').Current.IsEnabled) { throw 'Add enabled when returning to Online' }
     Select-UiSource $main 'Prepared'
     [void](Wait-UiState 'firmware folder picker fully inside the dialog' {
         $browse = (Get-UiControl $main 'BrowseSource').Current.BoundingRectangle
         $bounds = $main.Current.BoundingRectangle
-        !$browse.IsEmpty -and $browse.Width -ge 30 -and $browse.Right -lt $bounds.Right
+        !$browse.IsEmpty -and $browse.Width -ge 30 -and $browse.Right -lt $bounds.Right -and
+            (Find-UiControl $main 'Path').Current.Name -eq $strings.SelectSingleNode("/root/data[@name='RuntimeFolder']/value").InnerText
     })
     Confirm-UiValidation $main 'PrimaryButton' 'invalid_runtime'
     Invoke-UiButton $main 'CloseButton'
     [void](Wait-UiState 'cancel firmware' { !(Find-UiControl $main 'BrowseSource') })
     Invoke-UiButton $main 'PART_BackButton'
     [void](Get-UiControl $main 'WelcomeTitle')
-    if ($RuntimeDirectory) {
-        # Register the reference in the temporary index only. Do not create
-        # an instance or modify any files in the supplied runtime directory.
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try {
-            $bytes = [IO.File]::ReadAllBytes((Join-Path $RuntimeDirectory 'manifest.json'))
-            $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
-            $manifest = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
-        } finally { $sha.Dispose() }
-        Write-Fixture (Join-Path $env:LOCALAPPDATA 'WSM/runtimes.json') @{ $RuntimeDirectory=$digest }
-    }
+    Invoke-UiButton $main 'NewInstance'
+    $emptyCreation = Get-UiCreation
+    [void](Wait-UiState 'empty firmware teaching tip' { Find-UiTeachingTip 'NoFirmware' })
+    Confirm-UiFirmwareChoice $emptyCreation $false
+    [void](Wait-UiState 'initial instance name focus with empty firmware library' {
+        (Find-UiControl $emptyCreation 'Name').Current.HasKeyboardFocus
+    })
+    (Get-UiValue $emptyCreation 'Name').SetValue('Pending draft')
     Select-UiPage (Get-UiControl $main 'Firmware')
     [void](Get-UiControl $main 'FirmwareCatalog')
+    Invoke-UiButton $main 'AddFirmware'
+    Select-UiSource $main 'Prepared'
+    # Only the temporary library records this reference. Never create an
+    # instance or modify files in the supplied runtime directory.
+    $sourcePath = if ($RuntimeDirectory) { $RuntimeDirectory } else {
+        [IO.Directory]::CreateDirectory((Join-Path $env:LOCALAPPDATA 'IncompleteRuntime')).FullName
+    }
+    (Get-UiValue $main 'Path').SetValue($sourcePath)
+    Confirm-UiFirmwareProgress { Invoke-UiButton $main 'PrimaryButton' } -draft $emptyCreation -cancelCheck:([bool]$RuntimeDirectory)
     if ($RuntimeDirectory) {
+        Wait-UiFirmwareReady
+        Confirm-UiFirmwareChoice $emptyCreation $true
+    } else {
+        Confirm-UiFirmwareChoice $emptyCreation $false
+    }
+    if ((Get-UiValue $emptyCreation 'Name').Current.Value -ne 'Pending draft') { throw 'Firmware refresh lost the draft' }
+    Invoke-UiButton $emptyCreation 'Cancel'
+    [void](Wait-UiState 'only the firmware library remains' { @(Get-UiWindows).Count -eq 1 })
+    if ($RuntimeDirectory) {
+        # A cancelled first check must not prevent an explicit full check later.
+        Confirm-UiFirmwareProgress { Invoke-FirmwareMenu 'CheckFirmware' }
+        Wait-UiFirmwareReady $verifySeconds
         $model = Get-UiControl $main 'SystemName'
         $version = Get-UiControl $main 'SystemVersion'
         [void](Wait-UiState 'separate model and version columns' {
             $model.Current.Name -and $version.Current.Name -and !(Find-UiControl $main 'EmptyLabel') -and
                 $model.Current.BoundingRectangle.Right -lt $version.Current.BoundingRectangle.Left
         })
-        $oldRow = (Get-UiControl $main 'RuntimeItem').GetRuntimeId() -join ','
-        $ready = $strings.SelectSingleNode("/root/data[@name='FirmwareReady']/value").InnerText -f
-            $manifest.product_version, $manifest.product_build_version
-        $label = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$ready)
-        Invoke-FirmwareMenu 'CheckFirmware'
-        [void](Wait-UiState 'firmware verification' {
-            $message = $main.FindFirst('Descendants',$label)
-            $message -and !$message.Current.IsOffscreen
-        } $verifySeconds)
-        [void](Wait-UiState 'refreshed firmware row' {
-            $row = Find-UiControl $main 'RuntimeItem'
-            $row -and $row.Current.IsEnabled -and ($row.GetRuntimeId() -join ',') -ne $oldRow
-        })
+        # Cancelling a repeat check should restore the same selection.
+        Confirm-UiFirmwareProgress { Invoke-FirmwareMenu 'CheckFirmware' } -cancelCheck
+        Wait-UiFirmwareReady
         if (@(Get-UiWindows).Count -ne 1) { throw 'Verification opened a window' }
         if (Test-Path -LiteralPath $library) {
             $state = Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json
@@ -411,81 +543,109 @@ try {
         }
         Invoke-FirmwareMenu 'UseFirmware'
         $linked = Get-UiCreation
-        if (!(Get-UiControl $linked 'Prepared').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -or
-            (Get-UiValue $linked 'Path').Current.Value -ne $RuntimeDirectory) { throw 'Selected runtime was lost' }
+        Confirm-UiFirmwareChoice $linked $true
         Invoke-UiButton $linked 'Cancel'
         [void](Wait-UiState 'cancel linked creation' { @(Get-UiWindows).Count -eq 1 })
-        Write-Result 'Firmware row layout, verification and reuse from the refreshed context menu passed'
+        Write-Result 'Firmware addition, inline verification, check cancellation and reuse passed'
+    } else {
+        [void](Wait-UiState 'failed firmware row with a retry action' {
+            $row = Find-UiControl $main 'RuntimeItem'
+            $row -and (Find-UiControl $row 'RowError') -and (Find-UiControl $row 'RetryFirmware').Current.IsEnabled
+        })
+        Write-Result 'Immediate firmware row, inline verification and failure handling passed'
     }
     Invoke-UiButton $main 'PART_BackButton'
     [void](Get-UiControl $main 'WelcomeTitle')
     Write-Result 'Home actions, firmware navigation and back navigation passed'
 
     [LauncherFixture]::Move($main.Current.NativeWindowHandle, 162, 96)
-    Invoke-UiButton $main 'NewInstance'
-    $create = Get-UiCreation
+    $create = Open-UiCreation
     Confirm-UiChild $create
+    [void](Wait-UiState 'initial instance name focus from sidebar' {
+        (Find-UiControl $create 'Name').Current.HasKeyboardFocus
+    })
     [LauncherFixture]::Move($create.Current.NativeWindowHandle, 45, 41)
     $moved = $create.Current.BoundingRectangle
-    $runtimeLabel = $strings.SelectSingleNode("/root/data[@name='RuntimeFolder']/value").InnerText
-    Confirm-UiOnlineSource $create
+    Confirm-UiFirmwareChoice $create ([bool]$RuntimeDirectory)
     (Get-UiValue $create 'Name').SetValue('Unsaved draft')
-    Select-UiSource $create 'Local'
-    [void](Wait-UiState 'IPSW source' {
-        (Find-UiControl $create 'Path').Current.Name -eq $strings.SelectSingleNode("/root/data[@name='FilePath']/value").InnerText
-    })
-    if (Find-UiControl $create 'Network') { throw 'Unexpected network option for local IPSW' }
-    Select-UiSource $create 'Prepared'
-    [void](Wait-UiState 'prepared source' {
-        (Find-UiControl $create 'Path').Current.Name -eq $runtimeLabel
-    })
-    if ((Get-UiValue $create 'Name').Current.Value -ne 'Unsaved draft') { throw 'Changing source reset the name' }
-    $before = (Get-UiControl $create 'Create').Current.BoundingRectangle
-    foreach ($blank in '', [string][char]0x3000) {
-        (Get-UiValue $create 'Name').SetValue($blank)
-        Invoke-UiButton $create 'Create'
-        [void](Wait-UiState 'name tip and keyboard focus' {
-            (Find-UiControl $create 'Name').Current.HasKeyboardFocus -and (Find-UiNameTip)
-        })
-        if ((Get-UiControl $create 'Create').Current.BoundingRectangle -ne $before) { throw 'Name validation shifted layout' }
-        (Get-UiValue $create 'Name').SetValue('Unsaved draft')
-        [void](Wait-UiState 'name tip dismissed after typing' { !(Find-UiNameTip) })
+    if ($RuntimeDirectory) {
+        $before = (Get-UiControl $create 'Create').Current.BoundingRectangle
+        foreach ($blank in '', [string][char]0x3000) {
+            (Get-UiValue $create 'Name').SetValue($blank)
+            Invoke-UiButton $create 'Create'
+            [void](Wait-UiState 'name tip and keyboard focus' {
+                (Find-UiControl $create 'Name').Current.HasKeyboardFocus -and (Find-UiTeachingTip 'NameRequired')
+            })
+            if ((Get-UiControl $create 'Create').Current.BoundingRectangle -ne $before) { throw 'Name validation shifted layout' }
+            (Get-UiValue $create 'Name').SetValue('Unsaved draft')
+            [void](Wait-UiState 'name tip dismissed after typing' { !(Find-UiTeachingTip 'NameRequired') })
+        }
     }
-    Confirm-UiValidation $create 'Create' 'invalid_runtime'
     $missing = Join-Path $env:LOCALAPPDATA 'missing'
-    (Get-UiValue $create 'Path').SetValue($missing)
+    (Get-UiValue $create 'Storage').SetValue($missing)
     Select-UiPage (Get-UiControl $main 'Settings')
     $threads = (Get-UiControl $main 'DownloadThreads').GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+    if (Find-UiControl $main 'Save') { throw 'Unexpected manual settings save button' }
     if ($threads.Current.Value -ne 6) { throw 'Unexpected download thread default' }
+    $threads.SetValue(7)
     $threads.SetValue(8)
-    Invoke-UiButton $main 'Save'
-    [void](Wait-UiState 'saved download thread setting' {
+    [void](Wait-UiState 'automatically saved download thread setting' {
         (Test-Path -LiteralPath $library) -and
             (Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json).downloadThreads -eq 8
     })
+    $folder = Get-UiValue $main 'Storage'
+    $folder.SetValue($missing)
+    $warning = $strings.SelectSingleNode("/root/data[@name='Error_invalid_storage']/value").InnerText
+    [void](Wait-UiState 'invalid storage warning' {
+        $main.FindFirst('Descendants',[Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::NameProperty,$warning))
+    })
+    if ((Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json).storage -ne $storage) {
+        throw 'Invalid storage replaced the previous setting'
+    }
+    $newStorage = [IO.Directory]::CreateDirectory((Join-Path $env:LOCALAPPDATA 'NewStorage')).FullName
+    $folder.SetValue($newStorage)
     Invoke-UiButton $main 'PART_BackButton'
     [void](Get-UiControl $main 'NewInstance')
+    [void](Wait-UiState 'auto-save on navigation' {
+        (Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json).storage -eq $newStorage
+    })
     $again = Open-UiCreation
     [void](Wait-UiState 'reactivated creation window' { [LauncherFixture]::Focused($create.Current.NativeWindowHandle) })
     if ($again.Current.BoundingRectangle -ne $moved) { throw 'Reopening moved the existing creation window' }
     if (@(Get-UiWindows).Count -ne 2 -or $again.Current.NativeWindowHandle -ne $create.Current.NativeWindowHandle -or
         (Get-UiValue $create 'Name').Current.Value -ne 'Unsaved draft' -or
-        (Get-UiValue $create 'Path').Current.Value -ne $missing) { throw 'Duplicate creation window or lost draft' }
+        (Get-UiValue $create 'Storage').Current.Value -ne $missing) { throw 'Duplicate creation window or lost draft' }
     Invoke-UiButton $create 'Cancel'
     [void](Wait-UiState 'cancel creation' { @(Get-UiWindows).Count -eq 1 })
+    Select-UiPage (Get-UiControl $main 'Settings')
+    if ((Get-UiValue $main 'Storage').Current.Value -ne $newStorage) { throw 'Lost storage on navigation' }
     [LauncherFixture]::Resize($main.Current.NativeWindowHandle, 570, 540)
     [void](Wait-UiState 'collapsed sidebar' {
         $add = Find-UiControl $main 'Add'
         !$add -or $add.Current.IsOffscreen
     })
-    Invoke-UiButton $main 'PART_PaneToggleButton'
-    $create = Open-UiCreation
+    # Keep the settings write in flight while opening a new form.
+    $lock = [IO.File]::Open((Join-Path $env:LOCALAPPDATA 'WSM/library.lock'),'Open','ReadWrite','ReadWrite')
+    try {
+        $lock.Lock(0,1)
+        (Get-UiValue $main 'Storage').SetValue($storage)
+        Invoke-UiButton $main 'PART_PaneToggleButton'
+        Invoke-UiCreation
+    } finally { $lock.Dispose() }
+    $create = Get-UiCreation
     Confirm-UiChild $create
+    if ((Get-UiValue $create 'Storage').Current.Value -ne $storage) { throw 'Stale default storage' }
+    (Get-UiControl $main 'DownloadThreads').GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).SetValue(10)
     Close-UiWindow $main
     [void](Wait-UiState 'only creation remains' { @(Get-UiWindows).Count -eq 1 })
+    if ((Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json).downloadThreads -ne 10) {
+        throw 'Closing the window lost the latest settings'
+    }
+    Write-Result 'Automatic settings saves, validation, navigation and close passed'
     Invoke-UiButton $create 'Cancel'
     Confirm-UiExit
-    Write-Result 'Creation window reuse, source selection, validation, draft and independent lifetime passed'
+    Write-Result 'Creation window reuse, firmware selection, draft and independent lifetime passed'
 
     $a = New-InstanceFixture 'Studio A'
     $b = New-InstanceFixture 'Studio B'

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -8,8 +10,11 @@ use sha2::{Digest, Sha256};
 use wsm_fwprep::{
     InstallOptions, InstallStage,
     cache::dsc::{format_uuid, parse_cache_header, parse_subcache_entries},
+    error::FwprepError,
     ipsw::{self, IpswInfo},
-    manifest::{ManifestCacheSummary, ManifestSubcache, PrepManifest, verify_prepared_dir},
+    manifest::{
+        ManifestCacheSummary, ManifestSubcache, PrepManifest, verify_prepared_dir_with_progress,
+    },
     trust_cache,
 };
 
@@ -33,17 +38,71 @@ const REQUIRED: &[&str] = &[
     "rootfs/System/Library/CoreServices/Setup Assistant.app/Contents/SharedSupport/SetupAssistantSpringboard",
 ];
 
-#[derive(Clone, Copy)]
-pub struct Events(pub bool);
+#[derive(Default)]
+pub struct Events {
+    progress: bool,
+    #[cfg(windows)]
+    cancel: Option<OwnedHandle>,
+}
 
 impl Events {
-    fn emit(self, event: Value) {
-        if self.0 {
+    pub fn new(progress: bool, cancel: Option<&str>) -> Result<Self> {
+        #[cfg(windows)]
+        let cancel = cancel
+            .map(|name| {
+                use windows_sys::Win32::System::Threading::{
+                    OpenEventW, SYNCHRONIZATION_SYNCHRONIZE,
+                };
+                let suffix = name
+                    .strip_prefix(r"Local\WSM.Verify.")
+                    .ok_or("invalid_request")?;
+                if suffix.is_empty()
+                    || suffix.len() > 64
+                    || !suffix
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() || matches!(c, b'-' | b'{' | b'}'))
+                {
+                    return Err("invalid_request");
+                }
+                let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+                // The UI owns a manual-reset event for this job. Only wait access
+                // is needed, and the handle closes with this one-request worker.
+                let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr()) };
+                if handle.is_null() {
+                    return Err("invalid_request");
+                }
+                Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+            })
+            .transpose()?;
+        #[cfg(not(windows))]
+        if cancel.is_some() {
+            return Err("invalid_request");
+        }
+        Ok(Self {
+            progress,
+            #[cfg(windows)]
+            cancel,
+        })
+    }
+
+    fn cancelled(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(event) = &self.cancel {
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+            };
+            return unsafe { WaitForSingleObject(event.as_raw_handle(), 0) } == WAIT_OBJECT_0;
+        }
+        false
+    }
+
+    fn emit(&self, event: Value) {
+        if self.progress {
             let _ = writeln!(std::io::stdout().lock(), "{event}");
         }
     }
 
-    pub fn stage(self, name: &str) {
+    pub fn stage(&self, name: &str) {
         self.emit(json!({"stage": name}));
     }
 }
@@ -55,10 +114,38 @@ pub struct Runtime {
     #[serde(rename = "runtime")]
     pub path: PathBuf,
     pub board: String,
-    #[serde(flatten)]
-    label: Option<Model>,
     pub version: String,
     pub build: String,
+    #[serde(skip)]
+    verification_cancelled: bool,
+    // Hold the check lock through publication of the registration.
+    #[serde(skip)]
+    checking: Option<File>,
+}
+
+#[derive(serde::Serialize)]
+struct CatalogEntry {
+    #[serde(flatten)]
+    runtime: Runtime,
+    #[serde(flatten)]
+    label: Model,
+    ready: bool,
+}
+
+fn model(models: &HashMap<String, Model>, board: &str) -> Model {
+    models.get(board).cloned().unwrap_or_else(|| Model {
+        model: board.to_owned(),
+        variant: None,
+    })
+}
+
+fn with_model(root: &Path, board: &str, mut value: Value) -> Value {
+    let label = model(&online::cached_models(root), board);
+    value["model"] = label.model.into();
+    if let Some(variant) = label.variant {
+        value["variant"] = variant.into();
+    }
+    value
 }
 
 fn managed_root(root: &Path, storage: &Path) -> PathBuf {
@@ -74,9 +161,24 @@ fn managed_name(board: &str, build: &str, digest: &str) -> String {
     format!("{board}-{build}-{digest}-v1")
 }
 
-// Unlike instances, a linked system may live on a read-only external disk.
-// Remember its canonical location and verified manifest identity only here.
-fn registrations(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
+// A string identifies a usable runtime, not a claim that an optional full
+// verification was performed. Remember actual failures, never stale busy flags.
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+#[serde(untagged)]
+enum Registration {
+    Available(String),
+    Failed { failed: String },
+}
+
+impl Registration {
+    fn id(&self) -> &str {
+        match self {
+            Self::Available(id) | Self::Failed { failed: id } => id,
+        }
+    }
+}
+
+fn registrations(root: &Path) -> Result<BTreeMap<PathBuf, Registration>> {
     match fs::read(root.join("runtimes.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "library_error"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -84,17 +186,124 @@ fn registrations(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
     }
 }
 
-/// The caller verifies or installs the runtime first, then holds library.lock
-/// for this read-modify-write. A disconnected drive must stay registered.
-pub fn register(root: &Path, runtime: &Runtime) -> Result<Value> {
+/// Caller holds library.lock. Never drop unrelated entries for offline disks.
+fn set_registration(root: &Path, path: &Path, value: Registration) -> Result<()> {
     let mut entries = registrations(root)?;
-    if entries.get(&runtime.path) != Some(&runtime.id) {
-        entries.insert(runtime.path.clone(), runtime.id.clone());
+    if entries.get(path) != Some(&value) {
+        entries.insert(path.to_owned(), value);
         storage::save(&root.join("runtimes.json"), &entries)?;
     }
-    let mut response = json!(runtime);
+    Ok(())
+}
+
+fn check_lock(root: &Path, path: &Path) -> PathBuf {
+    let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    root.join(format!("verify-{key:x}.lock"))
+}
+
+fn checking(root: &Path, path: &Path) -> bool {
+    match File::open(check_lock(root, path)) {
+        Ok(lock) => lock.try_lock_shared().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn available(entry: Option<&Registration>, id: &str, linked: bool) -> bool {
+    match entry.filter(|entry| entry.id() == id) {
+        Some(Registration::Available(_)) => true,
+        Some(Registration::Failed { .. }) => false,
+        None => linked,
+    }
+}
+
+pub enum Membership {
+    Linked,
+    Managed,
+    Registered,
+}
+
+pub fn require_ready(root: &Path, path: &Path, id: &str, membership: Membership) -> Result<()> {
+    if checking(root, path) {
+        return Err("busy");
+    }
+    let entries = registrations(root)?;
+    let entry = entries.get(path);
+    // Mirror catalog discovery. The managed directory scan never overrides
+    // a registration for a different manifest at the same path.
+    let fallback = match membership {
+        Membership::Linked => true,
+        Membership::Managed => entry.is_none(),
+        Membership::Registered => false,
+    };
+    available(entry, id, fallback)
+        .then_some(())
+        .ok_or("invalid_runtime")
+}
+
+pub fn register(root: &Path, runtime: &Runtime) -> Result<Value> {
+    if runtime.verification_cancelled
+        && !available(registrations(root)?.get(&runtime.path), &runtime.id, true)
+    {
+        // Cancelling a retry doesn't undo an earlier integrity failure.
+        return Err("invalid_runtime");
+    }
+    set_registration(
+        root,
+        &runtime.path,
+        Registration::Available(runtime.id.clone()),
+    )?;
+    let mut response = with_model(root, &runtime.board, json!(runtime));
     response["ok"] = Value::Bool(true);
+    response["verificationCancelled"] = runtime.verification_cancelled.into();
     Ok(response)
+}
+
+/// A live worker owns the lock. Exiting releases it even on interruption.
+pub fn prepare_existing(
+    root: &Path,
+    path: &Path,
+    expected: Option<&str>,
+    events: &Events,
+) -> Result<Runtime> {
+    let lock = {
+        // Serialize admission with the final ready check and instance publication.
+        // Never hold the library lock while reading the system or hashing files.
+        let _guard = storage::lock(&root.join("library.lock"), true)?;
+        storage::lock(&check_lock(root, path), false)?
+    };
+    let (candidate, manifest) = read_manifest(path)?;
+    if expected.is_some_and(|id| id != candidate.id) {
+        return Err("runtime_changed");
+    }
+    let id = candidate.id.clone();
+    let mut runtime = match verify_manifest(root, candidate, &manifest, events) {
+        Ok(runtime) => runtime,
+        Err("invalid_runtime") => {
+            let _guard = storage::lock(&root.join("library.lock"), true)?;
+            set_registration(root, path, Registration::Failed { failed: id })?;
+            return Err("invalid_runtime");
+        }
+        Err(error) => return Err(error),
+    };
+    runtime.checking = Some(lock);
+    Ok(runtime)
+}
+
+fn managed_digest(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let (_, digest) = name.strip_suffix("-v1")?.rsplit_once('-')?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
+pub fn is_managed(root: &Path, storage: &Path, runtime: &Runtime) -> bool {
+    managed_digest(&runtime.path).is_some_and(|digest| {
+        runtime.path
+            == managed_root(root, storage).join(managed_name(
+                &runtime.board,
+                &runtime.build,
+                digest,
+            ))
+    })
 }
 
 pub fn catalog<'a>(
@@ -107,63 +316,53 @@ pub fn catalog<'a>(
         Err(error) => return json!({"ok":false, "error":error}),
     };
     let managed = managed_root(root, storage);
-    let mut runtimes = Vec::new();
+    let mut rows = Vec::new();
     // Probe each path once. An old instance and a newer explicit registration
     // can refer to different manifests at the same location. Only publish a
     // matching identity, and never discard a registration just because it is offline.
     let mut checked = HashMap::new();
-    let mut include = |path: &Path, id: &str| {
+    let mut include = |path: &Path, id: &str, linked: bool| {
         let candidate = checked
             .entry(path.to_owned())
-            .or_insert_with(|| quick_check(path).ok());
-        if let Some(runtime) = candidate.take_if(|r| r.id == id) {
-            runtimes.push(runtime);
+            .or_insert_with(|| read_manifest(path).ok());
+        if let Some((runtime, manifest)) = candidate.take_if(|(r, _)| r.id == id) {
+            let ready = available(entries.get(path), id, linked)
+                && !checking(root, path)
+                && required_files(path, &manifest);
+            rows.push((runtime, ready));
         }
     };
     for (path, id) in linked {
-        include(path, id);
+        include(path, id, true);
     }
-    for (path, id) in entries {
-        include(&path, &id);
+    for (path, entry) in &entries {
+        include(path, entry.id(), false);
     }
-    // Also discover a managed install published before registration completed.
+    // Managed installers publish only after preparing and checking the system.
     if storage::directory(&managed).as_ref() == Some(&managed)
         && let Ok(entries) = fs::read_dir(&managed)
     {
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some((_, digest)) = name.strip_suffix("-v1").and_then(|s| s.rsplit_once('-'))
-            else {
-                continue;
-            };
-            if digest.len() == 64
-                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            if managed_digest(&path).is_some()
                 && !checked.contains_key(&path)
                 && let Ok(runtime) = quick_check(&path)
-                && name == managed_name(&runtime.board, &runtime.build, digest)
+                && is_managed(root, storage, &runtime)
             {
-                runtimes.push(runtime);
+                rows.push((runtime, !checking(root, &path)));
             }
         }
     }
-    runtimes.sort_by_key(|r| (!r.path.starts_with(&managed), r.path.clone()));
-    if !runtimes.is_empty() {
-        let models = online::cached_models(root);
-        for runtime in &mut runtimes {
-            runtime.label = Some(
-                models
-                    .get(&runtime.board)
-                    .cloned()
-                    .unwrap_or_else(|| Model {
-                        model: runtime.board.clone(),
-                        variant: None,
-                    }),
-            );
-        }
-    }
+    rows.sort_by_key(|(r, _)| (!r.path.starts_with(&managed), r.path.clone()));
+    let models = std::cell::LazyCell::new(|| online::cached_models(root));
+    let runtimes: Vec<_> = rows
+        .into_iter()
+        .map(|(runtime, ready)| CatalogEntry {
+            label: model(&models, &runtime.board),
+            runtime,
+            ready,
+        })
+        .collect();
     json!({"ok":true,"runtimes":runtimes})
 }
 
@@ -184,7 +383,7 @@ pub fn inspect(root: &Path, ipsw: &Path, lookup: bool) -> Result<Value> {
     if !matches(&info, &release) {
         return Err("invalid_ipsw");
     }
-    let mut result = json!(release);
+    let mut result = with_model(root, &release.board, json!(release));
     result["ok"] = true.into();
     Ok(result)
 }
@@ -243,9 +442,6 @@ fn valid_cache(path: &Path, part: &ManifestSubcache, cache: &ManifestCacheSummar
 fn required_files(dir: &Path, m: &PrepManifest) -> bool {
     if m.schema_version != 1
         || !m.data_initialized
-        || !online::valid_board(&m.device_class.to_ascii_lowercase())
-        || m.product_version.is_empty()
-        || m.product_build_version.is_empty()
         || m.static_trust_cache_sha256.is_none()
         || m.cryptex_trust_cache_sha256.len() != 2
         || m.fs.is_none()
@@ -288,36 +484,83 @@ fn required_files(dir: &Path, m: &PrepManifest) -> bool {
         })
 }
 
-pub fn quick_check(path: &Path) -> Result<Runtime> {
+fn read_manifest(path: &Path) -> Result<(Runtime, PrepManifest)> {
     if storage::directory(path).as_deref() != Some(path) {
         return Err("invalid_runtime");
     }
     let bytes = fs::read(path.join("manifest.json")).map_err(|_| "invalid_runtime")?;
     let manifest: PrepManifest = serde_json::from_slice(&bytes).map_err(|_| "invalid_runtime")?;
+    let board = manifest.device_class.to_ascii_lowercase();
+    if !online::valid_board(&board)
+        || manifest.product_version.is_empty()
+        || manifest.product_build_version.is_empty()
+    {
+        return Err("invalid_runtime");
+    }
+    let runtime = Runtime {
+        id: format!("{:x}", Sha256::digest(&bytes)),
+        path: path.to_owned(),
+        board,
+        version: manifest.product_version.clone(),
+        build: manifest.product_build_version.clone(),
+        verification_cancelled: false,
+        checking: None,
+    };
+    Ok((runtime, manifest))
+}
+
+pub fn quick_check(path: &Path) -> Result<Runtime> {
+    let (runtime, manifest) = read_manifest(path)?;
     if !required_files(path, &manifest) {
         return Err("invalid_runtime");
     }
-    Ok(Runtime {
-        id: format!("{:x}", Sha256::digest(&bytes)),
-        path: path.to_owned(),
-        board: manifest.device_class.to_ascii_lowercase(),
-        label: None,
-        version: manifest.product_version,
-        build: manifest.product_build_version,
-    })
+    Ok(runtime)
 }
 
-pub fn verify(path: &Path, events: Events) -> Result<Runtime> {
-    events.stage("verify");
-    let runtime = quick_check(path)?;
-    verify_prepared_dir(path).map_err(|_| "invalid_runtime")?;
+pub fn verify(root: &Path, path: &Path, events: &Events) -> Result<Runtime> {
+    let (runtime, manifest) = read_manifest(path)?;
+    verify_manifest(root, runtime, &manifest, events)
+}
+
+fn verify_manifest(
+    root: &Path,
+    mut runtime: Runtime,
+    manifest: &PrepManifest,
+    events: &Events,
+) -> Result<Runtime> {
+    if events.progress {
+        events.emit(with_model(root, &runtime.board, json!({
+            "stage":"verify", "board":runtime.board, "version":runtime.version, "build":runtime.build,
+        })));
+    }
+    let path = &runtime.path;
+    if !required_files(path, manifest) {
+        return Err("invalid_runtime");
+    }
+    let mut last = 0;
+    let check = verify_prepared_dir_with_progress(path, |done, total| {
+        if events.cancelled() {
+            return Err(FwprepError::VerificationCancelled);
+        }
+        if events.progress && total != 0 && (done == 0 || done == total || done - last >= 64 << 20)
+        {
+            events.emit(json!({"stage":"verify","done":done,"total":total}));
+            last = done;
+        }
+        Ok(())
+    });
+    match check {
+        Ok(_) => {}
+        Err(FwprepError::VerificationCancelled) => runtime.verification_cancelled = true,
+        Err(_) => return Err("invalid_runtime"),
+    }
     if runtime.id != quick_check(path)?.id {
         return Err("runtime_changed");
     }
     Ok(runtime)
 }
 
-fn verify_source(mut source: &File, release: &Release, events: Events) -> Result<()> {
+fn verify_source(mut source: &File, release: &Release, events: &Events) -> Result<()> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 4 << 20];
     let mut done = 0_u64;
@@ -345,7 +588,7 @@ pub fn install(
     ipsw: &Path,
     selection: Option<&Release>,
     allow_network: bool,
-    events: Events,
+    events: &Events,
 ) -> Result<Runtime> {
     if !ipsw.is_absolute() || !ipsw.is_file() {
         return Err("invalid_ipsw");
@@ -378,7 +621,7 @@ pub fn install(
     }
     verify_source(&source, &release, events)?;
     if final_path.exists() {
-        let current = verify(&final_path, events)?;
+        let current = prepare_existing(root, &final_path, None, events)?;
         if current.version != release.version
             || current.build != release.build
             || current.board != *board
@@ -425,7 +668,7 @@ pub fn install(
         }
         _ => "install_failed",
     })?;
-    let mut runtime = verify(stage.path(), events)?;
+    let mut runtime = verify(root, stage.path(), events)?;
     if runtime.version != release.version
         || runtime.build != release.build
         || runtime.board != *board

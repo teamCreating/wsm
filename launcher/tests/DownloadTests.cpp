@@ -38,11 +38,13 @@ struct Body {
 struct Fake {
     std::wstring etag = L"\"v1\"";
     bool full{}, wrongRange{}, shortBody{}, corrupt{};
+    std::atomic_bool* pauseOnFull{};
     mutable std::atomic_int probes{}, first{}, last{}, whole{};
 
     Body get(uint64_t start, uint64_t end, std::wstring const& match, bool ranged) const {
         if (!ranged || full) {
             ++whole;
+            if (pauseOnFull) *pauseOnFull = true;
             return {{200, std::to_wstring(length), {}, etag}, length, 0};
         }
         if (end == 0) ++probes;
@@ -60,6 +62,29 @@ struct Fake {
     }
 };
 
+void checkNetworkPause() {
+    using namespace std::chrono_literals;
+    std::atomic_bool paused{};
+    RequestState state;
+    auto context = reinterpret_cast<DWORD_PTR>(&state);
+    RequestState::notify(nullptr, context, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, nullptr, 123);
+    check(state.wait(TRUE, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, paused) == 123);
+    RequestState::notify(nullptr, context, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, nullptr, 0);
+    expect("download_network", [&] { state.wait(TRUE, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, paused); });
+
+    // A server that stops responding must not delay pause until its timeout.
+    auto blocked = std::async(std::launch::async, [&] {
+        expect("download_paused", [&] { state.wait(TRUE, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, paused); });
+    });
+    check(blocked.wait_for(20ms) == std::future_status::timeout);
+    paused = true;
+    if (blocked.wait_for(1s) != std::future_status::ready) {
+        RequestState::notify(nullptr, context, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, nullptr, 0);
+        check(false);
+    }
+    blocked.get();
+}
+
 // Fail the first batch before committing any bytes. All launched requests
 // finish before Transfer returns, so this also checks the concurrency limit.
 struct FirstBatch {
@@ -76,6 +101,7 @@ struct FirstBatch {
 };
 
 void runTests(fs::path const& root) {
+    checkNetworkPause();
     for (auto invalid : {L"http://updates.cdn-apple.com/f", L"//elsewhere/f",
                          L"https://updates.cdn-apple.com.invalid/f", L"/x\r\nRange: bytes=0-1",
                          L"https://u@updates.cdn-apple.com/f", L"https://updates.cdn-apple.com\\@host/f"})
@@ -114,12 +140,31 @@ void runTests(fs::path const& root) {
     };
 
     pauseHalf(Fake{});
+    // Pausing on a full-response fallback must preserve the original prefix.
+    Fake fallback;
+    fallback.wrongRange = true;
+    fallback.pauseOnFull = &paused;
+    expect("download_paused", [&] { transfer(fallback); });
+    check(fallback.probes == 2 && fallback.whole == 1 && fs::file_size(partial) == chunk);
+    paused = false;
     Fake resumed;
     check(transfer(resumed) == result.wstring());
     check(resumed.first == 0 && resumed.last == 1 && fs::file_size(result) == length);
     Fake cached;
     transfer(cached);
     check(cached.probes == 0 && cached.whole == 0);
+    fs::remove(result);
+
+    // Pausing as the last range lands leaves a complete but unpublished file.
+    // Resume checks its hash without fetching the same bytes again.
+    expect("download_paused", [&] {
+        transfer(Fake{}, [&](uint64_t done, uint64_t all) { if (done == all) paused = true; });
+    });
+    check(!fs::exists(result) && fs::file_size(partial) == length);
+    paused = false;
+    Fake complete;
+    check(transfer(complete) == result.wstring());
+    check(complete.probes == 0 && complete.whole == 0);
     fs::remove(result);
 
     pauseHalf(Fake{});
