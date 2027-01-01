@@ -1249,6 +1249,7 @@ name = "wsm-launcher"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
+ "plist",
  "serde",
  "serde_json",
  "sha2",

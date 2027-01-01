@@ -27,17 +27,23 @@ struct Editor : std::enable_shared_from_this<Editor> {
     JsonObject base;
     Saved saved;
     Closed closed;
+    uint32_t section{};
     bool saving{}, confirming{}, done{};
 
     void showPage(NavigationViewItem const& selected) {
         // Keep every page in the same visual tree so changing sections preserves the draft.
-        auto page = [&](auto tab, auto body) {
+        uint32_t next{};
+        if (!nav.MenuItems().IndexOf(selected, next) || next == section) return;
+        auto page = [&](hstring const& tab, hstring const& body) {
             bool active = selected == find<NavigationViewItem>(root, tab);
-            find<ScrollViewer>(root, body).Visibility(active ? Visibility::Visible : Visibility::Collapsed);
+            auto scroll = find<ScrollViewer>(root, body);
+            scroll.Visibility(active ? Visibility::Visible : Visibility::Collapsed);
+            if (active) animateNavigation(scroll.Content().as<UIElement>(), 0, next > section ? 20.0f : -20.0f);
         };
         page(L"GeneralTab", L"GeneralPage");
         page(L"DisplayTab", L"DisplayPage");
         page(L"DataTab", L"DataPage");
+        section = next;
     }
 
     void show(Window const& launcher, JsonObject const& instance) {

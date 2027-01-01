@@ -21,8 +21,6 @@ namespace fs = std::filesystem;
 using Bytes = std::vector<uint8_t>;
 using Progress = std::function<void(uint64_t, uint64_t)>;
 constexpr size_t chunk = 8 * 1024 * 1024;
-constexpr size_t parallel = 4;
-constexpr uint64_t prepareSpace = 40ull << 30;
 constexpr wchar_t server[] = L"updates.cdn-apple.com";
 constexpr std::wstring_view origin = L"https://updates.cdn-apple.com";
 
@@ -132,10 +130,12 @@ struct Network {
         error("download_source");
     }
 
-    explicit Network(std::wstring const& url) : path(pathFor(url)) {
+    explicit Network(std::wstring const& url, DWORD threads) : path(pathFor(url)) {
         session.reset(WinHttpOpen(L"WSM/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   nullptr, nullptr, 0));
         if (!session || !WinHttpSetTimeouts(session.get(), 10000, 10000, 15000, 15000)) error("download_network");
+        if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &threads, sizeof(threads)))
+            error("download_network");
         connection.reset(WinHttpConnect(session.get(), server, INTERNET_DEFAULT_HTTPS_PORT, 0));
         if (!connection) error("download_network");
     }
@@ -226,6 +226,7 @@ struct Transfer {
     std::atomic_bool const& pause;
     Progress progress;
     uint64_t reserve = prepareSpace;
+    unsigned parallel = defaultDownloadThreads;
     File part{};
     uint64_t done{};
     std::wstring tag{};
@@ -341,7 +342,7 @@ struct Transfer {
 
     std::wstring run(auto const& network) {
         checkPause(pause);
-        if (!total || total > INT64_MAX || sha.size() != 64 ||
+        if (!parallel || parallel > maxDownloadThreads || !total || total > INT64_MAX || sha.size() != 64 ||
             sha.find_first_not_of(L"0123456789abcdef") != sha.npos || !url.starts_with(origin))
             error("download_source");
         pathFor(url);
@@ -395,10 +396,11 @@ struct Transfer {
 } // namespace
 
 std::wstring download(std::wstring const& url, std::wstring const& sha256, uint64_t total,
-                      std::wstring const& storage, std::atomic_bool const& pause, Progress progress) {
+                      std::wstring const& storage, std::atomic_bool const& pause, Progress progress, unsigned threads) {
     try {
-        Transfer transfer{url, sha256, total, storage, pause, std::move(progress)};
-        return transfer.run(Network(url));
+        if (!threads || threads > maxDownloadThreads) error("invalid_threads");
+        Transfer transfer{url, sha256, total, storage, pause, std::move(progress), prepareSpace, threads};
+        return transfer.run(Network(url, threads));
     } catch (fs::filesystem_error const&) {
         error("download_io");
     }

@@ -190,6 +190,8 @@ fn read_instance(dir: &Path) -> Result<Instance> {
 struct Library {
     schema_version: u32,
     storage: PathBuf,
+    #[serde(default = "default_threads")]
+    download_threads: u32,
     selected: String,
     // Keep the last known snapshot so unplugging an external disk preserves the list.
     instances: Vec<Instance>,
@@ -197,6 +199,10 @@ struct Library {
     // instance must not make that drive disappear from the next recovery pass.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pending_roots: BTreeSet<PathBuf>,
+}
+
+fn default_threads() -> u32 {
+    6
 }
 
 // Created instances use storage roots. Explicit imports record an exact
@@ -220,6 +226,7 @@ impl Library {
                 Self {
                     schema_version: 1,
                     storage,
+                    download_threads: default_threads(),
                     selected: String::new(),
                     instances: Vec::new(),
                     pending_roots,
@@ -285,7 +292,8 @@ impl Library {
     }
 
     fn snapshot(&self) -> Value {
-        json!({"ok":true,"storage":self.storage,"selected":self.selected,"instances":self.instances})
+        json!({"ok":true,"storage":self.storage,"selected":self.selected,"instances":self.instances,
+               "downloadThreads":self.download_threads.clamp(1,16)})
     }
 
     fn save(&self, root: &Path) -> Result<Value> {
@@ -470,11 +478,26 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                         return Err("invalid_storage");
                     }
                     storage::probe(&storage)?;
-                    firmware::verify(&path, events)?
+                    // A catalog selection is bound to the manifest shown to the user.
+                    // Manually linking a directory has no prior identity.
+                    let runtime = firmware::verify(&path, events)?;
+                    if let Some(expected) = &source.runtime_id
+                        && expected != &runtime.id
+                    {
+                        return Err("runtime_changed");
+                    }
+                    runtime
                 }
-                (None, Some(path)) => {
+                (None, Some(path)) if source.runtime_id.is_none() => {
                     storage::probe(&storage)?;
-                    firmware::install(root, &storage, path, source.allow_network, events)?
+                    firmware::install(
+                        root,
+                        &storage,
+                        path,
+                        source.release.as_ref(),
+                        source.allow_network,
+                        events,
+                    )?
                 }
                 _ => return Err("invalid_request"),
             };
@@ -517,7 +540,16 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
             lib.selected = id;
             lib.save(root)
         }
-        Request::Settings { storage } => {
+        Request::Settings {
+            storage,
+            download_threads,
+        } => {
+            if let Some(threads) = download_threads {
+                if !(1..=16).contains(&threads) {
+                    return Err("invalid_threads");
+                }
+                lib.download_threads = threads;
+            }
             let path = storage_path(root, &storage)?;
             lib.check_storage(&path)?;
             storage::probe(&path)?;
@@ -559,6 +591,8 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
             }
             Ok(json!({"ok":true,"instance":instance}))
         }
-        Request::Inspect { .. } | Request::ProbeGraphics => Err("invalid_request"),
+        Request::Inspect { .. } | Request::Online { .. } | Request::ProbeGraphics => {
+            Err("invalid_request")
+        }
     }
 }

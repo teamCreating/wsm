@@ -2,6 +2,7 @@
 
 mod firmware;
 mod library;
+mod online;
 mod storage;
 
 use std::io;
@@ -12,13 +13,19 @@ use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+fn automatic_downloads() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FirmwareSource {
     runtime: Option<PathBuf>,
+    runtime_id: Option<String>,
     ipsw: Option<PathBuf>,
     storage: Option<PathBuf>,
-    #[serde(default)]
+    release: Option<online::Release>,
+    #[serde(default = "automatic_downloads")]
     allow_network: bool,
     #[serde(default)]
     progress: bool,
@@ -34,6 +41,11 @@ enum Request {
     },
     Inspect {
         ipsw: PathBuf,
+        #[serde(default = "automatic_downloads")]
+        lookup: bool,
+    },
+    Online {
+        device: Option<String>,
     },
     Create {
         name: String,
@@ -52,6 +64,7 @@ enum Request {
     },
     Settings {
         storage: PathBuf,
+        download_threads: Option<u32>,
     },
     Rename {
         id: String,
@@ -91,11 +104,14 @@ fn run() -> Result<Value> {
     match request {
         #[cfg(all(windows, target_arch = "x86_64"))]
         Request::ProbeGraphics => probe_graphics(),
-        Request::Inspect { ipsw } => firmware::inspect(&ipsw),
         request => {
             let root =
                 PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("library_error")?).join("WSM");
-            library::execute(&root, request)
+            match request {
+                Request::Online { device } => online::list(&root, device.as_deref()),
+                Request::Inspect { ipsw, lookup } => firmware::inspect(&root, &ipsw, lookup),
+                request => library::execute(&root, request),
+            }
         }
     }
 }
@@ -103,4 +119,25 @@ fn run() -> Result<Value> {
 fn main() {
     let response = run().unwrap_or_else(|error| json!({"ok":false, "error":error}));
     println!("{response}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_firmware_uses_automatic_lookup_and_preparation() {
+        let inspect: Request =
+            serde_json::from_value(json!({"op":"inspect","ipsw":"local.ipsw"})).unwrap();
+        assert!(matches!(inspect, Request::Inspect { lookup: true, .. }));
+        for op in ["create", "prepareFirmware"] {
+            let request: Request =
+                serde_json::from_value(json!({"op":op,"name":"test","ipsw":"local.ipsw"})).unwrap();
+            let (Request::Create { source, .. } | Request::PrepareFirmware { source }) = request
+            else {
+                panic!("unexpected request");
+            };
+            assert!(source.allow_network);
+        }
+    }
 }

@@ -9,7 +9,7 @@ foreach ($entry in $resw.SelectNodes('/root/data')) {
     $key = $entry.GetAttribute('name')
     $text = $entry.SelectSingleNode('value').InnerText
     if (!$key -or $arity.ContainsKey($key)) { throw "Missing or duplicate resource name '$key'" }
-    if ([string]::IsNullOrWhiteSpace($text) -or $text -match '[\u00B7\u300C\u300D]') {
+    if ([string]::IsNullOrWhiteSpace($text) -or $text -match '[\u00B7\u3000\u300C\u300D]| {2,}') {
         throw "Empty or forbidden resource text in $key"
     }
     # Ui.cpp supports single-digit, zero-based positional parameters.
@@ -31,6 +31,7 @@ function Assert-ResourceReference([string]$Key, [int]$Count = 0) {
 $properties = @{
     TextBlock='Text'; InfoBar='Message'; TextBox='Header'; NumberBox='Header'; ComboBox='Header'
     NavigationViewItem='Content'; Button='Content'; CheckBox='Content'; ComboBoxItem='Content'
+    RadioButtons='Header'; RadioButton='Content'; MenuFlyoutItem='Text'
 }
 $visible = 'Text|Content|Message|Header|Title|PlaceholderText|ToolTip|AutomationProperties\.Name|HelpText|Label|(?:Primary|Secondary|Close)ButtonText|KeyboardAcceleratorTextOverride'
 foreach ($file in Get-ChildItem -LiteralPath $launcher -Filter '*.xaml') {

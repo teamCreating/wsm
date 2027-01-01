@@ -15,6 +15,7 @@
 #include <commctrl.h>
 #include <wtsapi32.h>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <vector>
@@ -59,6 +60,7 @@ struct Launcher {
     std::map<hstring,wsm::SessionProgress> progress;
     std::set<hstring> starting;
     hstring selected, subscribed, storage, pendingSelection;
+    unsigned downloadThreads{6};
     WriteableBitmap bitmap{nullptr};
     bool switching{}, loading{}, selecting{}, hasFrame{}, locked{};
     uint64_t retryAfter{};
@@ -128,6 +130,19 @@ struct Launcher {
         };
         column(home,L"Welcome");
         column(prefs,L"SettingsContent");
+        auto art = find<Image>(home,L"WorkspaceArt");
+        auto title = find<TextBlock>(home,L"WelcomeTitle");
+        find<Grid>(home,L"WelcomeHeader").SizeChanged([art,title](auto&&,auto const& args) {
+            double width = args.NewSize().Width;
+            bool stacked = width < 560;
+            // Leave room for "Windows Subsystem" on the first line beside the art.
+            art.MaxWidth(stacked ? std::min(192.0, width * 0.4) : std::clamp(width - 390, 170.0, 256.0));
+            if (stacked == (Grid::GetRow(art) == 0)) return;
+            Grid::SetRow(art,stacked ? 0 : 1);
+            Grid::SetColumn(art,stacked ? 0 : 1);
+            title.HorizontalAlignment(stacked ? HorizontalAlignment::Center : HorizontalAlignment::Left);
+            title.TextAlignment(stacked ? TextAlignment::Center : TextAlignment::Left);
+        });
         auto homeAction = [this](auto id, auto label, auto invoke) {
             auto action = find<Button>(home,id);
             AutomationProperties::SetLabeledBy(action,find<TextBlock>(home,label));
@@ -216,9 +231,13 @@ struct Launcher {
     }
 
     void record(hstring const& destination) {
-        if (!goingBack && !current.empty() && current != destination) {
-            if (history.size() == 100) history.erase(history.begin());
-            history.push_back(current);
+        if (!current.empty() && current != destination) {
+            if (!goingBack) {
+                if (history.size() == 100) history.erase(history.begin());
+                history.push_back(current);
+            }
+            // Different instances share the same overview in the frame.
+            animateNavigation(frame, goingBack ? -28.0f : 28.0f, 0);
         }
         current = destination;
         caption.IsBackButtonEnabled(!history.empty());
@@ -232,9 +251,12 @@ struct Launcher {
         nav.SelectedItem(find<NavigationViewItem>(library,welcome ? L"HomeItem" : systems ? L"Firmware" : L"Settings"));
         switching = false;
         if (systems) {
-            if (!firmware) firmware = firmwarePage(main,storage,[this](auto const& dir) { create(dir); });
+            if (!firmware) firmware = firmwarePage(main,storage,[this](auto const& runtime) { create(runtime); });
             firmware->refresh(storage);
-        } else if (!welcome && current != destination) find<TextBox>(prefs,L"Storage").Text(storage);
+        } else if (!welcome && current != destination) {
+            find<TextBox>(prefs,L"Storage").Text(storage);
+            find<NumberBox>(prefs,L"DownloadThreads").Value(downloadThreads);
+        }
         record(destination);
         show(welcome ? home : systems ? firmware->content() : prefs);
     }
@@ -277,6 +299,7 @@ struct Launcher {
 
     void apply(JsonObject const& snapshot) {
         storage = snapshot.GetNamedString(L"storage");
+        downloadThreads = static_cast<unsigned>(snapshot.GetNamedNumber(L"downloadThreads",6));
         auto all = snapshot.GetNamedArray(L"instances");
         switching = true;
         for (auto const& v : all) {
@@ -429,11 +452,11 @@ struct Launcher {
         select(snapshot.GetNamedString(L"selected"),false);
     }
 
-    void create(hstring const& prepared = {}) {
+    void create(RuntimeRef const& prepared = {}) {
         afterInvoke([this,prepared] {
             if (!form) {
-                hstring runtime;
-                if (records.contains(selected)) runtime = records.at(selected).GetNamedString(L"runtime");
+                RuntimeRef runtime;
+                if (records.contains(selected)) runtime = RuntimeRef::from(records.at(selected));
                 form = createWindow(main,storage,runtime,[this](auto const& snapshot) { added(snapshot); },
                                     [this] { form.reset(); });
             }
@@ -491,8 +514,19 @@ struct Launcher {
     fire_and_forget settings() {
         auto page = prefs;
         auto button = find<Button>(page,L"Save");
+        auto threads = find<NumberBox>(page,L"DownloadThreads");
+        auto count = threads.Value();
+        if (!std::isfinite(count) || count != std::floor(count) || count < 1 || count > 16) {
+            auto warning = find<InfoBar>(page,L"Result");
+            warning.Severity(InfoBarSeverity::Error);
+            warning.Message(error(L"invalid_threads"));
+            warning.IsOpen(true);
+            threads.Focus(FocusState::Programmatic);
+            co_return;
+        }
         button.IsEnabled(false);
         auto req = op(L"settings");
+        req.SetNamedValue(L"downloadThreads",JsonValue::CreateNumberValue(count));
         put(req,L"storage",find<TextBox>(page,L"Storage").Text());
         apartment_context ui;
         co_await resume_background();

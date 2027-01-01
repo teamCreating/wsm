@@ -1,7 +1,9 @@
 #include "Ui.h"
 #include <microsoft.ui.xaml.window.h>
+#include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.ViewManagement.h>
 #include <algorithm>
 
 namespace ui {
@@ -58,6 +60,28 @@ void centerWindow(Window const& window, Window const& launcher, int width, int h
     x = std::clamp(x, int(work.left), int(work.right) - w);
     y = std::clamp(y, int(work.top), int(work.bottom) - h);
     window.AppWindow().MoveAndResize({x, y, w, h});
+}
+
+void animateNavigation(UIElement const& content, float fromX, float fromY) {
+    using namespace std::chrono_literals;
+    if (!Windows::UI::ViewManagement::UISettings().AnimationsEnabled()) return;
+
+    // Starting another animation on the same property replaces the previous
+    // one. Navigation never waits for an outgoing page or a completion callback.
+    auto compositor = Media::CompositionTarget::GetCompositorForCurrentThread();
+    auto ease = compositor.CreateCubicBezierEasingFunction({0.1f, 0.8f}, {0.25f, 1.0f});
+    auto slide = compositor.CreateVector3KeyFrameAnimation();
+    slide.Target(L"Translation");
+    slide.Duration(240ms);
+    slide.InsertKeyFrame(0, {fromX, fromY, 0});
+    slide.InsertKeyFrame(1, {0, 0, 0}, ease);
+    auto fade = compositor.CreateScalarKeyFrameAnimation();
+    fade.Target(L"Opacity");
+    fade.Duration(160ms);
+    fade.InsertKeyFrame(0, 0);
+    fade.InsertKeyFrame(1, 1, ease);
+    content.StartAnimation(slide);
+    content.StartAnimation(fade);
 }
 
 FrameworkElement view(hstring const& key) {

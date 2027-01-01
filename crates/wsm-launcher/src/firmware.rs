@@ -13,16 +13,12 @@ use wsm_fwprep::{
     trust_cache,
 };
 
-use crate::{Result, storage};
+use crate::{
+    Result,
+    online::{self, Model, Release},
+    storage,
+};
 
-// Pinned metadata from the MacBookAir10,1 IPSW directory. Never infer support
-// from signing status or from the newest entry on a remote server.
-const BUILD: &str = "26C62";
-const VERSION: &str = "27.3";
-const BOARD: &str = "j313ap";
-const SIZE: u64 = 25_967_679_363;
-const DIGEST: &str = "4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87";
-const URL: &str = "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw";
 const MAIN_CACHE: &str = "dyld_shared_cache_arm64e";
 const REQUIRED: &[&str] = &[
     "fsmeta.bin",
@@ -58,19 +54,24 @@ pub struct Runtime {
     pub id: String,
     #[serde(rename = "runtime")]
     pub path: PathBuf,
+    pub board: String,
+    #[serde(flatten)]
+    label: Option<Model>,
     pub version: String,
     pub build: String,
 }
 
-fn managed_path(root: &Path, storage: &Path) -> PathBuf {
+fn managed_root(root: &Path, storage: &Path) -> PathBuf {
     let parent = if storage == root.join("Instances") {
         root
     } else {
         storage
     };
-    parent
-        .join("Runtimes")
-        .join(format!("{BOARD}-{BUILD}-{DIGEST}-v1"))
+    parent.join("Runtimes")
+}
+
+fn managed_name(board: &str, build: &str, digest: &str) -> String {
+    format!("{board}-{build}-{digest}-v1")
 }
 
 // Unlike instances, a linked system may live on a read-only external disk.
@@ -105,7 +106,7 @@ pub fn catalog<'a>(
         Ok(entries) => entries,
         Err(error) => return json!({"ok":false, "error":error}),
     };
-    let managed = managed_path(root, storage);
+    let managed = managed_root(root, storage);
     let mut runtimes = Vec::new();
     // Probe each path once. An old instance and a newer explicit registration
     // can refer to different manifests at the same location. Only publish a
@@ -126,39 +127,66 @@ pub fn catalog<'a>(
         include(&path, &id);
     }
     // Also discover a managed install published before registration completed.
-    if !checked.contains_key(&managed)
-        && let Ok(runtime) = quick_check(&managed)
+    if storage::directory(&managed).as_ref() == Some(&managed)
+        && let Ok(entries) = fs::read_dir(&managed)
     {
-        runtimes.push(runtime);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some((_, digest)) = name.strip_suffix("-v1").and_then(|s| s.rsplit_once('-'))
+            else {
+                continue;
+            };
+            if digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && !checked.contains_key(&path)
+                && let Ok(runtime) = quick_check(&path)
+                && name == managed_name(&runtime.board, &runtime.build, digest)
+            {
+                runtimes.push(runtime);
+            }
+        }
     }
-    runtimes.sort_by_key(|r| r.path != managed);
-    let existing = runtimes
-        .iter()
-        .find(|r| r.version == VERSION && r.build == BUILD)
-        .map(|r| r.path.as_path())
-        .unwrap_or_else(|| Path::new(""));
-    json!({"ok":true, "device":"MacBookAir10,1", "board":BOARD, "version":VERSION,
-           "build":BUILD, "size":SIZE, "sha256":DIGEST, "url":URL, "runtime":existing,
-           "runtimes":runtimes})
+    runtimes.sort_by_key(|r| (!r.path.starts_with(&managed), r.path.clone()));
+    if !runtimes.is_empty() {
+        let models = online::cached_models(root);
+        for runtime in &mut runtimes {
+            runtime.label = Some(
+                models
+                    .get(&runtime.board)
+                    .cloned()
+                    .unwrap_or_else(|| Model {
+                        model: runtime.board.clone(),
+                        variant: None,
+                    }),
+            );
+        }
+    }
+    json!({"ok":true,"runtimes":runtimes})
 }
 
-fn known(info: &IpswInfo) -> bool {
-    info.board == BOARD
-        && info.build == BUILD
-        && info.version == VERSION
-        && info.size == SIZE
+fn matches(info: &IpswInfo, release: &Release) -> bool {
+    info.board.eq_ignore_ascii_case(&release.board)
+        && info.build == release.build
+        && info.version == release.version
+        && info.size == release.size
         && info.has_device_tree
         && info.has_system_cryptex
         && info.has_app_cryptex
         && info.trust_caches == 3
 }
 
-pub fn inspect(ipsw: &Path) -> Result<Value> {
-    let info = ipsw::inspect(ipsw, BOARD).map_err(|_| "invalid_ipsw")?;
-    Ok(
-        json!({"ok":true, "version":info.version, "build":info.build, "board":info.board,
-              "size":info.size, "known":known(&info)}),
-    )
+pub fn inspect(root: &Path, ipsw: &Path, lookup: bool) -> Result<Value> {
+    let release = online::local(root, ipsw, lookup)?;
+    let info = ipsw::inspect(ipsw, &release.board).map_err(|_| "invalid_ipsw")?;
+    if !matches(&info, &release) {
+        return Err("invalid_ipsw");
+    }
+    let mut result = json!(release);
+    result["ok"] = true.into();
+    Ok(result)
 }
 
 fn valid_cache(path: &Path, part: &ManifestSubcache, cache: &ManifestCacheSummary) -> bool {
@@ -215,7 +243,7 @@ fn valid_cache(path: &Path, part: &ManifestSubcache, cache: &ManifestCacheSummar
 fn required_files(dir: &Path, m: &PrepManifest) -> bool {
     if m.schema_version != 1
         || !m.data_initialized
-        || m.device_class != BOARD
+        || !online::valid_board(&m.device_class.to_ascii_lowercase())
         || m.product_version.is_empty()
         || m.product_build_version.is_empty()
         || m.static_trust_cache_sha256.is_none()
@@ -272,6 +300,8 @@ pub fn quick_check(path: &Path) -> Result<Runtime> {
     Ok(Runtime {
         id: format!("{:x}", Sha256::digest(&bytes)),
         path: path.to_owned(),
+        board: manifest.device_class.to_ascii_lowercase(),
+        label: None,
         version: manifest.product_version,
         build: manifest.product_build_version,
     })
@@ -287,11 +317,11 @@ pub fn verify(path: &Path, events: Events) -> Result<Runtime> {
     Ok(runtime)
 }
 
-fn verify_source(mut source: &File, events: Events) -> Result<()> {
+fn verify_source(mut source: &File, release: &Release, events: Events) -> Result<()> {
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 4 << 20];
     let mut done = 0_u64;
-    events.emit(json!({"stage":"hash","done":0,"total":SIZE}));
+    events.emit(json!({"stage":"hash","done":0,"total":release.size}));
     loop {
         let read = source.read(&mut buffer).map_err(|_| "invalid_ipsw")?;
         if read == 0 {
@@ -299,11 +329,11 @@ fn verify_source(mut source: &File, events: Events) -> Result<()> {
         }
         hash.update(&buffer[..read]);
         done += read as u64;
-        if done.is_multiple_of(64 << 20) || done == SIZE {
-            events.emit(json!({"stage":"hash","done":done,"total":SIZE}));
+        if done.is_multiple_of(64 << 20) || done == release.size {
+            events.emit(json!({"stage":"hash","done":done,"total":release.size}));
         }
     }
-    if done != SIZE || format!("{:x}", hash.finalize()) != DIGEST {
+    if done != release.size || format!("{:x}", hash.finalize()) != release.sha256 {
         return Err("hash_mismatch");
     }
     Ok(())
@@ -313,6 +343,7 @@ pub fn install(
     root: &Path,
     storage: &Path,
     ipsw: &Path,
+    selection: Option<&Release>,
     allow_network: bool,
     events: Events,
 ) -> Result<Runtime> {
@@ -328,21 +359,30 @@ pub fn install(
         open.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
     }
     let source = open.open(ipsw).map_err(|_| "invalid_ipsw")?;
-    let identity = ipsw::inspect(ipsw, BOARD).map_err(|_| "invalid_ipsw")?;
-    if !known(&identity) {
+    let release = match selection {
+        Some(selected) => online::resolve(root, selected)?,
+        None => online::local(root, ipsw, allow_network)?,
+    };
+    let board = &release.board;
+    let digest = &release.sha256;
+    let identity = ipsw::inspect(ipsw, board).map_err(|_| "invalid_ipsw")?;
+    if !matches(&identity, &release) {
         return Err("unverified_source");
     }
-    let _lock = storage::lock(&root.join(format!("{DIGEST}.lock")), false)?;
-    let final_path = managed_path(root, storage);
+    let _lock = storage::lock(&root.join(format!("{digest}.lock")), false)?;
+    let final_path = managed_root(root, storage).join(managed_name(board, &release.build, digest));
     let parent = final_path.parent().unwrap();
     fs::create_dir_all(parent).map_err(|_| "invalid_storage")?;
     if storage::directory(parent).as_deref() != Some(parent) {
         return Err("invalid_storage");
     }
-    verify_source(&source, events)?;
+    verify_source(&source, &release, events)?;
     if final_path.exists() {
         let current = verify(&final_path, events)?;
-        if current.version != VERSION || current.build != BUILD {
+        if current.version != release.version
+            || current.build != release.build
+            || current.board != *board
+        {
             return Err("runtime_changed");
         }
         return Ok(current);
@@ -354,8 +394,8 @@ pub fn install(
         return Err("no_space");
     }
     events.stage("prepare");
-    let cache = root.join("Cache").join(format!("{DIGEST}.fcs.pem"));
-    let dependency = wsm_fwprep::prepare_wkms(ipsw, BOARD, &cache, allow_network)
+    let cache = root.join("Cache").join(format!("{digest}.fcs.pem"));
+    let dependency = wsm_fwprep::prepare_wkms(ipsw, board, &cache, allow_network)
         .map_err(|_| "network_error")?
         .ok_or("network_required")?;
     let stage = tempfile::Builder::new()
@@ -365,7 +405,7 @@ pub fn install(
     let opts = InstallOptions {
         ipsw_path: ipsw.to_owned(),
         out_dir: stage.path().to_owned(),
-        board: BOARD.into(),
+        board: board.clone(),
         aea_key: None,
         fcs_key_pem: Some(dependency),
         cryptex_dmg_override: None,
@@ -386,7 +426,10 @@ pub fn install(
         _ => "install_failed",
     })?;
     let mut runtime = verify(stage.path(), events)?;
-    if runtime.version != VERSION || runtime.build != BUILD {
+    if runtime.version != release.version
+        || runtime.build != release.build
+        || runtime.board != *board
+    {
         return Err("runtime_changed");
     }
     fs::rename(stage.path(), &final_path).map_err(|_| "install_failed")?;

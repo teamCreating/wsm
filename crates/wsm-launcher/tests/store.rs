@@ -128,6 +128,73 @@ fn create(root: &Path) -> Value {
 }
 
 #[test]
+fn download_threads_default_to_six_and_survive_relaunch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let list = || request(root, json!({"op":"list"}));
+    let state = list();
+    assert_eq!(state["downloadThreads"], 6);
+    for threads in [1, 16, 8, 0, 17] {
+        let result = request(
+            root,
+            json!({"op":"settings","storage":state["storage"],"downloadThreads":threads}),
+        );
+        if (1..=16).contains(&threads) {
+            assert_eq!(list()["downloadThreads"], threads);
+        } else {
+            assert_eq!(result["error"], "invalid_threads");
+            assert_eq!(list()["downloadThreads"], 8);
+        }
+    }
+}
+
+#[test]
+fn firmware_catalog_keeps_distinct_model_and_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (board, build) in [
+        ("j293ap", "25D123"),
+        ("j575cap", "26C62"),
+        ("j833ctap", "26C91"),
+    ] {
+        let path = root.join(board);
+        prepared(&path);
+        let file = path.join("manifest.json");
+        let mut m: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        m["device_class"] = json!(board);
+        m["product_build_version"] = json!(build);
+        fs::write(&file, m.to_string()).unwrap();
+        let response = request(root, json!({"op":"prepareFirmware","runtime":path}));
+        assert_eq!(response["board"], board, "{response}");
+        assert_eq!(response["build"], build);
+    }
+    let catalog = || request(root, json!({"op":"catalog"}));
+    let original = catalog();
+    let rows = original["runtimes"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["model"] == row["board"]));
+    assert!(rows.iter().all(|row| row.get("variant").is_none()));
+
+    let devices = root.join("WSM/IpswCatalog/devices.json");
+    fs::create_dir_all(devices.parent().unwrap()).unwrap();
+    let cache = json!([
+        {"identifier":"MacBookPro17,1","boardconfig":"J293AP","name":"MacBook Pro (M1, 2020)"},
+        {"identifier":"Mac16,9","boardconfig":"J575cAP","name":"Mac Studio (2025)"},
+        {"identifier":"Mac15,14","boardconfig":"J575dAP","name":"Mac Studio (2025)"},
+        {"identifier":"iPhone18,2","boardconfig":"J833ctAP","name":"Phone"}
+    ]);
+    fs::write(&devices, cache.to_string()).unwrap();
+    let mut expected = original.clone();
+    expected["runtimes"][0]["model"] = cache[0]["name"].clone();
+    expected["runtimes"][1]["model"] = cache[1]["name"].clone();
+    expected["runtimes"][1]["variant"] = cache[1]["identifier"].clone();
+    assert_eq!(catalog(), expected);
+
+    fs::write(&devices, b"invalid").unwrap();
+    assert_eq!(catalog(), original);
+}
+
+#[test]
 fn firmware_registration_survives_restart_without_creating_an_instance() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -137,15 +204,15 @@ fn firmware_registration_survives_restart_without_creating_an_instance() {
     let register = || request(root, json!({"op":"prepareFirmware","runtime":runtime}));
     let empty = catalog();
     assert_eq!(empty["runtimes"], json!([]));
-    assert_eq!(empty["runtime"], "");
+    assert!(empty.get("url").is_none());
     let response = register();
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(register(), response);
     let manifest = fs::read(runtime.join("manifest.json")).unwrap();
-    let entry = json!({
+    let mut entry = json!({
         "runtime":response["runtime"],
         "runtimeId":format!("{:x}", Sha256::digest(&manifest)),
-        "version":"27.3", "build":"26C62"
+        "version":"27.3", "build":"26C62", "board":"j313ap"
     });
     assert_eq!(
         Path::new(entry["runtime"].as_str().unwrap())
@@ -158,7 +225,7 @@ fn firmware_registration_survives_restart_without_creating_an_instance() {
     assert_eq!(response, expected);
     assert_eq!(request(root, json!({"op":"list"}))["instances"], json!([]));
     let linked = catalog();
-    assert_eq!(linked["runtime"], response["runtime"]);
+    entry["model"] = json!("MacBook Air (M1, Late 2020)");
     assert_eq!(linked["runtimes"], json!([entry]));
     let offline = root.join("offline");
     fs::rename(&runtime, &offline).unwrap();
@@ -175,6 +242,45 @@ fn firmware_registration_survives_restart_without_creating_an_instance() {
 }
 
 #[test]
+fn firmware_actions_reject_a_replaced_catalog_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let runtime = root.join("系统");
+    prepared(&runtime);
+    let link = || request(root, json!({"op":"prepareFirmware","runtime":runtime}));
+    let catalog = || request(root, json!({"op":"catalog"}));
+    assert_eq!(link()["ok"], true);
+    let row = catalog()["runtimes"][0].clone();
+    let check = || {
+        request(
+            root,
+            json!({"op":"prepareFirmware","runtime":row["runtime"],"runtimeId":row["runtimeId"]}),
+        )
+    };
+    let create = || {
+        request(
+            root,
+            json!({"op":"create","name":"工作室","runtime":row["runtime"],"runtimeId":row["runtimeId"]}),
+        )
+    };
+    assert_eq!(check()["runtimeId"], row["runtimeId"]);
+    let snapshot = create();
+    assert_eq!(snapshot["instances"][0]["runtimeId"], row["runtimeId"]);
+
+    let file = runtime.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    manifest["device_class"] = json!("j293ap");
+    fs::write(file, manifest.to_string()).unwrap();
+    assert_eq!(check()["error"], "runtime_changed");
+    assert_eq!(create()["error"], "runtime_changed");
+    assert_eq!(request(root, json!({"op":"list"})), snapshot);
+    assert_eq!(catalog()["runtimes"], json!([]));
+    let replacement = link();
+    assert_eq!(replacement["board"], "j293ap");
+    assert_ne!(replacement["runtimeId"], row["runtimeId"]);
+}
+
+#[test]
 fn firmware_catalog_prefers_managed_system_and_rechecks_registered_identities() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -182,17 +288,24 @@ fn firmware_catalog_prefers_managed_system_and_rechecks_registered_identities() 
     let runtime = root.join("系统");
     prepared(&runtime);
     let instance = create(root);
-    let managed = root.join("WSM/Runtimes").join(format!(
-        "j313ap-26C62-{}-v1",
-        catalog()["sha256"].as_str().unwrap()
-    ));
+    let managed = root
+        .join("WSM/Runtimes")
+        .join(format!("j313ap-26C62-{}-v1", "a".repeat(64)));
     prepared(&managed);
     let discovered = catalog();
     assert_eq!(discovered["runtimes"].as_array().unwrap().len(), 2);
-    assert_eq!(discovered["runtime"], discovered["runtimes"][0]["runtime"]);
+    assert_eq!(
+        Path::new(discovered["runtimes"][0]["runtime"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        managed.canonicalize().unwrap()
+    );
     assert_eq!(discovered["runtimes"][1]["runtime"], instance["runtime"]);
     let register = |path: &Path| request(root, json!({"op":"prepareFirmware","runtime":path}));
-    assert_eq!(register(&managed)["runtime"], discovered["runtime"]);
+    assert_eq!(
+        register(&managed)["runtime"],
+        discovered["runtimes"][0]["runtime"]
+    );
     assert_eq!(register(&runtime)["runtime"], instance["runtime"]);
     assert_eq!(catalog(), discovered);
 
@@ -211,7 +324,7 @@ fn firmware_catalog_prefers_managed_system_and_rechecks_registered_identities() 
         "runtime_changed"
     );
     fs::rename(&managed, root.join("offline")).unwrap();
-    assert_eq!(catalog()["runtime"], "");
+    assert_eq!(catalog()["runtimes"].as_array().unwrap().len(), 1);
     assert_eq!(catalog()["runtimes"][0]["build"], "another-build");
 }
 
@@ -259,8 +372,8 @@ fn shared_runtime_independent_data_selection_and_recovery() {
     assert_ne!(a["data"], b["data"]);
     assert_eq!(a["runtimeId"], b["runtimeId"]);
     let catalog = request(root, json!({"op":"catalog"}));
-    assert_eq!(catalog["runtime"], a["runtime"]);
-    assert_eq!(catalog["build"], a["build"]);
+    assert_eq!(catalog["runtimes"][0]["runtime"], a["runtime"]);
+    assert_eq!(catalog["runtimes"][0]["build"], a["build"]);
     let run = request(root, json!({"op":"launch","id":a["id"]}));
     assert_eq!(run["instance"], a);
     assert_eq!(request(root, json!({"op":"list"}))["selected"], b["id"]);

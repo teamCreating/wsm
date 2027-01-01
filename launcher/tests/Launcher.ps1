@@ -2,9 +2,12 @@
 # Run against a staged copy. Never switches desktops or sends global input.
 param(
     [string]$Directory = (Join-Path $PSScriptRoot '../../target/launcher'),
+    [string]$RuntimeDirectory = '',
     [string]$Worker = ''
 )
 $ErrorActionPreference = 'Stop'
+# Checking a prepared system reads every shared cache in full.
+$verifySeconds = if ($RuntimeDirectory) { 300 } else { 0 }
 $exe = (Resolve-Path -LiteralPath (Join-Path $Directory 'Wsm.Launcher.exe')).Path
 if (Get-Process -Name Wsm.Launcher -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
     Write-Output 'Skipped because this copy of Wsm.Launcher is already running.'
@@ -51,6 +54,18 @@ public static class LauncherFixture {
         int tid = GetWindowThreadProcessId(h, IntPtr.Zero);
         return tid != 0 && GetGUIThreadInfo(tid, ref info) && info.active == h && GetAncestor(info.focus, 2) == h;
     }
+    public static void OpenContextMenu(IntPtr window) {
+        var info = new GuiInfo { size = Marshal.SizeOf(typeof(GuiInfo)) };
+        int tid = GetWindowThreadProcessId(window, IntPtr.Zero);
+        if (tid == 0 || !GetGUIThreadInfo(tid, ref info) ||
+            GetAncestor(info.active, 2) != window || GetAncestor(info.focus, 2) != window)
+            throw new Exception("Test window does not have focus");
+        // VK_APPS on this desktop's focused XAML input window only.
+        var key = new IntPtr(0x5d);
+        if (!PostMessage(info.focus, 0x100, key, new IntPtr(0x015d0001)) ||
+            !PostMessage(info.focus, 0x101, key, new IntPtr(unchecked((int)0xc15d0001))))
+            throw new Exception("Context menu key failed");
+    }
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool CreateProcess(string exe, StringBuilder args, IntPtr p, IntPtr t, bool inherit,
         int flags, IntPtr env, string cwd, ref Startup startup, out Child child);
@@ -69,7 +84,7 @@ public static class LauncherFixture {
             return String.Format("{0:x8}{1:x8}{2:x8}", info[7],info[11],info[12]);
         }
     }
-    public static int Run(string name, string exe, string args) {
+    public static int Run(string name, string exe, string args, uint timeoutMs) {
         var z = IntPtr.Zero;
         var desktop = CreateDesktop(name,z,z,0,0x1ff,z);
         if (desktop == z) throw new Win32Exception();
@@ -81,7 +96,7 @@ public static class LauncherFixture {
             CloseHandle(child.thread);
             try {
                 int code;
-                if (WaitForSingleObject(child.process,180000) != 0 || !GetExitCodeProcess(child.process,out code))
+                if (WaitForSingleObject(child.process,timeoutMs) != 0 || !GetExitCodeProcess(child.process,out code))
                     throw new Exception("UI test timed out");
                 return code;
             } finally { CloseHandle(child.process); }
@@ -96,7 +111,10 @@ if (!$Worker) {
     [void][IO.Directory]::CreateDirectory($scratch)
     $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $cmd = '"{0}" -NoProfile -NonInteractive -File "{1}" -Directory "{2}" -Worker {3}' -f $shell,$PSCommandPath,(Split-Path $exe),$token
-    $code = [LauncherFixture]::Run($token,$shell,$cmd)
+    if ($RuntimeDirectory) {
+        $cmd += ' -RuntimeDirectory "{0}"' -f (Resolve-Path -LiteralPath $RuntimeDirectory).Path
+    }
+    $code = [LauncherFixture]::Run($token,$shell,$cmd,((180 + $verifySeconds) * 1000))
     Write-Output "Fixture $scratch"
     Get-Content -LiteralPath (Join-Path $scratch 'result.log') -Encoding UTF8
     if ($code) { throw "Launcher UI test failed ($code)" }
@@ -124,8 +142,8 @@ function New-InstanceFixture($name) {
     Write-Fixture (Join-Path $dir 'instance.json') $obj
     return $obj
 }
-function Wait-UiState($description, [scriptblock]$condition) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+function Wait-UiState($description, [scriptblock]$condition, [int]$seconds = 12) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
     do {
         if ($app.HasExited) { throw "Exited with $($app.ExitCode) while waiting for $description" }
         try {
@@ -147,6 +165,32 @@ function Find-UiControl($window, $id) {
 function Get-UiControl($window, $id) { Wait-UiState $id { Find-UiControl $window $id } }
 function Invoke-UiButton($window, $id) {
     (Get-UiControl $window $id).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+function Find-UiPopupItem($id) {
+    $owner = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$app.Id)
+    foreach ($root in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children',$owner)) {
+        $item = Find-UiControl $root $id
+        if ($item -and !$item.Current.IsOffscreen) { return $item }
+    }
+}
+function Invoke-FirmwareMenu($id) {
+    $row = Get-UiControl $main 'RuntimeItem'
+    if ((Get-UiControl $row 'SystemPath').Current.Name -ne $RuntimeDirectory) { throw 'Unexpected firmware path' }
+    foreach ($action in 'UseFirmware','CheckFirmware') {
+        if (Find-UiControl $row $action) { throw "Inline firmware action $action" }
+    }
+    $row.SetFocus()
+    [void](Wait-UiState 'focused firmware item' { $row.Current.HasKeyboardFocus })
+    [LauncherFixture]::OpenContextMenu($main.Current.NativeWindowHandle)
+    foreach ($action in 'UseFirmware','CheckFirmware') {
+        $item = Wait-UiState "firmware context menu $action" { Find-UiPopupItem $action }
+        if ($item.Current.ControlType -ne [Windows.Automation.ControlType]::MenuItem -or
+            $item.Current.Name -ne $strings.SelectSingleNode("/root/data[@name='$action.Text']/value").InnerText) {
+            throw "Unexpected menu item $action"
+        }
+        if ($action -eq $id) { $selected = $item }
+    }
+    $selected.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 function Select-UiPage($item) { $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
 function Get-UiValue($window, $id) {
@@ -175,7 +219,8 @@ function Start-UiFixture {
     $script:main = Wait-UiState 'launcher' { Get-UiWindows | Select-Object -First 1 }
 }
 function Confirm-UiExit {
-    if (!$app.WaitForExit(8000) -or $app.ExitCode) { throw 'Launcher failed to exit cleanly' }
+    if (!$app.WaitForExit(8000)) { throw 'Timed out waiting for launcher exit' }
+    if ($app.ExitCode) { throw "Launcher exited with code $($app.ExitCode)" }
 }
 function Open-UiEditor($name) {
     Invoke-UiButton $main 'Edit'
@@ -209,25 +254,55 @@ function Get-UiCreation {
     }
 }
 function Select-UiSource($window, $key) {
-    $combo = Get-UiControl $window 'Source'
-    $popup = $combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
-    $label = $strings.SelectSingleNode("/root/data[@name='$key.Content']/value").InnerText
-    $filter = [Windows.Automation.AndCondition]::new(
-        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$label),
-        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty,$true))
-    $owner = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$app.Id)
-    $popup.Expand()
-    $item = Wait-UiState "source $key" {
-        $match = $combo.FindFirst('Descendants',$filter)
-        if ($match) { return $match }
-        # WinUI can host the drop-down in a separate popup window.
-        foreach ($root in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children',$owner)) {
-            $match = $root.FindFirst('Descendants',$filter)
-            if ($match) { return $match }
-        }
+    $choice = Get-UiControl $window $key
+    $pattern = $choice.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
+    $pattern.Select()
+    [void](Wait-UiState "active source $key" { $pattern.Current.IsSelected })
+}
+function Confirm-UiOnlineSource($window) {
+    $online = Get-UiControl $window 'Online'
+    if (!$online.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) {
+        throw 'Expected online download by default'
     }
-    Select-UiPage $item
-    if ($popup.Current.ExpandCollapseState -eq 'Expanded') { $popup.Collapse() }
+    $device = Get-UiControl $window 'Device'
+    $version = Get-UiControl $window 'Version'
+    $browse = Get-UiControl $window 'BrowseStorage'
+    $storageBox = Get-UiControl $window 'Storage'
+    $local = Get-UiControl $window 'Local'
+    $prepared = Get-UiControl $window 'Prepared'
+    foreach ($combo in $device,$version) {
+        if ($combo.Current.ControlType -ne [Windows.Automation.ControlType]::ComboBox) { throw 'Expected a combo box' }
+    }
+    [void](Wait-UiState 'device left of version in the same row' {
+        $left = $device.Current.BoundingRectangle
+        $right = $version.Current.BoundingRectangle
+        # ComboBox includes the focus outline on both sides in its UIA bounds.
+        $outline = $storageBox.Current.BoundingRectangle.Left - $left.Left
+        $left.Width -gt 0 -and $right.Width -gt 0 -and $left.Right -le $right.Left -and
+            [Math]::Abs($right.Right - $browse.Current.BoundingRectangle.Right - $outline) -le 2 -and
+            [Math]::Abs($left.Top - $right.Top) -le 1
+    })
+    [void](Wait-UiState 'source choices in reading order' {
+        $a = $online.Current.BoundingRectangle
+        $b = $local.Current.BoundingRectangle
+        $c = $prepared.Current.BoundingRectangle
+        ($a.Right -le $b.Left -and $b.Right -le $c.Left) -or
+            ($a.Bottom -le $b.Top -and $b.Bottom -le $c.Top)
+    })
+    if ($version.Current.IsEnabled) { throw 'Version enabled before a device was selected' }
+    foreach ($id in 'ReloadOnline','ChangeDevice','ChoiceTitle','Search','Choices','CachedNotice','Network') {
+        if (Find-UiControl $window $id) { throw "Unexpected online control $id" }
+    }
+}
+function Find-UiNameTip {
+    # WinUI can host a TeachingTip in a separate popup.
+    $title = $strings.SelectSingleNode("/root/data[@name='NameRequired']/value").InnerText
+    $owner = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$app.Id)
+    $label = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$title)
+    foreach ($root in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children',$owner)) {
+        $tip = $root.FindFirst('Descendants',$label)
+        if ($tip -and !$tip.Current.IsOffscreen) { return $tip }
+    }
 }
 function Confirm-UiValidation($window, $button, $key) {
     $text = $strings.SelectSingleNode("/root/data[@name='Error_$key']/value").InnerText
@@ -261,15 +336,87 @@ try {
     })
     Invoke-UiButton $main 'ManageFirmware'
     [void](Get-UiControl $main 'FirmwareCatalog')
-    [void](Wait-UiState 'firmware folder picker fully inside the page' {
+    $empty = Get-UiControl $main 'EmptyLabel'
+    $add = Get-UiControl $main 'AddFirmware'
+    if ($empty.Current.Name -ne $strings.SelectSingleNode("/root/data[@name='FirmwareEmpty.Text']/value").InnerText) {
+        throw 'Incorrect firmware empty state'
+    }
+    [void](Wait-UiState 'add action centered below the empty state' {
+        $label = $empty.Current.BoundingRectangle
+        $button = $add.Current.BoundingRectangle
+        $add.Current.IsEnabled -and $label.Width -gt 0 -and $button.Width -gt 0 -and $label.Bottom -le $button.Top -and
+            [Math]::Abs(($label.Left + $label.Right) - ($button.Left + $button.Right)) -le 2
+    })
+    if (Find-UiControl $main 'BrowseSource') { throw 'Add form is visible before invocation' }
+    Invoke-UiButton $main 'AddFirmware'
+    [void](Get-UiControl $main 'PrimaryButton')
+    if (@(Get-UiWindows).Count -ne 1) { throw 'Adding firmware opened a separate window' }
+    Confirm-UiOnlineSource $main
+    $bounds = $main.Current.BoundingRectangle
+    [LauncherFixture]::Resize($main.Current.NativeWindowHandle, 385, 580)
+    [void](Wait-UiState 'compact firmware form' { (Find-UiControl $main 'Storage').Current.BoundingRectangle.Width -lt 260 })
+    Confirm-UiOnlineSource $main
+    [LauncherFixture]::Resize($main.Current.NativeWindowHandle, $bounds.Width, $bounds.Height)
+    Select-UiSource $main 'Prepared'
+    [void](Wait-UiState 'firmware folder picker fully inside the dialog' {
         $browse = (Get-UiControl $main 'BrowseSource').Current.BoundingRectangle
         $bounds = $main.Current.BoundingRectangle
         !$browse.IsEmpty -and $browse.Width -ge 30 -and $browse.Right -lt $bounds.Right
     })
+    Confirm-UiValidation $main 'PrimaryButton' 'invalid_runtime'
+    Invoke-UiButton $main 'CloseButton'
+    [void](Wait-UiState 'cancel firmware' { !(Find-UiControl $main 'BrowseSource') })
     Invoke-UiButton $main 'PART_BackButton'
     [void](Get-UiControl $main 'WelcomeTitle')
+    if ($RuntimeDirectory) {
+        # Register the reference in the temporary index only. Do not create
+        # an instance or modify any files in the supplied runtime directory.
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [IO.File]::ReadAllBytes((Join-Path $RuntimeDirectory 'manifest.json'))
+            $digest = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()
+            $manifest = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+        } finally { $sha.Dispose() }
+        Write-Fixture (Join-Path $env:LOCALAPPDATA 'WSM/runtimes.json') @{ $RuntimeDirectory=$digest }
+    }
     Select-UiPage (Get-UiControl $main 'Firmware')
     [void](Get-UiControl $main 'FirmwareCatalog')
+    if ($RuntimeDirectory) {
+        $model = Get-UiControl $main 'SystemName'
+        $version = Get-UiControl $main 'SystemVersion'
+        [void](Wait-UiState 'separate model and version columns' {
+            $model.Current.Name -and $version.Current.Name -and !(Find-UiControl $main 'EmptyLabel') -and
+                $model.Current.BoundingRectangle.Right -lt $version.Current.BoundingRectangle.Left
+        })
+        $oldRow = (Get-UiControl $main 'RuntimeItem').GetRuntimeId() -join ','
+        $ready = $strings.SelectSingleNode("/root/data[@name='FirmwareReady']/value").InnerText -f
+            $manifest.product_version, $manifest.product_build_version
+        $label = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$ready)
+        Invoke-FirmwareMenu 'CheckFirmware'
+        [void](Wait-UiState 'firmware verification' {
+            $message = $main.FindFirst('Descendants',$label)
+            $message -and !$message.Current.IsOffscreen
+        } $verifySeconds)
+        [void](Wait-UiState 'refreshed firmware row' {
+            $row = Find-UiControl $main 'RuntimeItem'
+            $row -and $row.Current.IsEnabled -and ($row.GetRuntimeId() -join ',') -ne $oldRow
+        })
+        if (@(Get-UiWindows).Count -ne 1) { throw 'Verification opened a window' }
+        if (Test-Path -LiteralPath $library) {
+            $state = Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json
+            if ($state.instances.Count) { throw 'Verification registered an instance' }
+        }
+        if (Get-ChildItem -LiteralPath $storage -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'Data') }) {
+            throw 'Verification created an instance data volume'
+        }
+        Invoke-FirmwareMenu 'UseFirmware'
+        $linked = Get-UiCreation
+        if (!(Get-UiControl $linked 'Prepared').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -or
+            (Get-UiValue $linked 'Path').Current.Value -ne $RuntimeDirectory) { throw 'Selected runtime was lost' }
+        Invoke-UiButton $linked 'Cancel'
+        [void](Wait-UiState 'cancel linked creation' { @(Get-UiWindows).Count -eq 1 })
+        Write-Result 'Firmware row layout, verification and reuse from the refreshed context menu passed'
+    }
     Invoke-UiButton $main 'PART_BackButton'
     [void](Get-UiControl $main 'WelcomeTitle')
     Write-Result 'Home actions, firmware navigation and back navigation passed'
@@ -281,27 +428,41 @@ try {
     [LauncherFixture]::Move($create.Current.NativeWindowHandle, 45, 41)
     $moved = $create.Current.BoundingRectangle
     $runtimeLabel = $strings.SelectSingleNode("/root/data[@name='RuntimeFolder']/value").InnerText
-    if ((Get-UiControl $create 'Path').Current.Name -ne $runtimeLabel) { throw 'Unexpected initial system source' }
+    Confirm-UiOnlineSource $create
     (Get-UiValue $create 'Name').SetValue('Unsaved draft')
-    Select-UiSource $create 'Online'
-    [void](Get-UiControl $create 'Estimate')
     Select-UiSource $create 'Local'
     [void](Wait-UiState 'IPSW source' {
         (Find-UiControl $create 'Path').Current.Name -eq $strings.SelectSingleNode("/root/data[@name='FilePath']/value").InnerText
     })
+    if (Find-UiControl $create 'Network') { throw 'Unexpected network option for local IPSW' }
     Select-UiSource $create 'Prepared'
     [void](Wait-UiState 'prepared source' {
         (Find-UiControl $create 'Path').Current.Name -eq $runtimeLabel
     })
     if ((Get-UiValue $create 'Name').Current.Value -ne 'Unsaved draft') { throw 'Changing source reset the name' }
-    (Get-UiValue $create 'Name').SetValue('')
-    Confirm-UiValidation $create 'Create' 'invalid_name'
-    (Get-UiValue $create 'Name').SetValue('Unsaved draft')
+    $before = (Get-UiControl $create 'Create').Current.BoundingRectangle
+    foreach ($blank in '', [string][char]0x3000) {
+        (Get-UiValue $create 'Name').SetValue($blank)
+        Invoke-UiButton $create 'Create'
+        [void](Wait-UiState 'name tip and keyboard focus' {
+            (Find-UiControl $create 'Name').Current.HasKeyboardFocus -and (Find-UiNameTip)
+        })
+        if ((Get-UiControl $create 'Create').Current.BoundingRectangle -ne $before) { throw 'Name validation shifted layout' }
+        (Get-UiValue $create 'Name').SetValue('Unsaved draft')
+        [void](Wait-UiState 'name tip dismissed after typing' { !(Find-UiNameTip) })
+    }
     Confirm-UiValidation $create 'Create' 'invalid_runtime'
     $missing = Join-Path $env:LOCALAPPDATA 'missing'
     (Get-UiValue $create 'Path').SetValue($missing)
     Select-UiPage (Get-UiControl $main 'Settings')
-    [void](Get-UiControl $main 'Save')
+    $threads = (Get-UiControl $main 'DownloadThreads').GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+    if ($threads.Current.Value -ne 6) { throw 'Unexpected download thread default' }
+    $threads.SetValue(8)
+    Invoke-UiButton $main 'Save'
+    [void](Wait-UiState 'saved download thread setting' {
+        (Test-Path -LiteralPath $library) -and
+            (Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json).downloadThreads -eq 8
+    })
     Invoke-UiButton $main 'PART_BackButton'
     [void](Get-UiControl $main 'NewInstance')
     $again = Open-UiCreation

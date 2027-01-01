@@ -60,6 +60,21 @@ struct Fake {
     }
 };
 
+// Fail the first batch before committing any bytes. All launched requests
+// finish before Transfer returns, so this also checks the concurrency limit.
+struct FirstBatch {
+    static constexpr uint64_t total = (maxDownloadThreads + 1) * chunk;
+    mutable std::atomic_uint requests{};
+
+    Body get(uint64_t start, uint64_t end, std::wstring const&, bool ranged) const {
+        check(ranged);
+        if (!end) return {{206, L"1", L"bytes 0-0/" + std::to_wstring(total), {}}, 1, 0};
+        check(start % chunk == 0 && end == start + chunk - 1);
+        ++requests;
+        error("download_network");
+    }
+};
+
 void runTests(fs::path const& root) {
     for (auto invalid : {L"http://updates.cdn-apple.com/f", L"//elsewhere/f",
                          L"https://updates.cdn-apple.com.invalid/f", L"/x\r\nRange: bytes=0-1",
@@ -72,6 +87,16 @@ void runTests(fs::path const& root) {
     auto result = downloadDir / L"firmware.ipsw";
     auto partial = downloadDir / L"firmware.part";
     std::atomic_bool paused{};
+    for (unsigned threads : {1u, 6u, 16u}) {
+        FirstBatch batch;
+        Transfer test{url, digest, FirstBatch::total, root, paused, {}, 0};
+        if (threads != 6) test.parallel = threads;
+        expect("download_network", [&] { test.run(batch); });
+        check(batch.requests == threads);
+    }
+    for (unsigned threads : {0u, 17u}) {
+        expect("invalid_threads", [&] { download(url, digest, length, root.wstring(), paused, {}, threads); });
+    }
     auto transfer = [&](Fake const& fake, Progress progress = {}) {
         return Transfer{url, digest, length, root, paused, std::move(progress), 0}.run(fake);
     };
