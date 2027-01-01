@@ -18,6 +18,7 @@ const TIMED_OUT: u32 = 49;
 
 #[derive(Default)]
 pub(super) struct DisplayState {
+    pub(super) mode: DisplayMode,
     pub(super) last: Option<crate::surface::Presentation>,
     pub(super) last_cursor: Option<crate::surface::CursorPresentation>,
     next_id: u32,
@@ -206,6 +207,12 @@ impl DisplayState {
 }
 
 impl Kernel {
+    pub(crate) fn set_initial_display(&self, mode: DisplayMode) {
+        let mut state = self.state.lock().unwrap();
+        debug_assert!(state.tasks.is_empty());
+        state.display.mode = mode;
+    }
+
     pub(super) fn display(
         &self,
         mut state: MutexGuard<State>,
@@ -219,6 +226,7 @@ impl Kernel {
             }
             let display = &mut state.display;
             let timeout = match req {
+                Display::Mode => return Ok(Reply::DisplayMode(display.mode)),
                 Display::Create(desc) => return display.create(task, desc),
                 Display::Lookup(id) => return display.lookup(task, id),
                 Display::Port(id) => {
@@ -354,6 +362,7 @@ impl Kernel {
 #[derive(Default)]
 pub(super) struct Presenter {
     window: Option<(u32, u32, wsm_display::Window)>,
+    target: Target,
     gpu: Option<wsm_vgpu::Reims>,
     desktop: Option<DesktopFrame>,
     snapshot: Vec<u8>,
@@ -367,6 +376,14 @@ pub(super) struct Presenter {
     capture_dir: Option<PathBuf>,
     watch: Option<FrameWatch>,
     pub(super) change_qpc: u64,
+}
+
+#[derive(Default)]
+enum Target {
+    #[default]
+    Win32,
+    Panel(Arc<wsm_display::Composition>),
+    Detached,
 }
 
 struct FrameWatch {
@@ -410,7 +427,7 @@ struct DesktopFrame {
     width: u32,
     height: u32,
     source: Vec<u8>,
-    rendered: Vec<u8>,
+    rendered: Arc<Vec<u8>>,
 }
 
 // Opt-in snapshots of the exact, tightly packed BGRA8 image handed to DXGI.
@@ -680,12 +697,23 @@ impl Presenter {
         mark("blit", 0, 0, 0, 0);
         gpu.blit(w, h, w * 4, &self.snapshot, &mut self.readback)?;
         if !matches!(self.window,Some((a,b,_)) if (a,b)==(w,h)) {
-            let weak = Arc::downgrade(kernel);
-            let mut window = wsm_display::Window::open(w, h, move |event| {
-                if let Some(kernel) = weak.upgrade() {
-                    kernel.input(event);
+            let mut window = match &self.target {
+                Target::Win32 => {
+                    let weak = Arc::downgrade(kernel);
+                    wsm_display::Window::open(w, h, move |event| {
+                        if let Some(kernel) = weak.upgrade() {
+                            kernel.input(event);
+                        }
+                    })?
                 }
-            })?;
+                Target::Panel(panel) => {
+                    // Retire the renderer before binding its replacement so a
+                    // stale device recovery cannot reclaim the XAML panel.
+                    self.window.take();
+                    wsm_display::Window::composition(w, h, panel.clone())?
+                }
+                Target::Detached => return Err("display detached".into()),
+            };
             if let Some(cursor) = &self.cursor {
                 cursor.apply(&mut window)?;
             }
@@ -703,8 +731,11 @@ impl Presenter {
             width: w,
             height: h,
             source: std::mem::take(&mut self.snapshot),
-            rendered,
+            rendered: Arc::new(rendered),
         };
+        if let Target::Panel(panel) = &self.target {
+            panel.publish(self.completed, w, h, frame.rendered.clone());
+        }
         if let Some(watch) = &self.watch
             && watch.triggered(&frame)
         {
@@ -723,7 +754,8 @@ impl Presenter {
         // Keep the last successful pair intact until both GPU stages succeed.
         if let Some(old) = self.desktop.replace(frame) {
             self.snapshot = old.source;
-            self.readback = old.rendered;
+            // A concurrent thumbnail reader can still own the old image.
+            self.readback = Arc::try_unwrap(old.rendered).unwrap_or_default();
         }
         self.capture_desktop(kernel);
         Ok(())
@@ -755,6 +787,17 @@ impl Presenter {
 }
 
 impl Kernel {
+    pub(crate) fn attach_panel(&self, panel: Arc<wsm_display::Composition>) {
+        self.presenter.lock().unwrap().target = Target::Panel(panel);
+    }
+
+    pub(crate) fn detach_panel(&self) {
+        // Synchronize with in-flight Present and join the composition thread
+        // before returning ownership of the callback context to the UI.
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        *presenter = Presenter { target: Target::Detached, ..Default::default() };
+    }
+
     pub(crate) fn display_closed(&self) -> bool {
         self.presenter
             .lock()
@@ -772,6 +815,9 @@ impl Kernel {
         destination: Option<[i32; 4]>,
     ) -> Kr<()> {
         let mut presenter = self.presenter.lock().unwrap();
+        if matches!(presenter.target, Target::Detached) {
+            return Err(5);
+        }
         if cursor && id == 0 {
             presenter.set_cursor(Cursor::default()).map_err(|_| 5u32)?;
             self.state
@@ -841,6 +887,9 @@ impl Kernel {
                 Ok(())
             }
             Err(e) => {
+                if !cursor && let Target::Panel(panel) = &presenter.target {
+                    panel.fail();
+                }
                 eprintln!("[wsm] display pid={task} IOSurfaceID={id} failed: {e}");
                 Err(5)
             }
@@ -896,7 +945,7 @@ mod tests {
                 width: 4,
                 height: 3,
                 source: vec![],
-                rendered: vec![0; 48],
+                rendered: Arc::new(vec![0; 48]),
             }),
             ..Default::default()
         };
@@ -912,12 +961,13 @@ mod tests {
         presenter.watch(rect, 2).unwrap();
         let frame = presenter.desktop.as_mut().unwrap();
         let watch = presenter.watch.as_ref().unwrap();
-        frame.rendered[..20].fill(255); // outside the rectangle
-        frame.rendered[20..24].fill(255); // one pixel, all four channels
-        frame.rendered[40..43].fill(32);
-        frame.rendered[43] = 255; // alpha
+        let pixels = Arc::get_mut(&mut frame.rendered).unwrap();
+        pixels[..20].fill(255); // outside the rectangle
+        pixels[20..24].fill(255); // one pixel, all four channels
+        pixels[40..43].fill(32);
+        pixels[43] = 255; // alpha
         assert!(!watch.triggered(frame));
-        frame.rendered[42] += 1;
+        Arc::get_mut(&mut frame.rendered).unwrap()[42] += 1;
         assert!(watch.triggered(frame));
     }
 
@@ -928,7 +978,7 @@ mod tests {
                 width: 4,
                 height: 3,
                 source: vec![],
-                rendered: vec![0; 48],
+                rendered: Arc::new(vec![0; 48]),
             }),
             ..Default::default()
         };
@@ -958,11 +1008,11 @@ mod tests {
         presenter.watch_match(rect, target, 1).unwrap();
         let frame = presenter.desktop.as_mut().unwrap();
         let watch = presenter.watch.as_ref().unwrap();
-        frame.rendered.fill(100); // highlight
+        Arc::get_mut(&mut frame.rendered).unwrap().fill(100); // highlight
         assert!(!watch.triggered(frame));
-        frame.rendered[20..28].fill(255);
+        Arc::get_mut(&mut frame.rendered).unwrap()[20..28].fill(255);
         assert!(!watch.triggered(frame));
-        frame.rendered[36..39].fill(223); // ignore alpha and a 32-level variation
+        Arc::get_mut(&mut frame.rendered).unwrap()[36..39].fill(223); // ignore alpha and a 32-level variation
         assert!(watch.triggered(frame));
     }
 

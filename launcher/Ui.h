@@ -1,0 +1,32 @@
+#pragma once
+#include "pch.h"
+#include "SessionChannel.h"
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Microsoft.UI.Windowing.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Windows.Graphics.h>
+
+namespace ui {
+using namespace winrt;
+using namespace winrt::Microsoft::UI::Xaml;
+using namespace winrt::Microsoft::UI::Xaml::Controls;
+using namespace winrt::Windows::Data::Json;
+
+hstring tr(hstring const& key);
+hstring format(hstring const& key, std::initializer_list<hstring> args);
+HWND hwnd(Window const& window);
+void activate(Window const& window);
+void centerWindow(Window const& window, Window const& launcher, int width, int height);
+FrameworkElement view(hstring const& key);
+TitleBar windowFrame(Window const& window, FrameworkElement const& content, hstring const& title);
+
+template<class T>
+T find(FrameworkElement const& root, hstring const& name) {
+    return root.FindName(name).as<T>();
+}
+
+JsonObject call(JsonObject const& req, std::function<void(std::string const&)> progress = {});
+JsonObject op(hstring const& action);
+void put(JsonObject const& obj, hstring const& key, hstring const& value);
+hstring error(hstring const& code);
+}

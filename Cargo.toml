@@ -1,5 +1,8 @@
 [workspace]
-members = [".", "crates/wsm-fwprep", "crates/wsm-dynarmic-sys", "crates/wsm-vgpu", "crates/wsm-display"]
+members = [
+    ".", "crates/wsm-fwprep", "crates/wsm-dynarmic-sys", "crates/wsm-vgpu",
+    "crates/wsm-display", "crates/wsm-host", "crates/wsm-launcher",
+]
 resolver = "3"
 
 [package]

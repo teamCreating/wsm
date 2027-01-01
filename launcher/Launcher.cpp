@@ -1,0 +1,613 @@
+#include "pch.h"
+#include "App.xaml.h"
+#include "Ui.h"
+#include "Creation.h"
+#include "Details.h"
+#include "Preflight.h"
+#include "SessionLog.h"
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.UI.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Windows.System.h>
+#include <commctrl.h>
+#include <wtsapi32.h>
+#include <algorithm>
+#include <map>
+#include <set>
+#include <vector>
+
+#pragma comment(lib, "Wtsapi32.lib")
+
+namespace {
+using namespace ui;
+using namespace std::chrono_literals;
+using Microsoft::UI::Xaml::Automation::AutomationProperties;
+using Microsoft::UI::Xaml::Media::Imaging::WriteableBitmap;
+
+wsm::Guest guest(JsonObject const& obj) {
+    auto field = [&](auto key) { return std::wstring{obj.GetNamedString(key)}; };
+    return {field(L"id"),field(L"name"),field(L"runtimeId"),field(L"runtime"),field(L"data"),field(L"dataKey")};
+}
+
+void label(FrameworkElement const& control, hstring const& key) {
+    AutomationProperties::SetName(control,tr(key));
+    ToolTipService::SetToolTip(control,box_value(tr(key)));
+}
+
+struct Launcher {
+    wsm::LauncherChannel inbox;
+    DispatcherTimer timer;
+    Window main{nullptr};
+    FrameworkElement library{nullptr}, overview{nullptr}, prefs{nullptr}, home{nullptr};
+    TitleBar caption{nullptr};
+    std::vector<hstring> history;
+    hstring current;
+    bool goingBack{};
+    NavigationView nav{nullptr};
+    Frame frame{nullptr};
+    std::shared_ptr<Creation> form;
+    std::shared_ptr<FirmwarePage> firmware;
+    std::map<hstring,Window> editors;
+    std::map<hstring,JsonObject> records;
+    std::map<hstring,NavigationViewItem> items;
+    std::map<hstring,wsm::Session> sessions;
+    std::map<hstring,hstring> failures;
+    std::map<hstring,SessionLog> reports;
+    std::map<hstring,wsm::SessionProgress> progress;
+    std::set<hstring> starting;
+    hstring selected, subscribed, storage, pendingSelection;
+    WriteableBitmap bitmap{nullptr};
+    bool switching{}, loading{}, selecting{}, hasFrame{}, locked{};
+    uint64_t retryAfter{};
+
+    static LRESULT CALLBACK sessionMessage(HWND h, UINT msg, WPARAM w, LPARAM l,
+                                            UINT_PTR id, DWORD_PTR context) noexcept {
+        auto self = reinterpret_cast<Launcher*>(context);
+        if (msg == WM_WTSSESSION_CHANGE) {
+            if (w == WTS_SESSION_LOCK || w == WTS_CONSOLE_DISCONNECT || w == WTS_REMOTE_DISCONNECT) {
+                self->locked = true;
+                try { self->clearPreview(); } catch (...) {}
+            } else if (w == WTS_SESSION_UNLOCK || w == WTS_CONSOLE_CONNECT || w == WTS_REMOTE_CONNECT) {
+                self->locked = false;
+            }
+        } else if (msg == WM_NCDESTROY) {
+            WTSUnRegisterSessionNotification(h);
+            RemoveWindowSubclass(h,sessionMessage,id);
+        }
+        return DefSubclassProc(h,msg,w,l);
+    }
+
+    void run() {
+        if (!inbox.primary()) {
+            Application::Current().Exit();
+            return;
+        }
+        handleCommand(inbox.poll());
+        timer.Interval(150ms);
+        timer.Tick([this](auto&&,auto&&) { tick(); });
+        timer.Start();
+    }
+
+    void handleCommand(wsm::LauncherCommand const& cmd) {
+        // Honor the activation request now. A later list reply must not take
+        // focus back from a window the user opened while the store was busy.
+        if (!cmd.edit) openMain();
+        refresh(cmd);
+    }
+
+    void afterInvoke(std::function<void()> action) {
+        // Let the invoking button or NavigationView finish its focus handling
+        // before activating another window or entering a native modal loop.
+        main.DispatcherQueue().TryEnqueue([this, origin = library, action = std::move(action)] {
+            if (origin == library) action();
+        });
+    }
+
+    void openMain() {
+        if (main) { activate(main); return; }
+        main = Window();
+        locked = false;
+        if (SetWindowSubclass(hwnd(main),sessionMessage,1,reinterpret_cast<DWORD_PTR>(this)))
+            WTSRegisterSessionNotification(hwnd(main),NOTIFY_FOR_THIS_SESSION);
+        library = view(L"Library");
+        nav = library.as<NavigationView>();
+        frame = find<Frame>(library,L"PageFrame");
+        overview = view(L"Overview");
+        prefs = view(L"Preferences");
+        home = view(L"Home");
+        // ScrollViewer measures its child at the desired width before arranging
+        // it. Keep the centered column bounded by the actual content viewport.
+        auto column = [](FrameworkElement const& page, hstring const& name) {
+            auto panel = find<StackPanel>(page,name);
+            page.SizeChanged([panel](auto&&,auto const& args) {
+                panel.Width(std::min(792.0, double(args.NewSize().Width)));
+            });
+        };
+        column(home,L"Welcome");
+        column(prefs,L"SettingsContent");
+        auto homeAction = [this](auto id, auto label, auto invoke) {
+            auto action = find<Button>(home,id);
+            AutomationProperties::SetLabeledBy(action,find<TextBlock>(home,label));
+            action.Click([invoke](auto&&,auto&&) { invoke(); });
+        };
+        homeAction(L"NewInstance",L"HomeCreate",[this] { create(); });
+        homeAction(L"ImportInstance",L"HomeImport",[this] {
+            afterInvoke([this] { importInstance(); });
+        });
+        homeAction(L"ManageFirmware",L"HomeFirmware",[this] { navigate(L"firmware"); });
+        caption = windowFrame(main,library,tr(L"AppName"));
+        caption.IsBackButtonVisible(true);
+        caption.IsBackButtonEnabled(false);
+        caption.IsPaneToggleButtonVisible(true);
+        caption.PaneToggleRequested([this](auto&&,auto&&) { nav.IsPaneOpen(!nav.IsPaneOpen()); });
+        caption.BackRequested([this](auto&&,auto&&) { back(); });
+        auto accelerator = [this](Windows::System::VirtualKey key, Windows::System::VirtualKeyModifiers mods) {
+            Input::KeyboardAccelerator shortcut;
+            shortcut.Key(key);
+            shortcut.Modifiers(mods);
+            shortcut.Invoked([this](auto&&,auto const& e) { e.Handled(back()); });
+            library.KeyboardAccelerators().Append(shortcut);
+        };
+        accelerator(Windows::System::VirtualKey::Left,Windows::System::VirtualKeyModifiers::Menu);
+        accelerator(Windows::System::VirtualKey::GoBack,Windows::System::VirtualKeyModifiers::None);
+        nav.ItemInvoked([this](auto&&,auto const& args) {
+            if (args.InvokedItemContainer() == find<NavigationViewItem>(library,L"Add")) create();
+        });
+        nav.SelectionChanged([this](auto&&, auto const& args) {
+            if (switching || !args.SelectedItem()) return;
+            auto item = args.SelectedItem().template as<NavigationViewItem>();
+            if (item == find<NavigationViewItem>(library,L"HomeItem")) navigate(L"home");
+            else if (item == find<NavigationViewItem>(library,L"Firmware")) navigate(L"firmware");
+            else if (item == find<NavigationViewItem>(library,L"Settings")) navigate(L"settings");
+            else if (item.Tag()) select(unbox_value<hstring>(item.Tag()), true);
+        });
+        find<Button>(library,L"Reload").Click([this](auto&&,auto&&) { refresh({}); });
+        find<Button>(overview,L"Primary").Click([this](auto&&,auto&&) { start(selected); });
+        find<Button>(overview,L"Edit").Click([this](auto&&,auto&&) {
+            afterInvoke([this,id = selected] { edit(id); });
+        });
+        find<Button>(overview,L"Diagnostics").Click([this](auto&&,auto&&) { diagnostics(); });
+        auto preview = find<Button>(overview,L"Preview");
+        label(preview,L"PreviewName");
+        preview.Click([this](auto&&,auto&&) {
+            if (auto it = sessions.find(selected); it != sessions.end()) it->second.activate();
+        });
+        preview.SizeChanged([](auto const& sender, auto const& e) {
+            if (e.NewSize().Width > 0) sender.template as<Button>().Height(e.NewSize().Width * 9 / 16);
+        });
+        overview.SizeChanged([this](auto&&,auto const& e) {
+            bool narrow = e.NewSize().Width < 610;
+            auto layout = find<Grid>(overview,L"Layout");
+            auto preview = find<Button>(overview,L"Preview");
+            Grid::SetRow(preview,narrow ? 1 : 0);
+            Grid::SetColumn(preview,narrow ? 0 : 1);
+            Grid::SetColumnSpan(preview,narrow ? 2 : 1);
+            Grid::SetColumnSpan(find<StackPanel>(layout,L"Actions"),narrow ? 2 : 1);
+        });
+        find<Button>(prefs,L"Browse").Click([this](auto&&,auto&&) {
+            try { browse(hwnd(main),find<TextBox>(prefs,L"Storage")); }
+            catch (hresult_error const&) { problem(L"picker"); }
+        });
+        find<Button>(prefs,L"Save").Click([this](auto&&,auto&&) { settings(); });
+        main.AppWindow().Closing([this](auto&&,auto const& args) {
+            if (firmware && !firmware->canClose()) {
+                args.Cancel(true);
+                navigate(L"firmware");
+            }
+        });
+        main.Closed([this](auto&&,auto&&) {
+            clearPreview();
+            firmware.reset();
+            main = nullptr;
+            nav = nullptr;
+            frame = nullptr;
+            library = overview = prefs = home = nullptr;
+            caption = nullptr;
+            history.clear();
+            current.clear();
+            items.clear();
+        });
+        auto dpi = GetDpiForWindow(hwnd(main));
+        main.AppWindow().Resize({MulDiv(1080,dpi,96),MulDiv(690,dpi,96)});
+        main.Activate();
+    }
+
+    void record(hstring const& destination) {
+        if (!goingBack && !current.empty() && current != destination) {
+            if (history.size() == 100) history.erase(history.begin());
+            history.push_back(current);
+        }
+        current = destination;
+        caption.IsBackButtonEnabled(!history.empty());
+    }
+
+    void navigate(hstring const& destination) {
+        bool welcome = destination == L"home";
+        bool systems = destination == L"firmware";
+        if (!welcome && !systems && destination != L"settings") return select(destination,true);
+        switching = true;
+        nav.SelectedItem(find<NavigationViewItem>(library,welcome ? L"HomeItem" : systems ? L"Firmware" : L"Settings"));
+        switching = false;
+        if (systems) {
+            if (!firmware) firmware = firmwarePage(main,storage,[this](auto const& dir) { create(dir); });
+            firmware->refresh(storage);
+        } else if (!welcome && current != destination) find<TextBox>(prefs,L"Storage").Text(storage);
+        record(destination);
+        show(welcome ? home : systems ? firmware->content() : prefs);
+    }
+
+    bool back() {
+        if (nav.DisplayMode() != NavigationViewDisplayMode::Expanded && nav.IsPaneOpen()) {
+            nav.IsPaneOpen(false);
+            return true;
+        }
+        if (history.empty()) return false;
+        auto previous = history.back();
+        history.pop_back();
+        goingBack = true;
+        navigate(previous);
+        goingBack = false;
+        return true;
+    }
+
+    void clearPreview() {
+        if (auto it = sessions.find(subscribed); it != sessions.end()) it->second.subscribe(false);
+        subscribed.clear();
+        hasFrame = false;
+        if (overview) find<Image>(overview,L"FrameImage").Source(nullptr);
+        bitmap = nullptr;
+    }
+
+    void show(FrameworkElement const& content) {
+        if (frame.Content() == content) return;
+        clearPreview();
+        frame.Content(content);
+        if (content == overview) describe();
+    }
+
+    void problem(hstring const& code) {
+        if (!main) openMain();
+        auto bar = find<InfoBar>(library,L"Problem");
+        bar.Message(error(code));
+        bar.IsOpen(true);
+    }
+
+    void apply(JsonObject const& snapshot) {
+        storage = snapshot.GetNamedString(L"storage");
+        auto all = snapshot.GetNamedArray(L"instances");
+        switching = true;
+        for (auto const& v : all) {
+            auto obj = v.GetObject();
+            auto id = obj.GetNamedString(L"id");
+            auto data = guest(obj);
+            auto previous = records.find(id);
+            if (previous != records.end() && previous->second.GetNamedNumber(L"revision") > obj.GetNamedNumber(L"revision")) continue;
+            auto changed = previous == records.end() ||
+                previous->second.GetNamedNumber(L"revision") != obj.GetNamedNumber(L"revision");
+            records.insert_or_assign(id,obj);
+            if (!sessions.contains(id) && !starting.contains(id)) {
+                wsm::Session session;
+                if (session.reconnect(data)) sessions.emplace(id,std::move(session));
+            }
+            if (changed && sessions.contains(id)) sessions.at(id).rename(data.name);
+            if (main) {
+                auto [pos,added] = items.try_emplace(id);
+                auto& item = pos->second;
+                if (added) {
+                    item.Tag(box_value(id));
+                    item.Icon(SymbolIcon(Symbol::Remote));
+                    nav.MenuItems().Append(item);
+                }
+                if (changed || added) item.Content(box_value(obj.GetNamedString(L"name")));
+            }
+        }
+        switching = false;
+        if (!main) return;
+        find<NavigationViewItem>(library,L"Add").IsEnabled(true);
+        find<NavigationViewItem>(library,L"Firmware").IsEnabled(true);
+        if (frame.Content() == overview) describe();
+    }
+
+    fire_and_forget refresh(wsm::LauncherCommand cmd) {
+        loading = true;
+        apartment_context ui;
+        co_await resume_background();
+        auto result = call(op(L"list"));
+        co_await ui;
+        loading = false;
+        if (!main && !cmd.edit) co_return;
+        if (!result.GetNamedBoolean(L"ok")) { problem(result.GetNamedString(L"error")); co_return; }
+        if (main) find<InfoBar>(library,L"Problem").IsOpen(false);
+        apply(result);
+        if (cmd.edit && records.contains(hstring{cmd.id})) {
+            edit(hstring{cmd.id});
+            co_return;
+        }
+        if (!main) { openMain(); apply(result); }
+        if (cmd.show && !cmd.id.empty() && items.contains(hstring{cmd.id})) select(hstring{cmd.id},true);
+        else if (!frame.Content()) {
+            auto id = result.GetNamedString(L"selected");
+            if (items.contains(id)) select(id,false);
+            else navigate(L"home");
+        }
+    }
+
+    void select(hstring id, bool remember) {
+        if (!items.contains(id)) return;
+        if (id != selected) clearPreview();
+        selected = id;
+        record(id);
+        switching = true;
+        nav.SelectedItem(items.at(id));
+        switching = false;
+        show(overview);
+        describe();
+        if (!sessions.contains(id)) readReport(id);
+        if (remember) rememberSelection(id);
+    }
+
+    fire_and_forget readReport(hstring id) {
+        auto dir = std::filesystem::path(records.at(id).GetNamedString(L"data").c_str()).parent_path();
+        apartment_context ui;
+        co_await resume_background();
+        auto report = SessionLog::read(dir);
+        co_await ui;
+        if (sessions.contains(id) || starting.contains(id)) co_return;
+        reports[id] = report;
+        if (selected == id) describe();
+    }
+
+    fire_and_forget diagnostics() {
+        ContentDialog dialog;
+        dialog.XamlRoot(overview.XamlRoot());
+        dialog.Title(box_value(records.at(selected).GetNamedString(L"name")));
+        dialog.Content(box_value(reports[selected].describe()));
+        dialog.CloseButtonText(tr(L"GuestOK"));
+        try { co_await dialog.ShowAsync(); } catch (...) {}
+    }
+
+    // Serialize selection commits so rapid A -> B -> A navigation cannot
+    // leave the library pointing at an older async request.
+    fire_and_forget rememberSelection(hstring id) {
+        pendingSelection = id;
+        if (selecting) co_return;
+        selecting = true;
+        apartment_context ui;
+        while (!pendingSelection.empty()) {
+            auto req = op(L"select");
+            put(req,L"id",std::exchange(pendingSelection,{}));
+            co_await resume_background();
+            auto result = call(req);
+            co_await ui;
+            if (main && !result.GetNamedBoolean(L"ok")) problem(result.GetNamedString(L"error"));
+        }
+        selecting = false;
+    }
+
+    void describe() {
+        if (!main || frame.Content() != overview || !records.contains(selected)) return;
+        auto obj = records.at(selected);
+        auto text = [&](auto key,hstring const& value) { find<TextBlock>(overview,key).Text(value); };
+        text(L"Heading",obj.GetNamedString(L"name"));
+        text(L"VersionValue",obj.GetNamedString(L"version"));
+        text(L"PolicyValue",obj.GetNamedString(L"displayPolicy") == L"follow" ? tr(L"FollowLabel") :
+            format(L"ManualLabel",{to_hstring(int(obj.GetNamedNumber(L"width"))),to_hstring(int(obj.GetNamedNumber(L"height")))}));
+        auto scale = obj.GetNamedString(L"guestScale");
+        text(L"ScaleValue",tr(scale == L"auto" ? L"ScaleAuto" : scale == L"2" ? L"ScaleTwo" : L"ScaleOne"));
+        text(L"ViewValue",tr(obj.GetNamedString(L"view") == L"fit" ? L"FitLabel" : L"PixelsLabel"));
+        text(L"DataPathValue",obj.GetNamedString(L"data"));
+        auto live = sessions.contains(selected);
+        auto boot = starting.contains(selected);
+        auto failed = failures.contains(selected);
+        auto primary = find<Button>(overview,L"Primary");
+        primary.Content(box_value(tr(live || boot ? L"ShowGuest" : failed ? L"Restart" : L"Start")));
+        primary.IsEnabled(!boot);
+        auto stopped = failed ? L"ExitUnexpected" : reports[selected].exitCode == 2 ? L"ExitForced" : L"Off";
+        auto status = progress[selected];
+        bool setup = status.setup == 1;
+        if (live && (status.presented || hasFrame)) text(L"Status",tr(setup ? L"SetupActive" : L"Running"));
+        else if (live || boot) text(L"Status",tr(L"Booting"));
+        else if (reports[selected].setup == 1) text(L"Status",tr(L"SetupIncomplete"));
+        else text(L"Status",tr(stopped));
+        find<Button>(overview,L"Diagnostics").Visibility(!live && !boot && (failed || reports[selected].boot)
+            ? Visibility::Visible : Visibility::Collapsed);
+        auto preview = find<Button>(overview,L"Preview");
+        preview.IsHitTestVisible(live);
+        preview.IsTabStop(live);
+        auto bar = find<InfoBar>(overview,L"Exit");
+        bar.IsOpen(failed);
+        if (failed) bar.Message(failures.at(selected));
+    }
+
+    void added(JsonObject const& snapshot) {
+        apply(snapshot);
+        if (!main) return;
+        if (current == L"firmware" && firmware) firmware->refresh(storage);
+        select(snapshot.GetNamedString(L"selected"),false);
+    }
+
+    void create(hstring const& prepared = {}) {
+        afterInvoke([this,prepared] {
+            if (!form) {
+                hstring runtime;
+                if (records.contains(selected)) runtime = records.at(selected).GetNamedString(L"runtime");
+                form = createWindow(main,storage,runtime,[this](auto const& snapshot) { added(snapshot); },
+                                    [this] { form.reset(); });
+            }
+            form->show(prepared);
+        });
+    }
+
+    fire_and_forget importInstance() {
+        auto button = find<Button>(home,L"ImportInstance");
+        auto bar = find<InfoBar>(library,L"ImportStatus");
+        bar.IsOpen(false);
+        hstring path;
+        try { path = pickInstance(hwnd(main)); }
+        catch (hresult_error const&) {
+            bar.Severity(InfoBarSeverity::Error);
+            bar.Message(error(L"instance_picker"));
+            bar.IsOpen(true);
+            co_return;
+        }
+        if (path.empty()) co_return;
+        auto req = op(L"importInstance");
+        put(req,L"path",path);
+        button.IsEnabled(false);
+        bar.Severity(InfoBarSeverity::Informational);
+        bar.Message(tr(L"Importing"));
+        bar.IsClosable(false);
+        bar.IsOpen(true);
+        auto origin = library;
+        apartment_context ui;
+        co_await resume_background();
+        auto result = call(req);
+        co_await ui;
+        if (origin != library) {
+            if (main && result.GetNamedBoolean(L"ok")) apply(result);
+            co_return;
+        }
+        button.IsEnabled(true);
+        bar.IsClosable(true);
+        if (result.GetNamedBoolean(L"ok")) {
+            bar.IsOpen(false);
+            added(result);
+        } else {
+            bar.Severity(InfoBarSeverity::Error);
+            bar.Message(error(result.GetNamedString(L"error")));
+        }
+    }
+
+    void edit(hstring id) {
+        if (auto it = editors.find(id); it != editors.end()) { activate(it->second); return; }
+        auto editor = editInstance(main,records.at(id),[this](auto const& snapshot) { apply(snapshot); },
+            [this,id] { editors.erase(id); });
+        editors.emplace(id,editor);
+    }
+
+    fire_and_forget settings() {
+        auto page = prefs;
+        auto button = find<Button>(page,L"Save");
+        button.IsEnabled(false);
+        auto req = op(L"settings");
+        put(req,L"storage",find<TextBox>(page,L"Storage").Text());
+        apartment_context ui;
+        co_await resume_background();
+        auto result = call(req);
+        co_await ui;
+        if (page != prefs) co_return;
+        button.IsEnabled(true);
+        bool ok = result.GetNamedBoolean(L"ok");
+        if (ok) apply(result);
+        auto bar = find<InfoBar>(page,L"Result");
+        bar.Message(ok ? tr(L"SaveOK") : error(result.GetNamedString(L"error")));
+        bar.Severity(ok ? InfoBarSeverity::Success : InfoBarSeverity::Error);
+        bar.IsOpen(true);
+    }
+
+    fire_and_forget start(hstring id) {
+        if (sessions.contains(id)) { sessions.at(id).activate(); co_return; }
+        if (!starting.insert(id).second) co_return;
+        failures.erase(id);
+        describe();
+        apartment_context ui;
+        co_await resume_background();
+        auto req = op(L"launch");
+        put(req,L"id",id);
+        auto result = call(req);
+        wsm::Session session;
+        hstring code;
+        if (result.GetNamedBoolean(L"ok")) {
+            try {
+                auto data = guest(result.GetNamedObject(L"instance"));
+                if (!session.reconnect(data)) {
+                    wsm::preflight(false);
+                    session.start(data);
+                }
+            } catch (std::runtime_error const& e) { code = to_hstring(e.what()); }
+              catch (...) { code = L"launch_failed"; }
+        } else code = result.GetNamedString(L"error");
+        co_await ui;
+        starting.erase(id);
+        if (code.empty()) {
+            auto& live = sessions.insert_or_assign(id,std::move(session)).first->second;
+            live.rename(std::wstring{records.at(id).GetNamedString(L"name")});
+            live.activate();
+        } else failures[id] = error(code);
+        describe();
+    }
+
+    void tick() {
+        if (!loading) {
+            auto cmd = inbox.poll();
+            if (cmd.show) handleCommand(cmd);
+        }
+        for (auto it = sessions.begin(); it != sessions.end();) {
+            auto code = it->second.exitCode();
+            if (!code) {
+                it->second.hasWindow();
+                ++it;
+                continue;
+            }
+            if (it->first == subscribed) clearPreview();
+            if (*code) {
+                switch (*code) {
+                case 1: failures[it->first] = error(L"session_failed"); break;
+                case 2: break; // Explicitly confirmed by the user.
+                case 3: failures[it->first] = error(L"guest_config"); break;
+                case 4: failures[it->first] = error(L"data_unavailable"); break;
+                case 5: failures[it->first] = error(L"display_failed"); break;
+                default: failures[it->first] = format(L"ExitReason",{to_hstring(uint32_t(*code))});
+                }
+            }
+            auto id = it->first;
+            progress.erase(id);
+            it = sessions.erase(it);
+            readReport(id);
+            describe();
+        }
+        if (!main || frame.Content() != overview || !sessions.contains(selected) || locked || IsIconic(hwnd(main))) {
+            if (!subscribed.empty()) clearPreview();
+            return;
+        }
+        auto& session = sessions.at(selected);
+        if (auto state = session.progress()) {
+            auto &old = progress[selected];
+            bool changed = old.presented != state->presented || old.setup != state->setup;
+            old = *state;
+            if (changed) describe();
+        }
+        if (!loading && !selecting && GetTickCount64() >= retryAfter &&
+            progress[selected].revision > uint64_t(records.at(selected).GetNamedNumber(L"revision"))) {
+            retryAfter = GetTickCount64() + 2000;
+            refresh({});
+        }
+        if (subscribed != selected) {
+            clearPreview();
+            subscribed = selected;
+            hasFrame = false;
+            bitmap = WriteableBitmap(wsm::previewWidth,wsm::previewHeight);
+            session.subscribe(true);
+            describe();
+        }
+        auto buffer = bitmap.PixelBuffer();
+        if (session.preview({buffer.data(),buffer.Length()})) {
+            bitmap.Invalidate();
+            if (!hasFrame) {
+                find<Image>(overview,L"FrameImage").Source(bitmap);
+                hasFrame = true;
+                describe();
+            }
+        }
+    }
+};
+}
+
+void winrt::Wsm::implementation::App::OnLaunched(Microsoft::UI::Xaml::LaunchActivatedEventArgs const&) {
+    auto app = std::make_shared<Launcher>();
+    controller = app;
+    app->run();
+}

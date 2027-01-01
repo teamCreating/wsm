@@ -87,8 +87,35 @@ pub(crate) fn worker_cache() -> Option<&'static SharedMapping> {
 
 fn profile() -> Option<PathBuf> {
     env::var_os("WSM_REIMS_DLL")?;
-    let home = PathBuf::from(env::var_os("LOCALAPPDATA")?);
-    Some(home.join("WSM").join("graphics-v1.pcs"))
+    profile_path(
+        env::var_os("WSM_GRAPHICS_CACHE"),
+        env::var_os("LOCALAPPDATA"),
+    )
+}
+
+fn profile_path(
+    explicit: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        let path = PathBuf::from(path);
+        // Invalid private paths must never fall back to a shared profile.
+        return (path.is_absolute() && path.file_name().is_some()).then_some(path);
+    }
+    Some(PathBuf::from(home?).join("WSM").join("graphics-v1.pcs"))
+}
+
+#[test]
+fn private_profiles_do_not_fall_back_to_the_shared_cache() {
+    let home = || Some(std::ffi::OsString::from(r"C:\test"));
+    let path = PathBuf::from(r"D:\测试\Cache\build\graphics-v1.pcs");
+    assert_eq!(profile_path(Some(path.clone().into()), None), Some(path));
+    assert_eq!(profile_path(Some("relative.pcs".into()), home()), None);
+    assert_eq!(profile_path(Some("".into()), home()), None);
+    assert_eq!(
+        profile_path(None, home()),
+        Some(PathBuf::from(r"C:\test\WSM\graphics-v1.pcs"))
+    );
 }
 
 impl Drop for Cache {

@@ -298,8 +298,9 @@ impl DarwinProcess {
                     args.blob()?
                 };
                 let query = codec::dictionary(data)?;
+                let mode = self.ipc.display_mode()?;
                 let container = std::cell::LazyCell::new(|| self.ipc.disk_container());
-                let result = registry::accepts_with_container(*i, &query, &|| container.clone());
+                let result = registry::accepts_with_container(*i, &query, &|| container.clone(), mode);
                 Ok(Value(result as u32))
             }
             (2869, Entry(i)) => {
@@ -324,6 +325,7 @@ impl DarwinProcess {
                     args.blob()?
                 };
                 let query = codec::dictionary(query)?;
+                let mode = self.ipc.display_mode()?;
                 let mut items = match notification {
                     None
                     | Some(
@@ -331,7 +333,7 @@ impl DarwinProcess {
                         | "IOServicePublish"
                         | "IOServiceFirstMatch"
                         | "IOServiceMatched",
-                    ) => registry::matches(&query),
+                    ) => registry::matching_services(&query, mode),
                     // A termination iterator must not report all live devices as removed.
                     Some("IOServiceTerminate") => Vec::new(),
                     Some(_) => return Err(BAD),
@@ -343,7 +345,7 @@ impl DarwinProcess {
                         let container = std::cell::LazyCell::new(|| self.ipc.disk_container());
                         (DISK_DEVICE..=APFS_VOLUME)
                             .filter(|&idx| {
-                                registry::accepts_with_container(idx, &query, &|| container.clone())
+                                registry::accepts_with_container(idx, &query, &|| container.clone(), mode)
                             })
                             .collect::<Vec<_>>()
                     };
@@ -420,6 +422,7 @@ impl DarwinProcess {
                     key,
                     !matches!(id, 2811 | 2805 | 2855),
                     container.as_ref(),
+                    self.ipc.display_mode()?,
                 )?;
                 let size = data.len() as u64;
                 let buffered = matches!(id, 2888 | 2889);

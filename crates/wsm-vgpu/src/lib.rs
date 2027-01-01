@@ -33,7 +33,9 @@ impl Reims {
             .transpose()
     }
 
-    fn load(path: &Path) -> Result<Self, String> {
+    /// Load the bridge from a trusted absolute host path, including in a
+    /// short-lived launcher probe with no inherited WSM environment.
+    pub fn load(path: &Path) -> Result<Self, String> {
         if !path.is_absolute() {
             return Err("WSM_REIMS_DLL must be an absolute path".into());
         }

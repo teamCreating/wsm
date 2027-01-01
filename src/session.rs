@@ -16,6 +16,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::ipc::{Kernel, Reply, Request};
 
 mod blocks;
+mod desktop;
+pub use desktop::{DesktopError, DesktopHost};
 mod mailbox;
 use mailbox::Mailbox;
 mod job;
@@ -319,6 +321,7 @@ pub(crate) fn listen_with(kernel: &Arc<Kernel>) -> io::Result<String> {
 /// token. The parent keeps stdin open until all workers have finished.
 pub fn serve() -> io::Result<()> {
     let kernel = Arc::new(Kernel::default());
+    kernel.set_initial_display(crate::ipc::DisplayMode::from_env()?);
     writeln!(io::stdout(), "{}", listen_with(&kernel)?)?;
     io::stdout().flush()?;
     let _ = io::stdin().read(&mut [0])?;
@@ -349,25 +352,41 @@ fn desktop_volume(runtime: &Path) -> io::Result<(std::path::PathBuf, std::fs::Fi
             env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("WSM/DesktopData"))
         })
         .ok_or_else(|| io::Error::other("set WSM_DATA_DIR to a writable desktop directory"))?;
+    lock_volume(runtime, &data, true)
+}
+
+fn lock_volume(
+    runtime: &Path,
+    data: &Path,
+    create: bool,
+) -> io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     let runtime = runtime.canonicalize()?;
-    let mut parent = data.as_path();
-    while !parent.try_exists()? {
-        parent = parent
-            .parent()
-            .ok_or_else(|| io::Error::other("invalid WSM_DATA_DIR"))?;
+    if create {
+        let mut parent = data;
+        while !parent.try_exists()? {
+            parent = parent
+                .parent()
+                .ok_or_else(|| io::Error::other("invalid WSM_DATA_DIR"))?;
+        }
+        if parent.canonicalize()?.starts_with(&runtime) {
+            return Err(io::Error::other(
+                "choose WSM_DATA_DIR outside the prepared runtime",
+            ));
+        }
+        std::fs::create_dir_all(data)?;
     }
-    if parent.canonicalize()?.starts_with(&runtime) {
-        return Err(io::Error::other(
-            "choose WSM_DATA_DIR outside the prepared runtime",
-        ));
-    }
-    std::fs::create_dir_all(&data)?;
     let data = data.canonicalize()?;
+    if !data.is_dir() || data.starts_with(&runtime) || runtime.starts_with(&data) {
+        return Err(io::Error::other("invalid desktop volume location"));
+    }
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(data.join(".wsm-session.lock"))?;
     lock.try_lock().map_err(|e| {
         io::Error::other(format!(
@@ -389,48 +408,112 @@ fn launch_session(system_services: bool, desktop: Option<&Path>) -> io::Result<O
         return Ok(None);
     }
     let volume = desktop.map(desktop_volume).transpose()?;
+    let kernel = Arc::new(Kernel::default());
+    if desktop.is_some() {
+        kernel.set_initial_display(crate::ipc::DisplayMode::from_env()?);
+    }
+    supervise(
+        system_services,
+        desktop.zip(volume.as_ref().map(|(data, _)| data.as_path())),
+        &env::current_exe()?,
+        &kernel,
+        None,
+    )
+    .map(Some)
+}
+
+pub(crate) fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+fn supervise(
+    system_services: bool,
+    desktop: Option<(&Path, &Path)>,
+    executable: &Path,
+    kernel: &Arc<Kernel>,
+    host: Option<&DesktopHost>,
+) -> io::Result<i32> {
     // The supervisor owns the mount namespace for exactly one boot. Drop
     // the worker job before cleaning up its temporary files.
     let mounts = desktop
         .map(|_| tempfile::Builder::new().prefix("wsm-mounts-").tempdir())
         .transpose()?;
-    let job = job::WorkerJob::new()?;
-    let kernel = Arc::new(Kernel::default());
-    let mut worker = Command::new(env::current_exe()?);
-    if let Some((dir, _lock)) = &volume {
-        worker.env("WSM_DATA_DIR", dir);
-    }
-    worker.env_remove("WSM_MOUNTS_DIR");
     if let Some(mounts) = &mounts {
         std::fs::create_dir(mounts.path().join("Volumes"))?;
         std::fs::create_dir(mounts.path().join("etc"))?;
-        worker.env("WSM_MOUNTS_DIR", mounts.path());
     }
     let cache = blocks::Cache::new(system_services);
-    cache.configure(&mut worker);
-    if system_services {
-        worker.env("WSM_SYSTEM_SERVICES", "1");
+    let job = job::WorkerJob::new()?;
+    let endpoint = listen_with(kernel)?;
+    let command = || {
+        let mut cmd = Command::new(executable);
+        if host.is_some() {
+            hide_console(&mut cmd);
+            cmd.env("WSM_WINDOWLESS_WORKERS", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        }
+        cmd.env_remove("WSM_MOUNTS_DIR");
+        if let (Some((_, data)), Some(mounts)) = (desktop, &mounts) {
+            cmd.env("WSM_DATA_DIR", data)
+                .env("WSM_MOUNTS_DIR", mounts.path());
+        }
+        cache.configure(&mut cmd);
+        job.configure(&mut cmd);
+        if system_services {
+            cmd.env("WSM_SYSTEM_SERVICES", "1");
+        }
+        cmd.env(SESSION_ENV, &endpoint);
+        cmd
+    };
+    let mut worker = command();
+    if let Some((runtime, _)) = desktop
+        && host.is_some()
+    {
+        worker
+            .args(["run", "--runtime"])
+            .arg(runtime)
+            .arg("--desktop");
+    } else {
+        worker.args(env::args_os().skip(1));
     }
-    job.configure(&mut worker);
-    let endpoint = listen_with(&kernel)?;
-    let mut child = worker
-        .args(env::args_os().skip(1))
-        .env(SESSION_ENV, &endpoint)
-        .spawn()?;
-    if let (Some(runtime), Some((dir,_))) = (desktop, &volume) {
+    let mut child = worker.spawn()?;
+    let Some((runtime, data)) = desktop else {
+        return Ok(child.wait()?.code().unwrap_or(1));
+    };
+    let result = (|| {
         let mut published = None;
+        let mut next_setup_check = std::time::Instant::now();
         while child.try_wait()?.is_none() {
-            if let Some(pid) = kernel.configd_pid() && published != Some(pid) {
+            if host.is_some_and(DesktopHost::finished) {
+                return Ok(0);
+            }
+            if let Some(host) = host
+                && std::time::Instant::now() >= next_setup_check
+            {
+                host.observe_setup_marker(data);
+                next_setup_check = std::time::Instant::now() + Duration::from_secs(1);
+            }
+            if let Some(pid) = kernel.configd_pid()
+                && published != Some(pid)
+            {
                 published = Some(pid);
-                let mut cmd=Command::new(env::current_exe()?);
-                cache.configure(&mut cmd);
-                job.configure(&mut cmd);
-                cmd.env(SESSION_ENV, &endpoint).env("WSM_SYSTEM_SERVICES","1").env("WSM_DATA_DIR",dir)
-                   .args(["run","--runtime"]).arg(runtime)
-                   .args(["/usr/bin/env","XBS_DISABLE_LIBINFO=YES","OS_ACTIVITY_MODE=disable","/usr/sbin/scutil"])
-                   .stdin(Stdio::piped()).stdout(Stdio::piped());
+                let mut cmd = command();
+                cmd.args(["run", "--runtime"])
+                    .arg(runtime)
+                    .args([
+                        "/usr/bin/env",
+                        "XBS_DISABLE_LIBINFO=YES",
+                        "OS_ACTIVITY_MODE=disable",
+                        "/usr/sbin/scutil",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped());
                 thread::spawn(move || {
-                    if let Err(err)=crate::runtime::net::publish(cmd) {
+                    if let Err(err) = crate::runtime::net::publish(cmd) {
                         eprintln!("[wsm] configd network state: {err}");
                     }
                 });
@@ -440,15 +523,30 @@ fn launch_session(system_services: bool, desktop: Option<&Path>) -> io::Result<O
                     "Apple Setup Assistant failed twice. Desktop stopped to prevent a loginwindow restart loop.",
                 ));
             }
-            if kernel.display_closed() {
+            if host.is_none() && kernel.display_closed() {
                 // Dropping the session job also stops launchd's descendants.
-                return Ok(Some(0));
+                return Ok(0);
             }
             thread::sleep(Duration::from_millis(200));
         }
+        let status = child.wait()?;
+        if host.is_some() {
+            // Losing PID 1, even with exit code zero, does not prove that
+            // loginwindow finished saving and approved a guest shutdown.
+            return Err(io::Error::other("desktop worker exited unexpectedly"));
+        }
+        Ok(status.code().unwrap_or(1))
+    })();
+    if host.is_some() {
+        // The first child may not have joined the job yet when a user cancels
+        // startup. Reap it explicitly and drain descendants before unlocking.
+        if child.try_wait()?.is_none() {
+            let _ = child.kill();
+            child.wait()?;
+        }
+        job.drain()?;
     }
-    let status = child.wait()?;
-    Ok(Some(status.code().unwrap_or(1)))
+    result
 }
 
 /// Own a dedicated daemon and launch multiple workers in its namespace.

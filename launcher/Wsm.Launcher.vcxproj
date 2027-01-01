@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals"><ProjectGuid>{B0AB677B-579C-4049-8C8B-822078E4C54C}</ProjectGuid></PropertyGroup>
+  <Import Project="WinUI.props" />
+  <PropertyGroup>
+    <ReleaseDir>$(ProjectDir)..\target\release</ReleaseDir>
+    <GraphicsDir>$(ProjectDir)..\target\wsm-vgpu\release</GraphicsDir>
+    <VCToolsRedistDir Condition="'$(VCToolsRedistDir)'==''">$(VCToolsRedistInstallDir)</VCToolsRedistDir>
+    <VCToolsRedistDir Condition="'$(VCToolsRedistDir)'==''">$(VCInstallDir)Redist\MSVC\$(VCToolsVersion)\</VCToolsRedistDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Include="Assets\Workspace.svg">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="$(ReleaseDir)\wsm.exe;$(ReleaseDir)\wsm_host.dll;$(ReleaseDir)\wsm-launcher-store.exe;$(ReleaseDir)\wsm-fwprep.exe;$(GraphicsDir)\wsm_reims.dll;$(VCToolsRedistDir)x64\Microsoft.VC*.CRT\*.dll">
+      <Link>%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="$(GraphicsDir)\GPUBundles\**\*">
+      <Link>GPUBundles\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="$(GraphicsDir)\licenses\**\*">
+      <Link>licenses\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="Launcher.cpp" />
+    <ClInclude Include="Creation.h" />
+    <ClCompile Include="Creation.cpp" />
+    <ClCompile Include="Preflight.cpp" />
+    <ClInclude Include="Preflight.h" />
+    <ClCompile Include="Details.cpp" />
+    <ClInclude Include="Details.h" />
+    <ClCompile Include="Download.cpp" />
+    <ClInclude Include="Download.h" />
+  </ItemGroup>
+  <Import Project="WinUI.targets" />
+</Project>

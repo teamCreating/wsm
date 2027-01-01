@@ -1,9 +1,11 @@
-//! A Win32 window and flip-model D3D12 swap chain on one dedicated thread.
+//! Flip-model D3D12 presentation to a Win32 window or a WinUI SwapChainPanel.
 #![cfg(all(windows, target_arch = "x86_64"))]
+mod composition;
 mod gpu;
 mod input;
 
-pub use input::Input;
+pub use composition::{Composition, Panel};
+pub use input::{Input, InputState};
 use std::{
     cell::{Cell, RefCell},
     sync::OnceLock,
@@ -37,7 +39,7 @@ pub fn double_click_space() -> [u32; 2] {
 #[derive(Default)]
 struct State {
     closed: Cell<bool>,
-    input: RefCell<input::Keys>,
+    input: RefCell<InputState>,
     cursor: Cell<Option<HCURSOR>>,
     tracking: Cell<bool>,
 }
@@ -321,7 +323,7 @@ const CLOSED: &str = "WSM display window closed";
 pub struct Window {
     hwnd: isize,
     size: usize,
-    tx: mpsc::Sender<Request>,
+    tx: Option<mpsc::Sender<Request>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -437,17 +439,23 @@ impl Window {
         Ok(Self {
             hwnd,
             size: width as usize * height as usize * 4,
-            tx,
+            tx: Some(tx),
             worker: Some(worker),
         })
     }
 
     fn request(&mut self, job: Job) -> Result<(Vec<u8>, u64), String> {
         let (tx, rx) = mpsc::channel();
-        self.tx.send((job, tx)).map_err(|_| CLOSED)?;
-        unsafe {
-            PostMessageW(Some(HWND(self.hwnd as _)), RUN_JOB, WPARAM(0), LPARAM(0))
-                .map_err(|e| e.to_string())?;
+        self.tx
+            .as_ref()
+            .ok_or(CLOSED)?
+            .send((job, tx))
+            .map_err(|_| CLOSED)?;
+        if self.hwnd != 0 {
+            unsafe {
+                PostMessageW(Some(HWND(self.hwnd as _)), RUN_JOB, WPARAM(0), LPARAM(0))
+                    .map_err(|e| e.to_string())?;
+            }
         }
         rx.recv().map_err(|_| CLOSED)?
     }
@@ -506,7 +514,9 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            if !worker.is_finished() {
+            // Composition has no HWND. Disconnect its queue before joining.
+            self.tx.take();
+            if self.hwnd != 0 && !worker.is_finished() {
                 unsafe {
                     let _ =
                         PostMessageW(Some(HWND(self.hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0));

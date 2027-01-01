@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="$(Packages)\Microsoft.Windows.CppWinRT.2.0.250303.1\build\native\Microsoft.Windows.CppWinRT.targets" />
+  <Import Project="$(Packages)\Microsoft.Windows.SDK.BuildTools.10.0.26100.7175\build\Microsoft.Windows.SDK.BuildTools.targets" />
+  <Import Project="$(Packages)\Microsoft.Windows.SDK.BuildTools.MSIX.1.7.20250829.1\build\Microsoft.Windows.SDK.BuildTools.MSIX.targets" />
+  <Import Project="$(Packages)\Microsoft.WindowsAppSDK.Base.1.8.250831001\build\native\Microsoft.WindowsAppSDK.Base.targets" />
+  <Import Project="$(Packages)\Microsoft.WindowsAppSDK.InteractiveExperiences.1.8.251104001\build\native\Microsoft.WindowsAppSDK.InteractiveExperiences.targets" />
+  <Import Project="$(Packages)\Microsoft.WindowsAppSDK.Foundation.1.8.251104000\build\native\Microsoft.WindowsAppSDK.Foundation.targets" />
+  <Import Project="$(Packages)\Microsoft.WindowsAppSDK.WinUI.1.8.251105000\build\native\Microsoft.WindowsAppSDK.WinUI.targets" />
+  <Import Project="$(Packages)\Microsoft.Web.WebView2.1.0.3179.45\build\native\Microsoft.Web.WebView2.targets" />
+  <!-- SDK 1.8 batches its initializer once per distinct set of C++ defines. -->
+  <Target Name="UniqueInitializer" AfterTargets="WindowsAppRuntimeAutoInitializer">
+    <ItemGroup>
+      <_Initializers Include="@(ClCompile)" Condition="'%(ClCompile.Filename)'=='WindowsAppRuntimeAutoInitializer'" />
+      <ClCompile Remove="@(_Initializers)" />
+      <ClCompile Include="@(_Initializers->Distinct())" />
+    </ItemGroup>
+  </Target>
+  <!-- Desktop Build Tools installations can omit the C++ UWP workload. -->
+  <Target Name="CompileWinUI" BeforeTargets="ClCompile" DependsOnTargets="MarkupCompilePass1;MarkupCompilePass2" />
+  <Target Name="ResolveWinUIMetadata" BeforeTargets="MarkupCompilePass2">
+    <ItemGroup>
+      <WinMDReferenceToCompile Include="@(ReferencePath)" Condition="'%(ReferencePath.Extension)' == '.winmd'" />
+    </ItemGroup>
+  </Target>
+</Project>

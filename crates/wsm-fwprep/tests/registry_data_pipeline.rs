@@ -21,7 +21,7 @@ use wsm_fwprep::registry::{
     DeviceTreeNode, build_im4p_der, build_registry_from_im4p, deserialize_registry_bin,
     serialize_apple_devicetree,
 };
-use wsm_fwprep::{InstallOptions, add_app_cryptex, run_install};
+use wsm_fwprep::{InstallOptions, InstallStage, add_app_cryptex, run_install_with_progress};
 
 #[test]
 fn im4p_devicetree_registry_and_data_init() {
@@ -164,8 +164,22 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
         zip.finish().unwrap();
     }
 
+    let before = fs::read(&ipsw_path).unwrap();
+    let info = wsm_fwprep::ipsw::inspect(&ipsw_path, "j313ap").unwrap();
+    assert_eq!(info.board, "j313ap");
+    assert_eq!(info.build, "24D60");
+    assert_eq!(info.size, before.len() as u64);
+    assert!(info.has_device_tree && info.has_system_cryptex && info.has_app_cryptex);
+    assert_eq!(info.trust_caches, 1);
+    assert!(wsm_fwprep::ipsw::inspect(&ipsw_path, "unknown").is_err());
+    let cache = tmp.path().join("private/cache");
+    assert!(wsm_fwprep::prepare_wkms(&ipsw_path, "j313ap", &cache, false).unwrap().is_none());
+    assert_eq!(fs::read(&ipsw_path).unwrap(), before);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+
     // 6. Run full install pipeline
-    let manifest = run_install(&InstallOptions {
+    let mut stages = Vec::new();
+    let options = InstallOptions {
         ipsw_path: ipsw_path.clone(),
         out_dir: out_dir.clone(),
         board: "j313ap".to_string(),
@@ -174,8 +188,10 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
         cryptex_dmg_override: None,
         rewrite_code: false,
         skip_system_os: false,
-    })
-    .expect("run_install on synthetic IPSW");
+    };
+    let manifest = run_install_with_progress(&options, |stage| stages.push(stage))
+        .expect("run_install on synthetic IPSW");
+    assert_eq!(stages, [InstallStage::Extract, InstallStage::Registry]);
 
     assert_eq!(manifest.product_version, "15.3");
     assert_eq!(manifest.product_build_version, "24D60");

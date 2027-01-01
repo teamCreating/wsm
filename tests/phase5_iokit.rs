@@ -454,6 +454,88 @@ fn guest_display_device_tree() {
     exercise(false, "guest_display_device_tree")
 }
 
+#[test]
+fn guest_display_modes() {
+    const NAME: &str = "guest_display_modes";
+    let cases = [
+        (1024u32, 640u32, 1u32),
+        (1373, 911, 1),
+        (1440, 900, 2),
+        (1920, 1080, 2),
+    ];
+    let Some(case) = std::env::var("WSM_DISPLAY_CASE").ok() else {
+        for (i, (width, height, scale)) in cases.into_iter().enumerate() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("WSM_DISPLAY_CASE", i.to_string())
+                .env("WSM_DISPLAY_MODE", format!("{width}x{height}@{scale}"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        return;
+    };
+    if std::env::var_os("WSM_IOKIT_WORKER").is_none() {
+        let session = Session::start_phase5(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        // Only the session owner receives the mode. It must survive a worker
+        // launched with a different environment.
+        command
+            .args(["--exact", NAME, "--nocapture"])
+            .env_remove("WSM_DISPLAY_MODE")
+            .env("WSM_IOKIT_WORKER", "1");
+        assert!(session.configure(&mut command).status().unwrap().success());
+        return;
+    }
+    let (width, height, scale) = cases[case.parse::<usize>().unwrap()];
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    p.vm.map_anon_fixed(BUF, 0x4000, 3, 3).unwrap();
+    rpc(&mut p, 0x303, 205, &[]);
+    let main = port(&p);
+    let fb = connect(&mut p, main, "IOMobileFramebuffer", 0);
+    method(&mut p, fb, 8, &[], &[], 0, 2);
+    assert_eq!(p.vm.read_u64(BUF + 44), Some((width * scale).into()));
+    assert_eq!(p.vm.read_u64(BUF + 52), Some((height * scale).into()));
+    method(&mut p, fb, 28, &[], &[], 0, 1);
+    assert_eq!(p.vm.read_u64(BUF + 44), Some((110 * scale).into()));
+    method(&mut p, fb, 29, &[], &[], 8, 0);
+    assert_eq!(
+        p.vm.read_u32(BUF + 40),
+        Some((height as f32 / 110.).to_bits())
+    );
+    assert_eq!(
+        p.vm.read_u32(BUF + 44),
+        Some((width as f32 / 110.).to_bits())
+    );
+    let short = method_body(29, &[], &[], 7, 0);
+    assert_ne!(rpc_status(&mut p, fb, 2865, &short), 0);
+
+    // Before any frame is presented pointer clipping must already use the
+    // session's render size, not the host window or the firmware template.
+    let system = connect(&mut p, main, "IOHIDSystem", 0);
+    method(&mut p, system, 0, &[4], &[], 0, 0);
+    method(&mut p, system, 1, &[1], &[], 0, 0);
+    rpc(
+        &mut p,
+        system,
+        2863,
+        &words(&[1, 0x103, 0, 19 << 16, 0, 1, 0, 0, 0, 0, 0, 1]),
+    );
+    let page = p.vm.read_u64(BUF + 36).unwrap();
+    let globals = page + u64::from(p.vm.read_u32(page).unwrap());
+    let position = words(&[1, 2, 3, 4, 4096 << 8, 4096 << 8, p.ipc.pid()]);
+    method(&mut p, system, 4, &[], &position, 0, 0);
+    assert_eq!(
+        p.vm.read_u32(globals + 56),
+        Some(((width * scale) << 8) - 1)
+    );
+    assert_eq!(
+        p.vm.read_u32(globals + 60),
+        Some(((height * scale) << 8) - 1)
+    );
+}
+
 fn display_device_tree(p: &mut DarwinProcess, main: u32) {
     fn strings(values: &[&str]) -> Vec<u8> {
         let mut bytes = words(&[0, 1]);

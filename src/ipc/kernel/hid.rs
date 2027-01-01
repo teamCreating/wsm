@@ -473,7 +473,7 @@ impl State {
             .last
             .as_ref()
             .map(|p| (p.width, p.height))
-            .unwrap_or((1920, 1080))
+            .unwrap_or_else(|| self.display.mode.pixels())
     }
 
     pub(super) fn input(&mut self, event: Input) {

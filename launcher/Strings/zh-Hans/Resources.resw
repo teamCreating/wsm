@@ -1,0 +1,211 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms</value></resheader>
+  <data name="AppName" xml:space="preserve"><value>WSM 启动器</value></data>
+  <data name="WelcomeTitle.Text" xml:space="preserve"><value>Windows Subsystem for macOS</value></data>
+  <data name="HomeNav.Content" xml:space="preserve"><value>首页</value></data>
+  <data name="HomeCreate.Text" xml:space="preserve"><value>创建新的 WSM 实例</value></data>
+  <data name="HomeImport.Text" xml:space="preserve"><value>导入一个 WSM 实例</value></data>
+  <data name="HomeFirmware.Text" xml:space="preserve"><value>管理 macOS 固件</value></data>
+  <data name="PickInstance" xml:space="preserve"><value>选择包含 instance.json 和 Data 的 WSM 实例目录</value></data>
+  <data name="Importing" xml:space="preserve"><value>正在校验实例和系统文件</value></data>
+  <data name="FirmwareNav.Content" xml:space="preserve"><value>固件库</value></data>
+  <data name="FirmwareTitle.Text" xml:space="preserve"><value>固件库</value></data>
+  <data name="FirmwareCatalog.Text" xml:space="preserve"><value>可用固件</value></data>
+  <data name="FirmwareEmpty.Text" xml:space="preserve"><value>尚无可用固件</value></data>
+  <data name="AddFirmware.Text" xml:space="preserve"><value>添加固件</value></data>
+  <data name="FirmwareStorage" xml:space="preserve"><value>固件存储目录</value></data>
+  <data name="UseFirmware.Content" xml:space="preserve"><value>新建实例</value></data>
+  <data name="CheckFirmware.Content" xml:space="preserve"><value>校验</value></data>
+  <data name="PrepareDownload" xml:space="preserve"><value>下载并准备</value></data>
+  <data name="PrepareLocal" xml:space="preserve"><value>导入并准备</value></data>
+  <data name="LinkFirmware" xml:space="preserve"><value>校验并添加</value></data>
+  <data name="VerifyFirmware" xml:space="preserve"><value>重新校验</value></data>
+  <data name="FirmwareReady" xml:space="preserve"><value>macOS {0} ({1}) 已通过校验，可用于新建实例。</value></data>
+  <data name="Settings.Content" xml:space="preserve"><value>设置</value></data>
+  <data name="NewInstance.Content" xml:space="preserve"><value>新建实例</value></data>
+  <data name="Preferences.Text" xml:space="preserve"><value>设置</value></data>
+  <data name="CreateTitle" xml:space="preserve"><value>新建实例</value></data>
+  <data name="Configuration.Text" xml:space="preserve"><value>实例配置</value></data>
+  <data name="Version.Text" xml:space="preserve"><value>macOS 版本</value></data>
+  <data name="Policy.Text" xml:space="preserve"><value>显示模式</value></data>
+  <data name="View.Text" xml:space="preserve"><value>画面适配</value></data>
+  <data name="Scale.Text" xml:space="preserve"><value>HiDPI</value></data>
+  <data name="DataPath.Text" xml:space="preserve"><value>数据位置</value></data>
+  <data name="RuntimePath.Text" xml:space="preserve"><value>系统位置</value></data>
+  <data name="Retry.Content" xml:space="preserve"><value>重试</value></data>
+  <data name="Edit.Content" xml:space="preserve"><value>编辑</value></data>
+  <data name="Browse.Content" xml:space="preserve"><value>浏览</value></data>
+  <data name="Create.Content" xml:space="preserve"><value>创建实例</value></data>
+  <data name="Save.Content" xml:space="preserve"><value>保存</value></data>
+  <data name="Cancel.Content" xml:space="preserve"><value>取消</value></data>
+  <data name="Pause.Content" xml:space="preserve"><value>暂停</value></data>
+  <data name="DefaultStorage.Header" xml:space="preserve"><value>默认实例目录</value></data>
+  <data name="Storage.Header" xml:space="preserve"><value>实例目录</value></data>
+  <data name="Name.Header" xml:space="preserve"><value>实例名称</value></data>
+  <data name="Source.Header" xml:space="preserve"><value>系统来源</value></data>
+  <data name="Prepared.Content" xml:space="preserve"><value>关联已有运行目录</value></data>
+  <data name="Local.Content" xml:space="preserve"><value>导入本地 IPSW</value></data>
+  <data name="Online.Content" xml:space="preserve"><value>从 Apple 下载 macOS 27.3 (26C62)</value></data>
+  <data name="Network.Content" xml:space="preserve"><value>允许准备系统时从 Apple 获取所需材料</value></data>
+  <data name="General.Text" xml:space="preserve"><value>常规</value></data>
+  <data name="Display.Text" xml:space="preserve"><value>显示</value></data>
+  <data name="GeneralTab.Content" xml:space="preserve"><value>常规</value></data>
+  <data name="DisplayTab.Content" xml:space="preserve"><value>显示</value></data>
+  <data name="DataTab.Content" xml:space="preserve"><value>数据与诊断</value></data>
+  <data name="DiagnosticsTitle.Text" xml:space="preserve"><value>会话诊断</value></data>
+  <data name="NoHistory" xml:space="preserve"><value>暂无会话记录</value></data>
+  <data name="PolicyBox.Header" xml:space="preserve"><value>显示模式</value></data>
+  <data name="Follow.Content" xml:space="preserve"><value>跟随窗口</value></data>
+  <data name="Manual.Content" xml:space="preserve"><value>手动分辨率</value></data>
+  <data name="Width.Header" xml:space="preserve"><value>宽度（点）</value></data>
+  <data name="Height.Header" xml:space="preserve"><value>高度（点）</value></data>
+  <data name="ScaleBox.Header" xml:space="preserve"><value>HiDPI</value></data>
+  <data name="ViewBox.Header" xml:space="preserve"><value>画面适配</value></data>
+  <data name="Auto.Content" xml:space="preserve"><value>自动</value></data>
+  <data name="Standard.Content" xml:space="preserve"><value>标准</value></data>
+  <data name="Retina.Content" xml:space="preserve"><value>HiDPI</value></data>
+  <data name="Fit.Content" xml:space="preserve"><value>适应窗口</value></data>
+  <data name="Pixels.Content" xml:space="preserve"><value>原始像素</value></data>
+  <data name="ModeNotice.Text" xml:space="preserve"><value>分辨率和 HiDPI 在下次启动时生效。跟随窗口会按启动时的画面区域选择桌面大小。</value></data>
+  <data name="Locations.Text" xml:space="preserve"><value>数据与诊断</value></data>
+  <data name="PreviewName" xml:space="preserve"><value>显示客户机窗口</value></data>
+  <data name="Start" xml:space="preserve"><value>启动</value></data>
+  <data name="ShowGuest" xml:space="preserve"><value>显示窗口</value></data>
+  <data name="Restart" xml:space="preserve"><value>重新启动</value></data>
+  <data name="Off" xml:space="preserve"><value>已关机</value></data>
+  <data name="Booting" xml:space="preserve"><value>正在启动</value></data>
+  <data name="Running" xml:space="preserve"><value>运行中</value></data>
+  <data name="ExitUnexpected" xml:space="preserve"><value>已异常退出</value></data>
+  <data name="ExitForced" xml:space="preserve"><value>已强制结束</value></data>
+  <data name="ExitReason" xml:space="preserve"><value>客户机会话已结束，退出代码为 {0}。</value></data>
+  <data name="CurrentVersion" xml:space="preserve"><value>macOS {0} ({1})</value></data>
+  <data name="FollowLabel" xml:space="preserve"><value>跟随窗口（启动时）</value></data>
+  <data name="ManualLabel" xml:space="preserve"><value>手动分辨率，{0} × {1} 点</value></data>
+  <data name="ScaleAuto" xml:space="preserve"><value>自动</value></data>
+  <data name="ScaleOne" xml:space="preserve"><value>标准</value></data>
+  <data name="ScaleTwo" xml:space="preserve"><value>HiDPI</value></data>
+  <data name="FitLabel" xml:space="preserve"><value>适应窗口</value></data>
+  <data name="PixelsLabel" xml:space="preserve"><value>原始像素</value></data>
+  <data name="RuntimeFolder" xml:space="preserve"><value>运行目录</value></data>
+  <data name="FilePath" xml:space="preserve"><value>IPSW 文件</value></data>
+  <data name="OnlineSize" xml:space="preserve"><value>从 Apple 下载 {0} GiB，准备系统另需约 40 GiB。SHA-256 比对值来自 ipsw.me。</value></data>
+  <data name="LocalSize" xml:space="preserve"><value>准备系统预计需要 40 GiB 可用空间。仅支持已收录的 26C62 构建。</value></data>
+  <data name="Reusing" xml:space="preserve"><value>此位置已有 macOS {0} ({1})，无需下载。</value></data>
+  <data name="SaveOK" xml:space="preserve"><value>已保存</value></data>
+  <data name="EditTitle" xml:space="preserve"><value>“{0}”的实例详情</value></data>
+  <data name="Unsaved" xml:space="preserve"><value>保存对“{0}”的更改？</value></data>
+  <data name="SaveButton" xml:space="preserve"><value>保存</value></data>
+  <data name="Discard" xml:space="preserve"><value>放弃更改</value></data>
+  <data name="CancelButton" xml:space="preserve"><value>取消</value></data>
+  <data name="DataUsage" xml:space="preserve"><value>数据占用 {0} GiB</value></data>
+  <data name="UsagePending" xml:space="preserve"><value>正在统计数据占用</value></data>
+  <data name="StopDuringInstall" xml:space="preserve"><value>正在准备系统，请等待任务完成后再关闭此窗口。</value></data>
+  <data name="Stage_probe" xml:space="preserve"><value>正在检查运行环境</value></data>
+  <data name="Stage_download" xml:space="preserve"><value>正在下载系统</value></data>
+  <data name="Stage_hash" xml:space="preserve"><value>正在校验 IPSW</value></data>
+  <data name="Stage_prepare" xml:space="preserve"><value>正在准备系统</value></data>
+  <data name="Stage_extract" xml:space="preserve"><value>正在提取系统文件</value></data>
+  <data name="Stage_cache" xml:space="preserve"><value>正在处理共享缓存</value></data>
+  <data name="Stage_registry" xml:space="preserve"><value>正在创建设备注册表</value></data>
+  <data name="Stage_verify" xml:space="preserve"><value>正在校验运行目录</value></data>
+  <data name="Stage_create" xml:space="preserve"><value>正在创建数据卷</value></data>
+  <data name="StageAmount" xml:space="preserve"><value>{0}　{1} / {2} GiB</value></data>
+  <data name="StageElapsed" xml:space="preserve"><value>{0}　已用 {1} 秒</value></data>
+  <data name="Diagnostics.Content" xml:space="preserve"><value>查看诊断</value></data>
+  <data name="NoSessionLog" xml:space="preserve"><value>本次启动未生成会话记录。</value></data>
+  <data name="SetupRecorded" xml:space="preserve"><value>已记录安装进度</value></data>
+  <data name="SetupObserved" xml:space="preserve"><value>设置助理已运行</value></data>
+  <data name="SetupUnknown" xml:space="preserve"><value>未记录设置进度</value></data>
+  <data name="SetupActive" xml:space="preserve"><value>正在设置 macOS</value></data>
+  <data name="SetupIncomplete" xml:space="preserve"><value>设置未完成</value></data>
+  <data name="FirstFrame" xml:space="preserve"><value>首帧耗时  {0} 毫秒&#10;画面大小  {1} × {2} 像素&#10;渲染倍率  {3} 倍</value></data>
+  <data name="NoFrame" xml:space="preserve"><value>未记录首帧</value></data>
+  <data name="ExitUnknown" xml:space="preserve"><value>未记录退出原因</value></data>
+  <data name="ExitCode" xml:space="preserve"><value>退出代码  {0}</value></data>
+  <data name="LastSession" xml:space="preserve"><value>最近会话  {0} 秒&#10;{1}&#10;{2}&#10;{3}</value></data>
+  <data name="RetryCreate" xml:space="preserve"><value>重试</value></data>
+  <data name="ResumeButton" xml:space="preserve"><value>继续</value></data>
+  <data name="CreateButton" xml:space="preserve"><value>创建实例</value></data>
+  <data name="Error_invalid_request" xml:space="preserve"><value>请求格式不兼容，请检查启动器和实例库版本。</value></data>
+  <data name="Error_invalid_instance" xml:space="preserve"><value>请选择含有有效 instance.json 和 Data 的 WSM 实例目录。</value></data>
+  <data name="Error_instance_picker" xml:space="preserve"><value>无法打开实例目录选择器，请重试。</value></data>
+  <data name="Error_instance_moved" xml:space="preserve"><value>实例位置或数据卷身份与记录不符，请选择原实例目录。</value></data>
+  <data name="Error_instance_conflict" xml:space="preserve"><value>此实例的标识或数据卷已用于其他实例。</value></data>
+  <data name="Error_instance_busy" xml:space="preserve"><value>数据卷正在使用中，请停止该实例后重试。</value></data>
+  <data name="Error_invalid_name" xml:space="preserve"><value>请输入有效的实例名称，最多 128 个字符。</value></data>
+  <data name="Error_invalid_storage" xml:space="preserve"><value>请选择可写的本地 NTFS 目录，并确保它位于系统目录和其他实例之外。</value></data>
+  <data name="Error_invalid_runtime" xml:space="preserve"><value>运行目录校验失败，请选择完整的预处理系统。</value></data>
+  <data name="Error_runtime_changed" xml:space="preserve"><value>系统文件缺失或与登记的构建不一致，请检查原系统目录。</value></data>
+  <data name="Error_data_unavailable" xml:space="preserve"><value>无法访问原数据卷。请检查磁盘和目录，或确认其未被其他会话占用。</value></data>
+  <data name="Error_not_found" xml:space="preserve"><value>找不到此实例，请刷新列表。</value></data>
+  <data name="Error_conflict" xml:space="preserve"><value>其他窗口已更改相同设置，请重新打开详情并核对后再保存。</value></data>
+  <data name="Error_library_error" xml:space="preserve"><value>无法读取或保存实例库，请检查目录权限和可用空间。</value></data>
+  <data name="Error_store_unavailable" xml:space="preserve"><value>无法打开实例库工具，请检查程序文件。</value></data>
+  <data name="Error_components_missing" xml:space="preserve"><value>启动组件不完整，请检查 WSM 程序和图形插件。</value></data>
+  <data name="Error_session_busy" xml:space="preserve"><value>该实例正在启动或正被其他会话占用，请稍后重试。</value></data>
+  <data name="Error_launch_failed" xml:space="preserve"><value>无法启动客户机，请检查程序文件后重试。</value></data>
+  <data name="Error_invalid_ipsw" xml:space="preserve"><value>无法识别此 IPSW 文件或板型不兼容。</value></data>
+  <data name="Error_unverified_source" xml:space="preserve"><value>来源未验证，无法自动安装该系统。</value></data>
+  <data name="Error_hash_mismatch" xml:space="preserve"><value>文件摘要不符，请重新下载或选择其他文件。</value></data>
+  <data name="Error_network_required" xml:space="preserve"><value>缺少必要材料，请允许连接 Apple 后重试。</value></data>
+  <data name="Error_network_error" xml:space="preserve"><value>无法从 Apple 获取必要材料，请检查网络后重试。</value></data>
+  <data name="Error_no_space" xml:space="preserve"><value>磁盘可用空间不足，请更换位置或释放空间后重试。</value></data>
+  <data name="Error_install_failed" xml:space="preserve"><value>系统准备失败，请检查文件和目标磁盘后重试。</value></data>
+  <data name="Error_busy" xml:space="preserve"><value>另一任务正在准备该系统，请稍后重试。</value></data>
+  <data name="Error_invalid_display" xml:space="preserve"><value>请检查桌面尺寸。HiDPI 最大支持 1920 × 1080 点。</value></data>
+  <data name="Error_download_paused" xml:space="preserve"><value>下载已暂停</value></data>
+  <data name="Error_download_busy" xml:space="preserve"><value>该系统正在下载，请稍后重试。</value></data>
+  <data name="Error_download_network" xml:space="preserve"><value>下载中断，请检查网络连接后重试。</value></data>
+  <data name="Error_download_source" xml:space="preserve"><value>下载地址或服务器响应不符合要求，已停止下载。</value></data>
+  <data name="Error_download_io" xml:space="preserve"><value>无法读写下载文件，请检查权限和磁盘空间。</value></data>
+  <data name="Error_vulkan_unavailable" xml:space="preserve"><value>图形插件无法使用 Vulkan，请检查显卡驱动。</value></data>
+  <data name="Error_d3d_unavailable" xml:space="preserve"><value>无法创建 D3D12 合成交换链，请检查显卡驱动。</value></data>
+  <data name="Error_low_memory" xml:space="preserve"><value>系统剩余内存或提交额度不足，请关闭其他应用后重试。</value></data>
+  <data name="Error_display_failed" xml:space="preserve"><value>客户机画面初始化失败，请检查显卡驱动和显示模式。</value></data>
+  <data name="Error_session_failed" xml:space="preserve"><value>客户机会话意外结束，请检查系统和实例数据。</value></data>
+  <data name="GuestF11" xml:space="preserve"><value>F11</value></data>
+  <data name="Pausing" xml:space="preserve"><value>正在保存下载进度</value></data>
+  <data name="ImportSize" xml:space="preserve"><value>macOS {0} ({1})，文件大小 {2} GiB。校验后准备系统另需约 40 GiB。</value></data>
+  <data name="Error_guest_config" xml:space="preserve"><value>客户机配置无效，请核对实例详情与程序版本。</value></data>
+  <data name="Error_picker" xml:space="preserve"><value>无法打开文件选择窗口，请直接输入路径。</value></data>
+  <data name="GuestInstance" xml:space="preserve"><value>实例</value></data>
+  <data name="GuestDisplay" xml:space="preserve"><value>显示</value></data>
+  <data name="GuestInput" xml:space="preserve"><value>输入</value></data>
+  <data name="GuestHelp" xml:space="preserve"><value>帮助</value></data>
+  <data name="GuestReturn" xml:space="preserve"><value>返回启动器</value></data>
+  <data name="GuestDetails" xml:space="preserve"><value>实例详情</value></data>
+  <data name="GuestShutdown" xml:space="preserve"><value>关机</value></data>
+  <data name="GuestPowerUnavailable" xml:space="preserve"><value>当前版本尚不支持由 Windows 发起正常关机或重新启动。</value></data>
+  <data name="GuestForce" xml:space="preserve"><value>强制结束</value></data>
+  <data name="GuestAbort" xml:space="preserve"><value>取消启动</value></data>
+  <data name="GuestMinimize" xml:space="preserve"><value>保持运行并最小化</value></data>
+  <data name="GuestClose" xml:space="preserve"><value>关闭“{0}”的窗口？</value></data>
+  <data name="GuestWarning" xml:space="preserve"><value>强制结束会丢失未保存的更改。</value></data>
+  <data name="GuestWarningBoot" xml:space="preserve"><value>取消启动会立即结束本次会话。</value></data>
+  <data name="GuestManual" xml:space="preserve"><value>手动分辨率</value></data>
+  <data name="GuestResolution" xml:space="preserve"><value>设置分辨率…</value></data>
+  <data name="GuestScale" xml:space="preserve"><value>HiDPI</value></data>
+  <data name="GuestFull" xml:space="preserve"><value>全屏</value></data>
+  <data name="GuestFocus" xml:space="preserve"><value>将焦点交给客户机</value></data>
+  <data name="GuestRelease" xml:space="preserve"><value>释放输入</value></data>
+  <data name="GuestMapping" xml:space="preserve"><value>查看按键映射</value></data>
+  <data name="GuestMappingText" xml:space="preserve"><value>Alt 对应 Option，Ctrl 对应 Control。&#10;按 Ctrl+Alt 释放输入，按 F10 显示菜单，按 F11 切换全屏。&#10;Windows 系统快捷键由宿主处理。</value></data>
+  <data name="GuestInstructions" xml:space="preserve"><value>操作说明</value></data>
+  <data name="GuestInstructionsText" xml:space="preserve"><value>单击画面将键盘输入交给 macOS。按 F11 退出全屏。&#10;跟随窗口按启动时的画面区域选择桌面大小。调整窗口会缩放当前画面，分辨率和 HiDPI 设置在下次启动时生效。&#10;若设置助理提示磁盘安全策略问题，请保留实例数据，切勿抹掉 Windows 磁盘。</value></data>
+  <data name="GuestRestartNeeded" xml:space="preserve"><value>此显示设置将在下次启动时生效。</value></data>
+  <data name="GuestSummary" xml:space="preserve"><value>本次会话诊断</value></data>
+  <data name="GuestSummaryText" xml:space="preserve"><value>运行时间  {0} 秒&#10;画面大小  {1} × {2} 像素&#10;窗口缩放  {3}%&#10;系统构建  {4}</value></data>
+  <data name="GuestExport" xml:space="preserve"><value>导出诊断</value></data>
+  <data name="GuestExportText" xml:space="preserve"><value>将导出一份文本文件，内容如下。&#10;&#10;{0}</value></data>
+  <data name="GuestAbout" xml:space="preserve"><value>关于 WSM</value></data>
+  <data name="GuestAboutText" xml:space="preserve"><value>WSM 0.1.0&#10;适用于 Windows x64 的 macOS 用户空间运行环境。</value></data>
+  <data name="GuestOK" xml:space="preserve"><value>确定</value></data>
+  <data name="GuestLaunchFailed" xml:space="preserve"><value>无法打开启动器。请确认程序文件完整。</value></data>
+  <data name="GuestSaveFailed" xml:space="preserve"><value>无法保存诊断文件，请选择其他位置。</value></data>
+  <data name="GuestPanel" xml:space="preserve"><value>客户机画面</value></data>
+
+</root>

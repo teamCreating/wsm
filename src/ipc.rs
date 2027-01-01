@@ -1,6 +1,7 @@
 //! Mach IPC boundary. Only task-local names and descriptors cross the wire.
 //! The same kernel serves standalone library users and sessiond workers.
 mod display;
+pub(crate) use display::DisplayMode;
 mod kernel;
 pub(crate) mod disk;
 mod message;
@@ -32,6 +33,15 @@ pub(crate) fn trailer_size(options: u32) -> u32 {
 }
 
 pub(crate) const AUDIT_SESSION: u32 = 100001;
+
+pub(crate) const SETUP_SPRINGBOARD: &str =
+    "/System/Library/CoreServices/Setup Assistant.app/Contents/SharedSupport/SetupAssistantSpringboard";
+pub(crate) const SETUP_ASSISTANT: &str =
+    "/System/Library/CoreServices/Setup Assistant.app/Contents/MacOS/Setup Assistant";
+
+pub(crate) fn setup_image(path: &str) -> bool {
+    matches!(path, SETUP_SPRINGBOARD | SETUP_ASSISTANT)
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct AuditInfo {
@@ -284,6 +294,7 @@ pub(crate) enum Request {
     WatchFrame([u32; 4], u32),
     FrameChange,
     WatchFrameMatch([u32; 4], Vec<u8>, u32),
+    SetupStarted,
 }
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) struct ReceivePoll {
@@ -376,6 +387,7 @@ pub(crate) enum Reply {
     TerminationEpoch(String),
     ExitStatus(Option<u32>),
     Mailbox(String),
+    DisplayMode(DisplayMode),
 }
 
 enum Service {
@@ -706,6 +718,9 @@ impl Client {
     }
     pub(crate) fn setup_exit(&mut self, status: i32) {
         let _ = self.call(Request::SetupExit(status));
+    }
+    pub(crate) fn setup_started(&mut self) {
+        let _ = self.call(Request::SetupStarted);
     }
     pub(crate) fn io_port(&mut self) -> Kr<u32> {
         self.value(Request::IoPort)

@@ -45,14 +45,28 @@ pub enum Input {
 }
 
 #[derive(Default)]
-pub(super) struct Keys {
+pub struct InputState {
     pressed: BTreeSet<u16>,
-    pub buttons: u32,
+    pub(super) buttons: u32,
     point: Option<(f64, f64)>,
-    pub events: Vec<Input>,
+    pub(super) events: Vec<Input>,
 }
 
-impl Keys {
+impl InputState {
+    /// Use the same physical scan codes, capture and release semantics for XAML
+    /// and Win32. Coordinates are relative to the image, excluding black bars.
+    pub fn translate(
+        &mut self,
+        msg: u32,
+        w: usize,
+        l: isize,
+        width: i32,
+        height: i32,
+    ) -> impl Iterator<Item = Input> {
+        self.message(msg, w, l, width, height);
+        self.events.drain(..)
+    }
+
     fn pointer(&mut self, x: f64, y: f64, buttons: u32) {
         if self.point == Some((x, y)) && self.buttons == buttons {
             return;
@@ -72,7 +86,14 @@ impl Keys {
     }
 
     /// Return true when this message takes the pointer outside the client.
-    pub fn message(&mut self, msg: u32, w: usize, l: isize, width: i32, height: i32) -> bool {
+    pub(super) fn message(
+        &mut self,
+        msg: u32,
+        w: usize,
+        l: isize,
+        width: i32,
+        height: i32,
+    ) -> bool {
         match msg {
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
             | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -116,8 +137,9 @@ impl Keys {
                     let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                     if down {
                         self.pressed.insert(usage);
-                    } else {
-                        self.pressed.remove(&usage);
+                    } else if !self.pressed.remove(&usage) {
+                        // A focus change may already have released this key.
+                        return false;
                     }
                     self.events.push(Input::Key { usage, down });
                 }
@@ -149,11 +171,12 @@ mod tests {
         assert_eq!(usage(0x48, true), Some(82));
         assert_eq!(usage(0x48, false), Some(96));
         assert_eq!(usage(0xff, false), None);
-        let mut k = Keys::default();
+        let mut k = InputState::default();
         k.message(WM_KEYDOWN, 0, 0x1e << 16, 4, 5);
         k.message(WM_LBUTTONDOWN, 1, 4 << 16, 4, 5);
         k.message(WM_MOUSEHWHEEL, 0xffc4_0000, 0, 4, 5);
         k.message(WM_KILLFOCUS, 0, 0, 4, 5);
+        k.message(WM_KEYUP, 0, 0x1e << 16, 4, 5);
         assert_eq!(
             k.events,
             [
@@ -183,7 +206,7 @@ mod tests {
     #[test]
     fn leaving_releases_once_at_last_client_position_and_reentry_is_a_move() {
         for outside in [5 << 16, 0xffff_0000, 4, 0xffff] {
-            let mut k = Keys::default();
+            let mut k = InputState::default();
             let last = (4 << 16) | 3;
             k.message(WM_LBUTTONDOWN, 1, last, 4, 5);
             k.message(WM_MOUSEMOVE, 1, outside, 4, 5);
@@ -205,7 +228,7 @@ mod tests {
 
     #[test]
     fn leaving_a_drag_does_not_release_the_keyboard() {
-        let mut k = Keys::default();
+        let mut k = InputState::default();
         k.message(WM_KEYDOWN, 0, 0x1e << 16, 1, 1);
         k.message(WM_RBUTTONDOWN, 2, 0, 1, 1);
         assert!(k.message(WM_MOUSELEAVE, 0, 0, 1, 1));
@@ -218,7 +241,7 @@ mod tests {
 
     #[test]
     fn repeated_remote_moves_preserve_button_transitions() {
-        let mut k = Keys::default();
+        let mut k = InputState::default();
         for (msg, w) in [
             (WM_MOUSEMOVE, 0),
             (WM_MOUSEMOVE, 0),

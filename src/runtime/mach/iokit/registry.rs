@@ -1,6 +1,7 @@
 //! The Phase 5 IOService plane. Entry IDs match io_registry_entry_get_registry_entry_id
 //! and the sender IDs carried by HID event queues.
 use super::*;
+use crate::ipc::DisplayMode;
 use crate::ipc::disk::Container;
 use plist::{Dictionary, Value, XmlWriteOptions};
 
@@ -67,7 +68,7 @@ fn dict<const N: usize>(items: [(&str, Value); N]) -> Dictionary {
     items.into_iter().collect()
 }
 
-fn snapshot(i: usize) -> Dictionary {
+fn snapshot(i: usize, mode: DisplayMode) -> Dictionary {
     let class = if matches!(i, 0 | 8..=10) {
         "IORegistryEntry"
     } else {
@@ -220,8 +221,7 @@ fn snapshot(i: usize) -> Dictionary {
             d.insert("IOUserClientClass".into(), "IOSurfaceRootUserClient".into());
         }
         4 => {
-            // Match fwprep's virtual display and the initial WindowServer preferences.
-            let (width, height) = (1920, 1080);
+            let (width, height) = mode.pixels();
             d.insert("width".into(), width.into());
             d.insert("height".into(), height.into());
             d.insert("bytes-per-row".into(), (width * 4).into());
@@ -237,12 +237,11 @@ fn snapshot(i: usize) -> Dictionary {
             );
             d.insert("IOMFBDisplayExternal".into(), false.into());
             // SkyLight reads the scale preference only for a paravirtual
-            // display. Keep the IOMobileFramebuffer service and expose one
-            // logical point per pixel, including before the first login.
+            // display. The mode timings and the framebuffer remain in pixels.
             d.insert("IOClassNameOverride".into(), "AppleParavirtDisplay".into());
             d.insert(
                 "ParavirtDisplayPrefs".into(),
-                dict([("scaleFactor", 1.into())]).into(),
+                dict([("scaleFactor", mode.scale().into())]).into(),
             );
             d.insert("device_type".into(), Value::Data(b"display\0".to_vec()));
             // The refresh dictionary uses 32.32 seconds and absolute Mach
@@ -287,15 +286,16 @@ fn snapshot(i: usize) -> Dictionary {
                 ])
                 .into(),
             );
+            let [cm_w, cm_h] = mode.inches().map(|n| (n * 2.54).round() as u32);
             let product = dict([
                 ("ManufacturerID", "WSM".into()),
                 ("LegacyManufacturerID", 0x5e6d.into()),
                 ("ProductID", 1.into()),
                 ("ProductName", "WSM Display".into()),
                 ("SerialNumber", 1.into()),
-                // EDID uses whole centimetres. Selectors 28/29 report 110 ppi.
-                ("MaxHorizontalImageSize", 44.into()),
-                ("MaxVerticalImageSize", 25.into()),
+                // EDID uses whole centimetres. Selector 29 reports inches.
+                ("MaxHorizontalImageSize", cm_w.into()),
+                ("MaxVerticalImageSize", cm_h.into()),
             ]);
             let xy = |x: i32, y: i32| dict([("X", x.into()), ("Y", y.into())]).into();
             let colors = dict([
@@ -324,7 +324,7 @@ fn snapshot(i: usize) -> Dictionary {
                 ("Score", 1.into()),
             ]);
             d.insert("ColorElements".into(), Value::Array(vec![color.into()]));
-            let axis = |active: i32, total: i32| {
+            let axis = |active: u32, total: u32| {
                 dict([
                     ("Active", active.into()),
                     ("Total", total.into()),
@@ -338,8 +338,8 @@ fn snapshot(i: usize) -> Dictionary {
                 ("IsPreferred", true.into()),
                 ("IsVirtual", false.into()),
                 ("ColorModes", Value::Array(vec![1.into()])),
-                ("HorizontalAttributes", axis(width, 2200).into()),
-                ("VerticalAttributes", axis(height, 1125).into()),
+                ("HorizontalAttributes", axis(width, width + 280).into()),
+                ("VerticalAttributes", axis(height, height + 45).into()),
             ]);
             d.insert("TimingElements".into(), Value::Array(vec![timing.into()]));
         }
@@ -365,7 +365,7 @@ fn snapshot(i: usize) -> Dictionary {
                 data(&[u32::from_be_bytes(*b"SCfg"), 24, 24, 0x20002, 0, 0]),
             );
             d.insert("housing-color".into(), data(&[1, 0, 0, 2]));
-            d.insert("display-scale".into(), data(&[1]));
+            d.insert("display-scale".into(), data(&[mode.scale()]));
         }
         9 => {
             d.insert(
@@ -391,8 +391,8 @@ fn any(v: &Value, check: impl Fn(&Value) -> bool) -> bool {
     }
 }
 
-fn current_properties(i: usize, container: Option<&Container>) -> Dictionary {
-    let mut props = snapshot(i);
+fn current_properties(i: usize, container: Option<&Container>, mode: DisplayMode) -> Dictionary {
+    let mut props = snapshot(i, mode);
     if let Some(container) = container {
         if i == DISK_MEDIA {
             props.insert("Content".into(), "Apple_APFS".into());
@@ -410,22 +410,19 @@ fn current_properties(i: usize, container: Option<&Container>) -> Dictionary {
     props
 }
 
-fn accepts(i: usize, query: &Dictionary) -> bool {
-    accepts_with_container(i, query, &|| None)
-}
-
 pub(super) fn accepts_with_container(
     i: usize,
     query: &Dictionary,
     container: &impl Fn() -> Option<Container>,
+    mode: DisplayMode,
 ) -> bool {
     // Service discovery usually only checks class and name. Avoid building
     // full timing and colour dictionaries for those queries.
     let props = std::cell::LazyCell::new(|| {
         if matches!(i, DISK_MEDIA..=APFS_VOLUME) {
-            current_properties(i, container().as_ref())
+            current_properties(i, container().as_ref(), mode)
         } else {
-            snapshot(i)
+            snapshot(i, mode)
         }
     });
     query.iter().all(|(key, v)| match key.as_str() {
@@ -454,6 +451,7 @@ pub(super) fn accepts_with_container(
                         },
                         parent,
                         container,
+                        mode,
                     )
                 })
         }
@@ -467,9 +465,9 @@ pub(super) fn accepts_with_container(
     })
 }
 
-pub(super) fn matches(query: &Dictionary) -> Vec<usize> {
+pub(super) fn matching_services(query: &Dictionary, mode: DisplayMode) -> Vec<usize> {
     SERVICES.into_iter()
-        .filter(|&i| available(i) && accepts(i, query))
+        .filter(|&i| available(i) && accepts_with_container(i, query, &|| None, mode))
         .collect()
 }
 
@@ -518,7 +516,7 @@ fn write_object(out: &mut Vec<u8>, value: &Value, last: bool) -> Result<(), u32>
 
 #[cfg(test)]
 pub(super) fn properties(i: usize, key: Option<&str>, binary: bool) -> Result<Vec<u8>, u32> {
-    entry_properties(i, key, binary, None)
+    entry_properties(i, key, binary, None, DisplayMode::default())
 }
 
 pub(super) fn entry_properties(
@@ -526,11 +524,12 @@ pub(super) fn entry_properties(
     key: Option<&str>,
     binary: bool,
     container: Option<&Container>,
+    mode: DisplayMode,
 ) -> Result<Vec<u8>, u32> {
     if !available(i) {
         return Err(NOT_FOUND);
     }
-    let mut props = current_properties(i, container);
+    let mut props = current_properties(i, container, mode);
     let value = match key {
         None => Value::Dictionary(props),
         Some(k) => props.remove(k).ok_or(NOT_FOUND)?,
@@ -552,6 +551,14 @@ pub(super) fn entry_properties(
 mod tests {
     use super::*;
 
+    fn matches(query: &Dictionary) -> Vec<usize> {
+        matching_services(query, DisplayMode::default())
+    }
+
+    fn accepts(i: usize, query: &Dictionary) -> bool {
+        accepts_with_container(i, query, &|| None, DisplayMode::default())
+    }
+
     #[test]
     fn persistent_data_slice_has_a_separate_internal_container() {
         let provider = dict([("IOProviderClass", "IOBlockStorageDevice".into())]);
@@ -567,11 +574,11 @@ mod tests {
         ]);
         assert_eq!(matches(&query), [DATA_VOLUME]);
         assert!(!accepts(APFS_VOLUME, &query));
-        let props = snapshot(DATA_VOLUME);
+        let props = snapshot(DATA_VOLUME, DisplayMode::default());
         assert_eq!(props["RoleValue"].as_unsigned_integer(), Some(0x40));
         assert_eq!(props["BSD Minor"].as_unsigned_integer(), Some(2));
         assert_eq!(props["Removable"].as_boolean(), Some(false));
-        assert!(!snapshot(DATA_DEVICE).contains_key("DiskImageURL"));
+        assert!(!snapshot(DATA_DEVICE, DisplayMode::default()).contains_key("DiskImageURL"));
     }
 
     #[test]
@@ -585,7 +592,7 @@ mod tests {
             ("IOBuiltin", true.into()),
         ]);
         assert_eq!(matches(&query), [EN0]);
-        assert_eq!(snapshot(ETHERNET)["IOMACAddress"].as_data(), Some(crate::runtime::net::MAC.as_slice()));
+        assert_eq!(snapshot(ETHERNET, DisplayMode::default())["IOMACAddress"].as_data(), Some(crate::runtime::net::MAC.as_slice()));
     }
 
     #[test]
@@ -599,13 +606,13 @@ mod tests {
         let formatted = dict([("Content", "Apple_APFS".into()), ("Leaf", false.into())]);
         let query = dict([("IOPropertyMatch", formatted.into())]);
         assert!(!accepts(DISK_MEDIA, &query));
-        assert!(accepts_with_container(DISK_MEDIA, &query, &uuid));
+        assert!(accepts_with_container(DISK_MEDIA, &query, &uuid, DisplayMode::default()));
         let parent = dict([("UUID", "test-container".into())]);
         let query = dict([("IOParentMatch", parent.into())]);
-        assert!(accepts_with_container(APFS_CONTAINER, &query, &uuid));
+        assert!(accepts_with_container(APFS_CONTAINER, &query, &uuid, DisplayMode::default()));
         assert!(!accepts(APFS_CONTAINER, &query));
         let container = uuid().unwrap();
-        let media = current_properties(APFS_MEDIA, Some(&container));
+        let media = current_properties(APFS_MEDIA, Some(&container), DisplayMode::default());
         assert_eq!(media["UUID"].as_string(), Some("test-container"));
         assert_eq!(media["Whole"].as_boolean(), Some(true));
         assert_eq!(media["Leaf"].as_boolean(), Some(false));
@@ -632,10 +639,63 @@ mod tests {
         assert!(conforms(DISK_DEVICE, "IOBlockStorageDevice"));
         assert!(accepts(DISK_MEDIA, &dict([("BSD Name", "disk3".into())])));
         assert!(
-            snapshot(DISK_MEDIA)["IOMediaIcon"]
+            snapshot(DISK_MEDIA, DisplayMode::default())["IOMediaIcon"]
                 .as_dictionary()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn framebuffer_properties_and_matches_use_the_same_mode() {
+        for (text, w, h, scale) in [
+            ("1373x911@1", 1373u32, 911u32, 1u32),
+            ("1440x900@2", 2880, 1800, 2),
+            ("3840x2160@1", 3840, 2160, 1),
+        ] {
+            let mode = DisplayMode::parse(text).unwrap();
+            let query = dict([(
+                "IOPropertyMatch",
+                dict([("width", w.into()), ("height", h.into())]).into(),
+            )]);
+            assert_eq!(matching_services(&query, mode), [4]);
+            assert!(matching_services(&query, DisplayMode::default()).is_empty());
+            for binary in [false, true] {
+                let data = entry_properties(4, None, binary, None, mode).unwrap();
+                let props = codec::dictionary(&data).unwrap();
+                assert_eq!(props["bytes-per-row"], Value::from(w * 4));
+                assert_eq!(
+                    props["ParavirtDisplayPrefs"].as_dictionary().unwrap()["scaleFactor"],
+                    Value::from(scale)
+                );
+                let timings = props["TimingElements"].as_array().unwrap();
+                assert_eq!(timings.len(), 1);
+                let timing = timings[0].as_dictionary().unwrap();
+                assert_eq!(timing["IsPreferred"], Value::from(true));
+                for (axis, pixels) in [("HorizontalAttributes", w), ("VerticalAttributes", h)] {
+                    let fields = timing[axis].as_dictionary().unwrap();
+                    assert_eq!(fields["Active"], Value::from(pixels));
+                    assert!(fields["Total"].as_unsigned_integer().unwrap() > u64::from(pixels));
+                }
+                let chosen = entry_properties(10, None, binary, None, mode).unwrap();
+                assert_eq!(
+                    codec::dictionary(&chosen).unwrap()["display-scale"],
+                    Value::Data(scale.to_le_bytes().to_vec())
+                );
+            }
+        }
+        for invalid in [
+            "",
+            "1920x1080",
+            "1920x1080@0",
+            "1920x1080@3",
+            "1920x1081@2",
+            "1023x768@1",
+            "3841x2160@1",
+            "4294967295x720@2",
+            "+1280x720@1",
+        ] {
+            assert_eq!(DisplayMode::parse(invalid), None);
+        }
     }
 
     #[test]
@@ -747,7 +807,7 @@ mod tests {
         for i in (0..NODES.len()).filter(|&i| available(i)) {
             for binary in [false, true] {
                 let data = properties(i, None, binary).unwrap();
-                assert_eq!(codec::dictionary(&data).unwrap(), snapshot(i));
+                assert_eq!(codec::dictionary(&data).unwrap(), snapshot(i, DisplayMode::default()));
             }
         }
         let data = properties(2, Some("IORegistryEntryID"), true).unwrap();

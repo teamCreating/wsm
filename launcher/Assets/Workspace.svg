@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="216" viewBox="0 0 320 216">
+  <defs>
+    <linearGradient id="back" x1="0" x2=".8" y2="1">
+      <stop stop-color="#b8f7fd"/><stop offset=".54" stop-color="#55bfff"/><stop offset="1" stop-color="#3880ed"/>
+    </linearGradient>
+    <linearGradient id="violet" x1="1" x2=".2" y2="1">
+      <stop stop-color="#e4c6ff"/><stop offset=".47" stop-color="#a28aff"/><stop offset="1" stop-color="#6453d4"/>
+    </linearGradient>
+    <linearGradient id="sky" x1=".24" x2=".62" y2="1">
+      <stop stop-color="#456af5"/><stop offset=".48" stop-color="#879dff"/><stop offset=".83" stop-color="#ffc2b0"/><stop offset="1" stop-color="#ffdcad"/>
+    </linearGradient>
+    <linearGradient id="ridge" x1="0" x2=".95" y2=".64">
+      <stop stop-color="#8e75f6"/><stop offset=".6" stop-color="#585de9"/><stop offset="1" stop-color="#333bb4"/>
+    </linearGradient>
+    <linearGradient id="slope" x1=".8" x2=".3" y2="1">
+      <stop stop-color="#5df4fc"/><stop offset=".44" stop-color="#1fbdff"/><stop offset="1" stop-color="#1776f6"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" x2=".9" y2=".5">
+      <stop stop-color="#348afa"/><stop offset=".6" stop-color="#233ede"/><stop offset="1" stop-color="#22158c"/>
+    </linearGradient>
+    <linearGradient id="glass" x1=".3" x2=".75" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".52" stop-color="#f0f8ff"/><stop offset="1" stop-color="#9bcaff"/>
+    </linearGradient>
+    <linearGradient id="sun" x2=".45" y2="1">
+      <stop stop-color="#fffadb"/><stop offset="1" stop-color="#ffbe73"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#253b9a" stop-opacity=".3"/><stop offset="1" stop-color="#446aba" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="light">
+      <stop stop-color="#ffe6ce" stop-opacity=".65"/><stop offset="1" stop-color="#fdb3be" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="161" cy="188" rx="136" ry="19" fill="url(#shadow)"/>
+  <g transform="rotate(11 175 99)">
+    <rect x="97" y="26" width="166" height="108" rx="15" fill="#7855d2"/>
+    <rect x="97" y="23" width="166" height="108" rx="15" fill="url(#violet)" stroke="#ead4ff"/>
+    <rect x="105" y="31" width="150" height="92" rx="9" fill="#8460ef" opacity=".45"/>
+  </g>
+  <g transform="rotate(-10 132 95)">
+    <rect x="39" y="40" width="184" height="118" rx="16" fill="#2086da"/>
+    <rect x="39" y="37" width="184" height="118" rx="16" fill="url(#back)" stroke="#cefcff"/>
+    <rect x="47" y="45" width="168" height="102" rx="10" fill="#2d8cf5" opacity=".34"/>
+  </g>
+  <rect x="67" y="56" width="188" height="126" rx="16" fill="#465ac4"/>
+  <rect x="67" y="53" width="188" height="126" rx="16" fill="url(#glass)" stroke="#e2f7ff" stroke-width="1.5"/>
+  <rect x="76" y="61" width="170" height="110" rx="10" fill="url(#sky)"/>
+  <circle cx="198" cy="108" r="46" fill="url(#light)"/>
+  <circle cx="198" cy="108" r="18" fill="url(#sun)"/>
+  <path d="M76 121 C104 117 117 85 143 96 C164 105 188 146 246 131 V161 Q246 171 236 171 H86 Q76 171 76 161 Z" fill="url(#ridge)"/>
+  <path d="M76 145 C119 158 143 117 172 122 C204 127 216 154 246 146 V161 Q246 171 236 171 H86 Q76 171 76 161 Z" fill="url(#front)"/>
+  <path d="M76 130 C125 85 155 170 202 151 Q220 142 246 121 V161 Q246 171 236 171 H86 Q76 171 76 161 Z" fill="url(#slope)"/>
+  <path d="M103 171 C162 159 182 102 246 124 V161 Q246 171 236 171 Z" fill="url(#front)"/>
+  <path d="M76 139 C120 131 125 157 205 171 H86 Q76 171 76 161 Z" fill="url(#back)"/>
+  <path d="M211 127 Q209 122 216 125 L275 155 Q282 160 273 163 L254 166 L270 186 Q273 190 268 194 L262 198 Q258 200 255 196 L240 176 L231 193 Q227 198 225 190 Z" fill="#263da0" opacity=".6"/>
+  <path d="M212 122 Q211 117 217 120 L275 150 Q282 154 274 157 L251 161 L267 181 Q270 185 266 188 L260 192 Q257 194 254 190 L238 169 L229 187 Q226 193 224 185 Z" fill="url(#glass)" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M281 57 Q282 69 293 70 Q282 71 281 83 Q280 71 269 70 Q280 69 281 57" fill="#89cfff"/>
+  <path d="M34 123 Q35 132 44 133 Q35 134 34 143 Q33 134 24 133 Q33 132 34 123" fill="#9586f3"/>
+  <circle cx="58" cy="25" r="5" fill="url(#slope)"/>
+  <circle cx="282" cy="106" r="4" fill="url(#violet)"/>
+</svg>

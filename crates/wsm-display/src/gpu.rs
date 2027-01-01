@@ -3,7 +3,7 @@
 use std::mem::ManuallyDrop;
 use windows::{
     Win32::{
-        Foundation::{E_FAIL, HANDLE, HWND},
+        Foundation::{E_FAIL, E_OUTOFMEMORY, HANDLE, HWND},
         Graphics::{
             Direct3D::D3D_FEATURE_LEVEL_11_0,
             Direct3D12::*,
@@ -92,14 +92,69 @@ fn transition(
 
 impl Presenter {
     pub(super) fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+        Self::create(Some(hwnd), width, height)
+    }
+
+    pub(super) fn composition(panel: &dyn super::Panel, width: u32, height: u32) -> Result<Self> {
+        let presenter = Self::create(None, width, height)?;
+        if !panel.bind(presenter.chain.as_raw(), width, height) {
+            return Err(E_FAIL.into());
+        }
+        Ok(presenter)
+    }
+
+    pub(super) fn device_removed(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
+    }
+
+    fn create(hwnd: Option<HWND>, width: u32, height: u32) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let mut device = None;
-            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+            if let Err(err) = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) {
+                // DXGI composition swap chains do not support software adapters.
+                if hwnd.is_none() {
+                    return Err(err);
+                }
                 let warp: IDXGIAdapter = factory.EnumWarpAdapter()?;
                 D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device)?;
             }
             let device: ID3D12Device = device.ok_or(E_FAIL)?;
+            // The launcher's probe checks a minimum mode. Re-evaluate the
+            // actual chain against this process's current DXGI budget after
+            // Vulkan has allocated its own rendering resources.
+            if hwnd.is_none()
+                && let Ok(adapter) =
+                    factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid())
+            {
+                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                if adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                    .is_ok()
+                    && info.Budget != 0
+                {
+                    let surface = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: width.into(),
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: FORMAT,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    };
+                    let bytes = device
+                        .GetResourceAllocationInfo(0, &[surface, surface])
+                        .SizeInBytes;
+                    if bytes > info.Budget.saturating_sub(info.CurrentUsage) {
+                        return Err(E_OUTOFMEMORY.into());
+                    }
+                }
+            }
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -113,14 +168,22 @@ impl Presenter {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                SwapEffect: if hwnd.is_some() {
+                    DXGI_SWAP_EFFECT_FLIP_DISCARD
+                } else {
+                    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+                },
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
-            let chain = factory
-                .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)?
-                .cast()?;
-            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+            let chain = if let Some(hwnd) = hwnd {
+                let chain = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)?;
+                factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+                chain
+            } else {
+                factory.CreateSwapChainForComposition(&queue, &desc, None)?
+            }
+            .cast()?;
             let alloc: ID3D12CommandAllocator =
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let list: ID3D12GraphicsCommandList =

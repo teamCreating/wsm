@@ -1,0 +1,13 @@
+[package]
+name = "wsm-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+wsm = { path = "../.." }
+wsm-display = { path = "../wsm-display" }

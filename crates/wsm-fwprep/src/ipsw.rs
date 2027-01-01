@@ -29,6 +29,37 @@ pub struct IpswManifest {
     pub cryptex_trust_caches: Vec<(Cryptex, StaticTrustCache)>,
 }
 
+/// Read the selected identity without extracting images, resolving external
+/// dependencies or writing beside the original IPSW. This is not a digest check.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpswInfo {
+    pub version: String,
+    pub build: String,
+    pub board: String,
+    pub size: u64,
+    pub has_device_tree: bool,
+    pub has_system_cryptex: bool,
+    pub has_app_cryptex: bool,
+    pub trust_caches: usize,
+}
+
+pub fn inspect(path: &Path, board: &str) -> Result<IpswInfo> {
+    let mut archive = IpswArchive::open(path)?;
+    let identity = archive.parse_manifest(board)?;
+    Ok(IpswInfo {
+        version: identity.product_version,
+        build: identity.product_build_version,
+        board: identity.device_class,
+        size: path.metadata()?.len(),
+        has_device_tree: identity.device_tree_path.is_some(),
+        has_system_cryptex: identity.cryptex_system_os_path.is_some(),
+        has_app_cryptex: identity.cryptex_app_os_path.is_some(),
+        trust_caches: usize::from(identity.static_trust_cache.is_some())
+            + identity.cryptex_trust_caches.len(),
+    })
+}
+
 /// Reader over an Apple IPSW (ZIP64) archive.
 pub struct IpswArchive {
     archive: ZipArchive<BufReader<File>>,

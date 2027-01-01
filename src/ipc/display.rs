@@ -15,6 +15,80 @@ pub(crate) enum Display {
     Finish(u64),
     UseCount(u32, bool),
     SetImageOriginAndExtents(u32, [u32; 6]),
+    Mode,
+}
+
+/// A session owns its boot mode. All workers read it from the kernel, never
+/// from their own environment or the shared firmware's template preferences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DisplayMode {
+    width: u32,
+    height: u32,
+    scale: u32,
+}
+
+impl Default for DisplayMode {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            scale: 1,
+        }
+    }
+}
+
+impl DisplayMode {
+    pub(crate) fn from_env() -> std::io::Result<Self> {
+        match std::env::var("WSM_DISPLAY_MODE") {
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            other => other
+                .ok()
+                .as_deref()
+                .and_then(Self::parse)
+                .ok_or_else(|| std::io::Error::other("invalid WSM_DISPLAY_MODE")),
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (points, scale) = text.split_once('@')?;
+        let (width, height) = points.split_once('x')?;
+        let scale = match scale {
+            "1" => 1,
+            "2" => 2,
+            _ => return None,
+        };
+        let dimension = |s: &str| {
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u32>().ok()
+        };
+        let (width, height) = (dimension(width)?, dimension(height)?);
+        // At most 4K BGRA8, including HiDPI. Check before multiplication.
+        ((1024..=3840 / scale).contains(&width) && (640..=2160 / scale).contains(&height))
+            .then_some(Self {
+                width,
+                height,
+                scale,
+            })
+    }
+
+    pub(crate) fn pixels(self) -> (u32, u32) {
+        (self.width * self.scale, self.height * self.scale)
+    }
+
+    pub(crate) fn scale(self) -> u32 {
+        self.scale
+    }
+
+    pub(crate) fn ppi(self) -> u32 {
+        110 * self.scale
+    }
+
+    pub(crate) fn inches(self) -> [f32; 2] {
+        let (w, h) = self.pixels();
+        [w, h].map(|n| n as f32 / self.ppi() as f32)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,6 +113,13 @@ impl Drop for Frame<'_> {
 }
 
 impl Client {
+    pub(crate) fn display_mode(&mut self) -> Kr<DisplayMode> {
+        match self.display(Display::Mode)? {
+            Reply::DisplayMode(mode) => Ok(mode),
+            _ => Err(5),
+        }
+    }
+
     fn display(&mut self, req: Display) -> Kr<Reply> {
         match self.call(Request::Display(req)) {
             Reply::Value(Err(e)) => Err(e),

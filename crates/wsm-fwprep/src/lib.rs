@@ -175,6 +175,19 @@ fn resolve_aea_key_for_reader<R: Read + Seek>(
         )?));
     }
 
+    let cache_pem_path = PathBuf::from(format!("{}.fcs.pem", opts.ipsw_path.display()));
+    if let Ok(cached) = fs::read_to_string(&cache_pem_path)
+        && let Ok(scalar) = parse_fcs_pem_private_key(&cached)
+    {
+        return Ok(AeaKeySource::FcsPrivateKey(scalar));
+    }
+    let pem_text = fetch_wkms(reader, base_offset)?;
+    let scalar = parse_fcs_pem_private_key(&pem_text)?;
+    let _ = fs::write(&cache_pem_path, &pem_text);
+    Ok(AeaKeySource::FcsPrivateKey(scalar))
+}
+
+fn fetch_wkms<R: Read + Seek>(reader: &mut R, base_offset: u64) -> Result<String> {
     let prologue = parse_aea_prologue_from_reader(reader, base_offset)?;
     let url_bytes = prologue
         .auth_kv
@@ -190,38 +203,85 @@ fn resolve_aea_key_for_reader<R: Read + Seek>(
         .trim_end_matches('\0')
         .trim();
 
-    let cache_pem_path = PathBuf::from(format!("{}.fcs.pem", opts.ipsw_path.display()));
-    if cache_pem_path.exists()
-        && let Ok(cached) = fs::read_to_string(&cache_pem_path)
-        && let Ok(scalar) = parse_fcs_pem_private_key(&cached)
-    {
-        return Ok(AeaKeySource::FcsPrivateKey(scalar));
+    if !url.starts_with("https://wkms-public.apple.com/") {
+        return Err(FwprepError::invalid("aea-fcs", "unsupported WKMS endpoint"));
     }
-
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let output = Command::new(curl_bin)
-        .args(["-fsSL", url])
+    #[cfg(windows)]
+    let mut curl = {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| FwprepError::NotFound("SystemRoot".into()))?;
+        let mut command = Command::new(PathBuf::from(root).join("System32/curl.exe"));
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    };
+    #[cfg(not(windows))]
+    let mut curl = Command::new("curl");
+    // Disable .curlrc, URL globbing and all redirects. Never expose the response
+    // or the request URL through diagnostics.
+    let output = curl
+        .args([
+            "-q",
+            "-fgs",
+            "--proto",
+            "=https",
+            "--max-time",
+            "60",
+            "--max-filesize",
+            "16384",
+            "--location",
+            "--max-redirs",
+            "0",
+            url,
+        ])
         .output()
-        .map_err(|e| {
-            FwprepError::invalid(
-                "aea-fcs",
-                format!("failed to invoke {curl_bin} for {url}: {e}"),
-            )
-        })?;
+        .map_err(|_| FwprepError::invalid("aea-fcs", "curl unavailable"))?;
     if !output.status.success() {
-        return Err(FwprepError::invalid(
-            "aea-fcs",
-            format!(
-                "{curl_bin} failed fetching FCS key from {url}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        ));
+        return Err(FwprepError::invalid("aea-fcs", "WKMS request failed"));
     }
-    let pem_text = String::from_utf8(output.stdout)
-        .map_err(|_| FwprepError::invalid("aea-fcs", "FCS key response is not UTF-8"))?;
-    let scalar = parse_fcs_pem_private_key(&pem_text)?;
-    let _ = fs::write(&cache_pem_path, &pem_text);
-    Ok(AeaKeySource::FcsPrivateKey(scalar))
+    String::from_utf8(output.stdout)
+        .map_err(|_| FwprepError::invalid("aea-fcs", "invalid WKMS response"))
+}
+
+/// Resolve the launcher's dependency before extracting a verified IPSW. Supply
+/// the returned path as fcs_key_pem so install performs no implicit downloads.
+/// The launcher uses a private, per-IPSW cache. An existing sidecar is read-only.
+pub fn prepare_wkms(
+    ipsw: &Path,
+    board: &str,
+    cache: &Path,
+    allow_network: bool,
+) -> Result<Option<PathBuf>> {
+    let mut sidecar = ipsw.as_os_str().to_owned();
+    sidecar.push(".fcs.pem");
+    for path in [cache, Path::new(&sidecar)] {
+        if let Ok(cached) = fs::read_to_string(path)
+            && parse_fcs_pem_private_key(&cached).is_ok()
+        {
+            return Ok(Some(path.to_owned()));
+        }
+    }
+    if !allow_network {
+        return Ok(None);
+    }
+    let mut archive = IpswArchive::open(ipsw)?;
+    let manifest = archive.parse_manifest(board)?;
+    let image = manifest
+        .cryptex_system_os_path
+        .ok_or_else(|| FwprepError::NotFound("Cryptex1,SystemOS".into()))?;
+    let (offset, _) = archive
+        .stored_entry_range(&image)?
+        .ok_or_else(|| FwprepError::unsupported("aea-fcs", "compressed AEA image"))?;
+    let response = fetch_wkms(&mut File::open(ipsw)?, offset)?;
+    parse_fcs_pem_private_key(&response)?;
+    let parent = cache
+        .parent()
+        .ok_or_else(|| FwprepError::invalid("aea-fcs", "cache path"))?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(response.as_bytes())?;
+    temp.persist(cache).map_err(|e| e.error)?;
+    Ok(Some(cache.to_owned()))
 }
 
 /// A `Read + Seek` view over a `[base, base + len)` range of an underlying `File`.
@@ -472,7 +532,10 @@ pub fn add_app_cryptex(ipsw: &Path, dir: &Path) -> Result<ManifestFsSummary> {
         skip_system_os: true,
     };
     let cryptexes = trust_cache::install_cryptexes(
-        &mut archive, &source, dir, &prepared.cryptex_trust_cache_sha256,
+        &mut archive,
+        &source,
+        dir,
+        &prepared.cryptex_trust_cache_sha256,
     )?;
     extract_app_cryptex(&mut archive, &source, dir, &opts, &mut materializer)?;
     let summary = write_catalog(&path, materializer)?;
@@ -489,6 +552,20 @@ pub fn add_app_cryptex(ipsw: &Path, dir: &Path) -> Result<ManifestFsSummary> {
 
 /// Run the full Phase 1/2 offline preparation pipeline from an Apple Silicon macOS IPSW.
 pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
+    run_install_with_progress(opts, |_| {})
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStage {
+    Extract,
+    Cache,
+    Registry,
+}
+
+pub fn run_install_with_progress(
+    opts: &InstallOptions,
+    mut stage: impl FnMut(InstallStage),
+) -> Result<PrepManifest> {
     fs::create_dir_all(&opts.out_dir)?;
     let work_dir = opts.out_dir.join(".work");
     fs::create_dir_all(&work_dir)?;
@@ -512,10 +589,12 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
     }
 
     let rootfs_dir = opts.out_dir.join("rootfs");
+    stage(InstallStage::Extract);
     let fs_summary = extract_volumes(opts, &mut archive, &ipsw_manifest, &work_dir)?;
 
     // 4. Prepare dyld_shared_cache_arm64e if present in rootfs
     let cache_summary = if let Some(main_dsc) = find_shared_cache_in_rootfs(&rootfs_dir) {
+        stage(InstallStage::Cache);
         let cache_out = opts.out_dir.join("cache");
         let rep = prepare_shared_cache_with_options(&main_dsc, &cache_out, opts.rewrite_code)?;
         let patches_sha = sha256_file(cache_out.join("cache_patches.bin"))?;
@@ -548,6 +627,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
 
     // 5. Build IOKit registry.bin from DeviceTree IM4P
     let registry_summary = if let Some(dt_entry) = &ipsw_manifest.device_tree_path {
+        stage(InstallStage::Registry);
         let im4p_bytes = archive.read_entry_bytes(dt_entry)?;
         let reg_path = opts.out_dir.join("registry.bin");
         let tree = build_registry_from_im4p(&im4p_bytes, &reg_path, None)?;
@@ -567,7 +647,10 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
 
     // 7. Write manifest.json
     let cryptex_trust_cache_sha256 = trust_cache::install_cryptexes(
-        &mut archive, &ipsw_manifest, &opts.out_dir, &Default::default(),
+        &mut archive,
+        &ipsw_manifest,
+        &opts.out_dir,
+        &Default::default(),
     )?;
     let manifest = PrepManifest {
         schema_version: 1,

@@ -128,9 +128,7 @@ pub fn run_child() -> Result<i32, String> {
         .map_err(|e| e.to_string())?;
     drop(out);
     let result = child.run();
-    if child.loaded.canonical_exe_path
-        == "/System/Library/CoreServices/Setup Assistant.app/Contents/SharedSupport/SetupAssistantSpringboard"
-    {
+    if child.loaded.canonical_exe_path == crate::ipc::SETUP_SPRINGBOARD {
         let code = result.as_ref().copied().unwrap_or(-1);
         if code != 0 {
             eprintln!("[wsm] SetupAssistantSpringboard exited with status {code}");
@@ -514,7 +512,7 @@ impl DarwinProcess {
             };
             self.reset_iokit();
             vfs.storage_classes = signature::storage_classes(&mut vfs, &loaded);
-            vfs.configure_login_wallpaper(&loaded.canonical_exe_path);
+            vfs.configure_login_wallpaper(&loaded.canonical_exe_path, || self.ipc.display_mode().ok());
             self.vfs = vfs;
             self.vm.replace_for_exec(vm);
             self.loaded = loaded;
@@ -580,6 +578,9 @@ impl DarwinProcess {
         }
         let mut cmd = Command::new(exe);
         self.ipc.configure_child(&mut cmd).map_err(|_| 35)?;
+        if std::env::var_os("WSM_WINDOWLESS_WORKERS").is_some() {
+            crate::session::hide_console(&mut cmd);
+        }
         // Keep the opt-in image-scoped VM tracer available in worker
         // processes. The guest environment is deliberately serialized in
         // `Start`, so host-only diagnostics need explicit propagation here.

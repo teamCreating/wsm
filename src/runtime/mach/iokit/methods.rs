@@ -557,7 +557,10 @@ impl DarwinProcess {
                     return Err(BAD);
                 }
             }
-            (4, 8) if n >= 2 => values[..2].copy_from_slice(&[1920, 1080]),
+            (4, 8) if n >= 2 => {
+                let (width, height) = self.ipc.display_mode()?.pixels();
+                values[..2].copy_from_slice(&[width.into(), height.into()]);
+            }
             (4, 12) if count == 1 && n == 0 => {
                 self.iokit.panel_on = input[0] != 0;
             }
@@ -565,10 +568,11 @@ impl DarwinProcess {
             (4, 25) if n > 0 => values[0] = self.iokit.panel_on.into(),
             // No hardware frame-timing data queues on this virtual panel.
             (4, 74) if input == [0] && n == 2 && cap == 64 => bytes.resize(64, 0),
-            (4, 28) if n > 0 => values[0] = 110,
+            (4, 28) if n > 0 => values[0] = self.ipc.display_mode()?.ppi().into(),
             (4, 29) if cap >= 8 => {
-                for pixels in [1080f32, 1920f32] {
-                    bytes.extend((pixels / 110.).to_le_bytes());
+                let [width, height] = self.ipc.display_mode()?.inches();
+                for inches in [height, width] {
+                    bytes.extend(inches.to_le_bytes());
                 }
             }
             (7, _) if kind == 0x52474658 => {

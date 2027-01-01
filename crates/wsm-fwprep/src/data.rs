@@ -5,6 +5,39 @@ use plist::{Dictionary, Value};
 
 use crate::error::Result;
 
+/// Identify a managed Data directory without changing its contents. The open
+/// handle denies renames and deletion while the desktop owns the volume. This
+/// is independent of the session's exclusive lock and never creates a volume.
+#[cfg(windows)]
+pub fn pin_data_directory(dir: &Path) -> std::io::Result<(fs::File, String)> {
+    use std::io;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+    let handle = fs::File::options()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        != FILE_ATTRIBUTE_DIRECTORY
+    {
+        return Err(io::Error::other("expected an ordinary Data directory"));
+    }
+    let key = format!(
+        "{:08x}{:08x}{:08x}",
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+    );
+    Ok((handle, key))
+}
+
 #[derive(Debug, Clone)]
 pub struct DataInitReport {
     pub created_dirs: usize,

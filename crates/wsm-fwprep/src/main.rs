@@ -25,6 +25,14 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Print the selected BuildIdentity as JSON, without extraction or network I/O
+    Inspect {
+        #[arg(long)]
+        ipsw: PathBuf,
+        #[arg(long, default_value = "j313ap")]
+        board: String,
+    },
+
     /// End-to-end IPSW preparation: unpack rootfs, prepare shared cache, compile registry.bin & Data/
     Install {
         /// Path to official Apple Silicon macOS .ipsw file
@@ -151,6 +159,10 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> wsm_fwprep::error::Result<()> {
     match cli.command {
+        Commands::Inspect { ipsw, board } => {
+            let info = wsm_fwprep::ipsw::inspect(&ipsw, &board)?;
+            println!("{}", serde_json::to_string(&info)?);
+        }
         Commands::Install {
             ipsw,
             out,
@@ -294,7 +306,8 @@ fn run(cli: Cli) -> wsm_fwprep::error::Result<()> {
         }
         Commands::TrustCache { ipsw, dir } => {
             let count = wsm_fwprep::trust_cache::add_to_runtime(&ipsw, &dir)?;
-            let prepared = wsm_fwprep::manifest::PrepManifest::read_from_file(dir.join("manifest.json"))?;
+            let prepared =
+                wsm_fwprep::manifest::PrepManifest::read_from_file(dir.join("manifest.json"))?;
             println!(
                 "Prepared {} ({count} entries)",
                 dir.join(wsm_fwprep::trust_cache::FILENAME).display()

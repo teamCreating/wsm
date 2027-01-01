@@ -8,6 +8,8 @@ WSM 研究如何在 Windows x64 上执行 Apple Silicon 版 macOS 用户程序�
 
 ## 在 Windows x64 运行
 
+使用图形界面时，打开 [WinUI 3 启动器](launcher/README.md)。首次运行可下载系统、导入本地 IPSW，或关联已准备好的 `runtime-out`。创建完成后可以先编辑名称和显示设置，再单击“启动”。每个实例在独立窗口运行，使用自己的可写数据卷。
+
 本机使用 Rust 1.90.0 和 MSVC x64 工具链验证。在仓库根目录执行以下命令。
 
 ```powershell

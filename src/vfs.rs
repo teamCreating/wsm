@@ -1285,7 +1285,7 @@ impl GuestVfs {
                     mode: S_IFREG | 0o444,
                     uid: entry.uid,
                     gid: entry.gid,
-                    size: wallpaper::SIZE,
+                    size: file.as_file().metadata().map_err(|_| 5)?.len(),
                     birth_time: None,
                     bsd_flags: entry.bsd_flags as u32,
                     symlink_target: None,

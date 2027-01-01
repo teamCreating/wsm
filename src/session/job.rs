@@ -23,7 +23,7 @@ fn wide(name: &OsStr) -> Vec<u16> {
 }
 
 pub(super) struct WorkerJob {
-    _owner: OwnedHandle,
+    owner: OwnedHandle,
     name: String,
 }
 
@@ -55,14 +55,43 @@ impl WorkerJob {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
-            _owner: owner,
-            name,
-        })
+        Ok(Self { owner, name })
     }
 
     pub(super) fn configure(&self, cmd: &mut Command) {
         cmd.env(JOB_ENV, &self.name);
+    }
+
+    /// The embedded supervisor can outlive the workers. Do not signal
+    /// completion to the launcher while descendants may still write Data.
+    pub(super) fn drain(&self) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject, TerminateJobObject,
+        };
+        let job = self.owner.as_raw_handle();
+        if unsafe { TerminateJobObject(job, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        loop {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            if unsafe {
+                QueryInformationJobObject(
+                    job,
+                    JobObjectBasicAccountingInformation,
+                    ptr::from_mut(&mut info).cast(),
+                    size_of_val(&info) as u32,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if info.ActiveProcesses == 0 {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 

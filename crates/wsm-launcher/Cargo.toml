@@ -1,0 +1,24 @@
+[package]
+name = "wsm-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "wsm-launcher-store"
+path = "src/main.rs"
+
+[dependencies]
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+wsm-fwprep = { path = "../wsm-fwprep" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+wsm-vgpu = { path = "../wsm-vgpu" }

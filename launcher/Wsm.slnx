@@ -1,0 +1,10 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Release" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="Wsm.Launcher.vcxproj" />
+  <Project Path="Wsm.Guest.vcxproj">
+    <BuildDependency Project="Wsm.Launcher.vcxproj" />
+  </Project>
+</Solution>
