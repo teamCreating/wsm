@@ -98,6 +98,7 @@ struct Waiter {
 enum WaitKind {
     Suspended,
     Identity,
+    SystemOverride,
     Ulock(u64),
     Mutex(u64, u32),
     Cond(u64, u32),
@@ -365,6 +366,9 @@ impl DarwinProcess {
                                 w.context.x[0] = EFAULT as u64;
                                 w.context.nzcv |= 1 << 29;
                             }
+                        } else if matches!(w.kind, WaitKind::SystemOverride) {
+                            w.context.x[0] = 0;
+                            w.context.nzcv &= !(1 << 29);
                         } else if w.no_errno {
                             w.context.x[0] = -i64::from(ETIMEDOUT) as u64;
                         } else {
@@ -648,6 +652,28 @@ impl DarwinProcess {
             111 | 410 => {
                 self.suspend_for_signal(a as u32);
                 return None;
+            }
+            // system_override(timeout_ns, flags). WSM has no Darwin I/O or
+            // CPU throttles, but launchd holds the override on a dedicated
+            // thread during shutdown. Its other threads must keep running.
+            454 => {
+                const IO_THROTTLE: u64 = 1;
+                const CPU_THROTTLE: u64 = 2;
+                const DISABLE: u64 = 1 << 63;
+                if self.ipc.pid() != 1 || self.credentials.user[1] != 0 {
+                    Err(EPERM)
+                } else if b & !(IO_THROTTLE | CPU_THROTTLE | DISABLE) != 0 {
+                    Err(EINVAL)
+                } else if b & DISABLE != 0 || a == 0 {
+                    Ok(0)
+                } else {
+                    self.park_interruptible(
+                        WaitKind::SystemOverride,
+                        self.threads.current.signal_mask,
+                        Instant::now().checked_add(Duration::from_nanos(a)),
+                    );
+                    return None;
+                }
             }
             // identitysvc: registration is currently local to the resolver.
             // WSM issues no kernel membership requests. Keep its idle workers
@@ -1077,7 +1103,9 @@ impl DarwinProcess {
         if let Some(index) = t.waiting.iter().position(|w| matches(&w.thread)) {
             let interrupt = match t.waiting[index].kind {
                 WaitKind::Signal(mask) => bit & !mask != 0,
-                WaitKind::Select { .. } => bit & !t.waiting[index].thread.signal_mask != 0,
+                WaitKind::Select { .. } | WaitKind::SystemOverride => {
+                    bit & !t.waiting[index].thread.signal_mask != 0
+                }
                 _ => false,
             };
             if interrupt {

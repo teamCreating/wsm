@@ -21,6 +21,7 @@ struct Editor : std::enable_shared_from_this<Editor> {
     ComboBox policy = find<ComboBox>(root, L"Policy");
     ComboBox scale = find<ComboBox>(root, L"Scale");
     ComboBox fit = find<ComboBox>(root, L"View");
+    CheckBox exclusiveKeyboard = find<CheckBox>(root, L"ExclusiveKeyboard");
     NumberBox width = find<NumberBox>(root, L"Width");
     NumberBox height = find<NumberBox>(root, L"Height");
     JsonObject base;
@@ -41,6 +42,7 @@ struct Editor : std::enable_shared_from_this<Editor> {
         };
         page(L"GeneralTab", L"GeneralPage");
         page(L"DisplayTab", L"DisplayPage");
+        page(L"InputTab", L"InputPage");
         page(L"DataTab", L"DataPage");
         section = next;
     }
@@ -62,6 +64,7 @@ struct Editor : std::enable_shared_from_this<Editor> {
         auto s = base.GetNamedString(L"guestScale");
         scale.SelectedIndex(s == L"2" ? 2 : s == L"1" ? 1 : 0);
         fit.SelectedIndex(base.GetNamedString(L"view") == L"pixels");
+        exclusiveKeyboard.IsChecked(base.GetNamedBoolean(L"exclusiveKeyboard", true));
         auto caption = windowFrame(window, root, format(L"EditTitle", {name.Text()}));
         auto self = shared_from_this();
         auto weak = weak_from_this();
@@ -106,6 +109,7 @@ struct Editor : std::enable_shared_from_this<Editor> {
     bool dirty() const {
         return name.Text() != base.GetNamedString(L"name") || policyValue() != base.GetNamedString(L"displayPolicy")
             || scaleValue() != base.GetNamedString(L"guestScale") || viewValue() != base.GetNamedString(L"view")
+            || exclusiveKeyboard.IsChecked().Value() != base.GetNamedBoolean(L"exclusiveKeyboard", true)
             || width.Value() != base.GetNamedNumber(L"width") || height.Value() != base.GetNamedNumber(L"height");
     }
 
@@ -169,6 +173,7 @@ struct Editor : std::enable_shared_from_this<Editor> {
         put(req,L"displayPolicy",policyValue());
         put(req,L"guestScale",scaleValue());
         put(req,L"view",viewValue());
+        req.SetNamedValue(L"exclusiveKeyboard", JsonValue::CreateBooleanValue(exclusiveKeyboard.IsChecked().Value()));
         // An incomplete manual value must not block saving after switching back to follow mode.
         if (wholeNumber(width)) req.SetNamedValue(L"width", JsonValue::CreateNumberValue(width.Value()));
         if (wholeNumber(height)) req.SetNamedValue(L"height", JsonValue::CreateNumberValue(height.Value()));

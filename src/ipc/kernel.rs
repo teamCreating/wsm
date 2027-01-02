@@ -122,6 +122,8 @@ struct State {
     shm: BTreeMap<String, std::fs::File>,
     next_task: Id,
     init: Option<Id>,
+    // Survives PID 1 disconnecting until the supervisor reaps its worker.
+    halted: bool,
     next_id: Id,
     tasks: BTreeMap<Id, Task>,
     ports: BTreeMap<Id, Port>,
@@ -1210,6 +1212,17 @@ impl State {
                 self.init = Some(t);
                 Ok(1)
             }
+            Request::Halt => {
+                let task = &self.tasks[&t];
+                if self.init != Some(t)
+                    || task.credentials.user[1] != 0
+                    || !matches!(&task.image, Some((path, ..)) if path == "/sbin/launchd")
+                {
+                    return Err(1); // EPERM
+                }
+                self.halted = true;
+                Ok(0)
+            }
             Request::CreateIdentity => {
                 let id = match self.tasks[&t].identity_port {
                     Some(id) => id,
@@ -1711,6 +1724,10 @@ impl Kernel {
         task.space.next = 0x1003;
         state.tasks.insert(t, task);
         t
+    }
+
+    pub(crate) fn halted(&self) -> bool {
+        self.state.lock().unwrap().halted
     }
 
     pub(crate) fn configd_pid(&self) -> Option<u32> {

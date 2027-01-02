@@ -94,14 +94,27 @@ impl Composition {
         for pixel in dst.chunks_exact_mut(4) {
             pixel.copy_from_slice(&[0, 0, 0, 255]);
         }
+        // Match the panel's bilinear sampling at pixel centers. Clamp the
+        // source texels before filtering so the black margins never bleed in.
+        fn sample(i: u32, src: u32, dst: u32) -> (usize, usize, f32) {
+            let p = ((i as f32 + 0.5) * src as f32 / dst as f32 - 0.5).max(0.);
+            let first = p as u32;
+            (first as usize, (first + 1).min(src - 1) as usize, p.fract())
+        }
+        let columns: Vec<_> = (0..w).map(|x| sample(x, frame.width, w)).collect();
+        let stride = frame.width as usize * 4;
         for y in 0..h {
-            let sy = (2 * y + 1) * frame.height / (2 * h);
+            let (y0, y1, fy) = sample(y, frame.height, h);
             let start = ((top + y) * width + left) as usize * 4;
-            for x in 0..w {
-                let sx = (2 * x + 1) * frame.width / (2 * w);
-                let offset = (sy * frame.width + sx) as usize * 4;
-                let at = start + x as usize * 4;
-                dst[at..at + 3].copy_from_slice(&frame.pixels[offset..offset + 3]);
+            for (x, &(x0, x1, fx)) in columns.iter().enumerate() {
+                for c in 0..3 {
+                    let row = |j: usize| {
+                        let offset = j * stride + c;
+                        frame.pixels[offset + x0 * 4] as f32 * (1. - fx)
+                            + frame.pixels[offset + x1 * 4] as f32 * fx
+                    };
+                    dst[start + x * 4 + c] = (row(y0) * (1. - fy) + row(y1) * fy).round() as u8;
+                }
             }
         }
         frame.serial
@@ -262,8 +275,8 @@ mod tests {
         b.publish(13, 1, 2, Arc::new(vec![9; 8]));
         assert_eq!(a.preview(&mut pixels, 4, 4, 0), 13);
         assert_eq!(pixels[..16], [0, 0, 0, 255].repeat(4));
-        assert_eq!(pixels[16..24], [1, 2, 3, 255].repeat(2));
-        assert_eq!(pixels[40..48], [5, 6, 7, 255].repeat(2));
+        assert_eq!(pixels[16..24], [1, 2, 3, 255, 2, 3, 4, 255]);
+        assert_eq!(pixels[40..48], [4, 5, 6, 255, 5, 6, 7, 255]);
         assert_eq!(pixels[48..], [0, 0, 0, 255].repeat(4));
         assert_eq!(b.preview(&mut pixels, 4, 4, 0), 13);
         b.clear();
@@ -280,6 +293,21 @@ mod tests {
         a.fail();
         assert_eq!(a.preview(&mut pixels, 4, 4, 0), 0);
         assert_eq!(b.preview(&mut pixels, 4, 4, 0), 13);
+    }
+
+    #[test]
+    fn preview_bilinear_filter_combines_all_four_neighbors() {
+        let (view, _) = sink(true);
+        let pixels = vec![0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        view.publish(1, 2, 2, Arc::new(pixels));
+        let mut half = [0; 4];
+        assert_eq!(view.preview(&mut half, 1, 1, 0), 1);
+        assert_eq!(half, [128, 128, 128, 255]);
+        let mut enlarged = [0; 36];
+        assert_eq!(view.preview(&mut enlarged, 3, 3, 0), 1);
+        assert_eq!(enlarged[0..4], [0, 0, 255, 255]);
+        assert_eq!(enlarged[16..20], half);
+        assert_eq!(enlarged[32..36], [255; 4]);
     }
 
     #[test]

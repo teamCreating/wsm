@@ -170,6 +170,8 @@ mod tests {
         assert_eq!(usage(0x1c, true), Some(88));
         assert_eq!(usage(0x48, true), Some(82));
         assert_eq!(usage(0x48, false), Some(96));
+        assert_eq!(usage(0x5b, true), Some(227)); // Left Command
+        assert_eq!(usage(0x5c, true), Some(231)); // Right Command
         assert_eq!(usage(0xff, false), None);
         let mut k = InputState::default();
         k.message(WM_KEYDOWN, 0, 0x1e << 16, 4, 5);
@@ -201,6 +203,28 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn releasing_the_keyboard_clears_command_and_its_chord() {
+        let mut state = InputState::default();
+        for (scan, usage) in [(0x15b, 227), (0x15c, 231)] {
+            state.message(WM_KEYDOWN, 0, scan << 16, 0, 0);
+            state.message(WM_KEYDOWN, 0, 0x2e << 16, 0, 0);
+            state.events.clear();
+            state.message(WM_KILLFOCUS, 0, 0, 0, 0);
+            state.message(WM_KEYUP, 0, scan << 16, 0, 0);
+            assert_eq!(
+                std::mem::take(&mut state.events),
+                [
+                    Input::Key {
+                        usage: 6,
+                        down: false
+                    },
+                    Input::Key { usage, down: false },
+                ]
+            );
+        }
     }
 
     #[test]

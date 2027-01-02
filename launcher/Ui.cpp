@@ -96,6 +96,15 @@ FrameworkElement view(hstring const& key) {
     return t.LoadContent().as<FrameworkElement>();
 }
 
+ContentDialog removalDialog(FrameworkElement const& root, bool permanent) {
+    auto dialog = permanent ? view(L"DeleteDialog").as<ContentDialog>() : ContentDialog{};
+    dialog.XamlRoot(root.XamlRoot());
+    dialog.PrimaryButtonText(tr(permanent ? L"DeleteButton" : L"RemoveButton"));
+    dialog.CloseButtonText(tr(L"CancelButton"));
+    dialog.DefaultButton(ContentDialogButton::Primary);
+    return dialog;
+}
+
 TitleBar windowFrame(Window const& window, FrameworkElement const& content, hstring const& title) {
     auto root = view(L"WindowChrome");
     auto caption = find<TitleBar>(root,L"Caption");
@@ -104,6 +113,14 @@ TitleBar windowFrame(Window const& window, FrameworkElement const& content, hstr
     window.SystemBackdrop(Media::MicaBackdrop());
     window.Content(root);
     window.SetTitleBar(caption);
+    // Native caption buttons don't inherit the XAML title bar's theme.
+    auto syncTheme = [bar = window.AppWindow().TitleBar()](FrameworkElement const& sender, auto&&) {
+        using Microsoft::UI::Windowing::TitleBarTheme;
+        bar.PreferredTheme(sender.ActualTheme() == ElementTheme::Dark ? TitleBarTheme::Dark : TitleBarTheme::Light);
+    };
+    syncTheme(caption, nullptr);
+    caption.ActualThemeChanged(syncTheme);
+
     auto handle = hwnd(window);
     auto dpi = GetDpiForWindow(handle);
     auto smallIcon = appIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi));

@@ -284,6 +284,7 @@ pub(crate) enum Request {
     WatchFrame([u32; 4], u32),
     FrameChange,
     WatchFrameMatch([u32; 4], Vec<u8>, u32),
+    Halt,
 }
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) struct ReceivePoll {
@@ -566,6 +567,9 @@ impl Client {
     pub fn claim_init(&mut self) -> Kr<()> {
         self.pid = self.value(Request::Init)?;
         Ok(())
+    }
+    pub(crate) fn halt(&mut self) -> Result<(), i32> {
+        self.value(Request::Halt).map(drop).map_err(|e| e as i32)
     }
     pub fn bootstrap(&mut self) -> Kr<u32> {
         self.special_port(4)

@@ -14,6 +14,7 @@
     <ClCompile Include="Guest.cpp" />
     <ClCompile Include="SessionLog.cpp" />
     <ClInclude Include="Host.h" />
+    <ClInclude Include="GuestKeyboard.h" />
     <ClInclude Include="SessionLog.h" />
   </ItemGroup>
   <Import Project="WinUI.targets" />

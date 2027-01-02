@@ -6,30 +6,27 @@
     <linearGradient id="violet" x1="1" x2=".2" y2="1">
       <stop stop-color="#e4c6ff"/><stop offset=".47" stop-color="#a28aff"/><stop offset="1" stop-color="#6453d4"/>
     </linearGradient>
-    <linearGradient id="sky" x1=".24" x2=".62" y2="1">
-      <stop stop-color="#456af5"/><stop offset=".48" stop-color="#879dff"/><stop offset=".83" stop-color="#ffc2b0"/><stop offset="1" stop-color="#ffdcad"/>
-    </linearGradient>
-    <linearGradient id="ridge" x1="0" x2=".95" y2=".64">
-      <stop stop-color="#8e75f6"/><stop offset=".6" stop-color="#585de9"/><stop offset="1" stop-color="#333bb4"/>
-    </linearGradient>
     <linearGradient id="slope" x1=".8" x2=".3" y2="1">
       <stop stop-color="#5df4fc"/><stop offset=".44" stop-color="#1fbdff"/><stop offset="1" stop-color="#1776f6"/>
-    </linearGradient>
-    <linearGradient id="front" x1="0" x2=".9" y2=".5">
-      <stop stop-color="#348afa"/><stop offset=".6" stop-color="#233ede"/><stop offset="1" stop-color="#22158c"/>
     </linearGradient>
     <linearGradient id="glass" x1=".3" x2=".75" y2="1">
       <stop stop-color="#ffffff"/><stop offset=".52" stop-color="#f0f8ff"/><stop offset="1" stop-color="#9bcaff"/>
     </linearGradient>
-    <linearGradient id="sun" x2=".45" y2="1">
-      <stop stop-color="#fffadb"/><stop offset="1" stop-color="#ffbe73"/>
-    </linearGradient>
     <radialGradient id="shadow">
       <stop stop-color="#253b9a" stop-opacity=".3"/><stop offset="1" stop-color="#446aba" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="light">
-      <stop stop-color="#ffe6ce" stop-opacity=".65"/><stop offset="1" stop-color="#fdb3be" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="sky" x1=".76" x2=".32" y2=".68">
+      <stop stop-color="#618fcf"/><stop offset=".48" stop-color="#e9c8cb"/><stop offset="1" stop-color="#ffcf8e"/>
+    </linearGradient>
+    <linearGradient id="headlands" x2=".84" y2=".15">
+      <stop stop-color="#d78164"/><stop offset="1" stop-color="#595181"/>
+    </linearGradient>
+    <linearGradient id="bay" x1=".08" x2=".86" y2=".36">
+      <stop stop-color="#f7bc8e"/><stop offset=".48" stop-color="#a7a6d6"/><stop offset="1" stop-color="#5686cc"/>
+    </linearGradient>
+    <linearGradient id="steel" x1=".28" x2=".5" y2="1">
+      <stop stop-color="#fb8449"/><stop offset=".52" stop-color="#de4939"/><stop offset="1" stop-color="#943045"/>
+    </linearGradient>
   </defs>
   <ellipse cx="161" cy="188" rx="136" ry="19" fill="url(#shadow)"/>
   <g transform="rotate(11 175 99)">
@@ -44,14 +41,21 @@
   </g>
   <rect x="67" y="56" width="188" height="126" rx="16" fill="#465ac4"/>
   <rect x="67" y="53" width="188" height="126" rx="16" fill="url(#glass)" stroke="#e2f7ff" stroke-width="1.5"/>
-  <rect x="76" y="61" width="170" height="110" rx="10" fill="url(#sky)"/>
-  <circle cx="198" cy="108" r="46" fill="url(#light)"/>
-  <circle cx="198" cy="108" r="18" fill="url(#sun)"/>
-  <path d="M76 121 C104 117 117 85 143 96 C164 105 188 146 246 131 V161 Q246 171 236 171 H86 Q76 171 76 161 Z" fill="url(#ridge)"/>
-  <path d="M76 145 C119 158 143 117 172 122 C204 127 216 154 246 146 V161 Q246 171 236 171 H86 Q76 171 76 161 Z" fill="url(#front)"/>
-  <path d="M76 130 C125 85 155 170 202 151 Q220 142 246 121 V161 Q246 171 236 171 H86 Q76 171 76 161 Z" fill="url(#slope)"/>
-  <path d="M103 171 C162 159 182 102 246 124 V161 Q246 171 236 171 Z" fill="url(#front)"/>
-  <path d="M76 139 C120 131 125 157 205 171 H86 Q76 171 76 161 Z" fill="url(#back)"/>
+  <g transform="translate(76 61)">
+    <rect width="170" height="110" rx="10" fill="url(#sky)"/>
+    <circle cx="29" cy="38" r="18" fill="#fff7da"/>
+    <path d="M0 66 L46 51 L90 74 L137 59 L170 68 V78 H0Z" fill="url(#headlands)"/>
+    <path d="M0 78 H170 V100 A10 10 0 0 1 160 110 H10 A10 10 0 0 1 0 100Z" fill="url(#bay)"/>
+    <path d="M0 100 L170 86 V100 A10 10 0 0 1 160 110 H10 A10 10 0 0 1 0 100Z" fill="#4666ac"/>
+
+    <!-- Golden Gate Bridge -->
+    <path d="M50 55 V63 M66 45 V60 M82 31 V56 M134 30 V45" fill="none" stroke="#bc4840" stroke-width="2"/>
+    <path d="M0 57 Q1 57 4 58 Q55 71 96 14 M119 14 Q139 39 156 39" fill="none" stroke="#c64338" stroke-width="4"/>
+    <path d="M0 74 L170 34 V46 L0 78Z" fill="#8d3546"/>
+    <path d="M0 74 L170 34 V41 L0 77Z" fill="#ee7042"/>
+    <path d="M92 84 V12 H99 V15 H115 V12 H122 V84 H115 V47 H99 V84Z
+             M99 21 V29 H115 V21Z M99 35 V42 H115 V35Z" fill="url(#steel)" fill-rule="evenodd"/>
+  </g>
   <path d="M211 127 Q209 122 216 125 L275 155 Q282 160 273 163 L254 166 L270 186 Q273 190 268 194 L262 198 Q258 200 255 196 L240 176 L231 193 Q227 198 225 190 Z" fill="#263da0" opacity=".6"/>
   <path d="M212 122 Q211 117 217 120 L275 150 Q282 154 274 157 L251 161 L267 181 Q270 185 266 188 L260 192 Q257 194 254 190 L238 169 L229 187 Q226 193 224 185 Z" fill="url(#glass)" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
   <path d="M281 57 Q282 69 293 70 Q282 71 281 83 Q280 71 269 70 Q280 69 281 57" fill="#89cfff"/>

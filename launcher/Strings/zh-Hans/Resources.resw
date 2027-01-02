@@ -80,6 +80,11 @@
   <data name="Display.Text" xml:space="preserve"><value>显示</value></data>
   <data name="GeneralTab.Content" xml:space="preserve"><value>常规</value></data>
   <data name="DisplayTab.Content" xml:space="preserve"><value>显示</value></data>
+  <data name="InputTab.Content" xml:space="preserve"><value>输入</value></data>
+  <data name="Input.Text" xml:space="preserve"><value>输入</value></data>
+  <data name="ExclusiveKeyboard.Content" xml:space="preserve"><value>独占键盘</value></data>
+  <data name="ExclusiveKeyboardHint.Text" xml:space="preserve"><value>输入定向到实例时，Windows 键用作 Command 键。将鼠标移出画面、按 Ctrl+Alt 或切换到其他窗口可释放键盘。</value></data>
+  <data name="KeyboardShortcuts.Text" xml:space="preserve"><value>Alt 对应 Option，Ctrl 对应 Control。&#10;按 F10 显示菜单，按 F11 切换全屏。</value></data>
   <data name="DataTab.Content" xml:space="preserve"><value>数据</value></data>
   <data name="PolicyBox.Header" xml:space="preserve"><value>显示模式</value></data>
   <data name="Follow.Content" xml:space="preserve"><value>跟随窗口</value></data>
@@ -125,8 +130,8 @@
   <data name="RemoveButton" xml:space="preserve"><value>移除</value></data>
   <data name="RemoveInstance" xml:space="preserve"><value>从列表中移除</value></data>
   <data name="DeleteInstance" xml:space="preserve"><value>删除此实例</value></data>
-  <data name="RemovePrompt" xml:space="preserve"><value>确定要从列表中移除“{0}”吗？所有文件都会保留。以后可从首页重新导入以下目录。&#10;&#10;{1}</value></data>
-  <data name="DeletePrompt" xml:space="preserve"><value>确定要永久删除“{0}”吗？以下目录中的所有文件（包括账户、设置和数据）都会被删除，无法撤销。共享固件会保留。&#10;&#10;{1}</value></data>
+  <data name="RemovePrompt" xml:space="preserve"><value>确定要从列表中移除“{0}”吗？实例文件将保留。&#10;&#10;{1}</value></data>
+  <data name="DeletePrompt" xml:space="preserve"><value>确定要永久删除“{0}”吗？以下目录中的所有文件（包括账户、设置和数据）都会被删除，无法撤销。固件将保留。&#10;&#10;{1}</value></data>
   <data name="CleanupFailed" xml:space="preserve"><value>实例已从列表中移除，但部分文件未能删除。请检查目录 {0}</value></data>
   <data name="Error_instance_open" xml:space="preserve"><value>请先停止该实例并关闭它的编辑窗口。</value></data>
   <data name="Error_delete_failed" xml:space="preserve"><value>无法删除实例，请检查目录权限及文件占用情况。</value></data>
@@ -191,23 +196,22 @@
   <data name="GuestHelp" xml:space="preserve"><value>帮助</value></data>
   <data name="GuestReturn" xml:space="preserve"><value>返回启动器</value></data>
   <data name="GuestDetails" xml:space="preserve"><value>实例详情</value></data>
-  <data name="GuestShutdown" xml:space="preserve"><value>关机</value></data>
-  <data name="GuestPowerUnavailable" xml:space="preserve"><value>当前版本尚不支持由 Windows 发起正常关机或重新启动。</value></data>
-  <data name="GuestForce" xml:space="preserve"><value>强制结束</value></data>
-  <data name="GuestAbort" xml:space="preserve"><value>取消启动</value></data>
+  <data name="GuestReset" xml:space="preserve"><value>重置</value></data>
+  <data name="GuestEnd" xml:space="preserve"><value>结束</value></data>
+  <data name="SkipConfirmation.Content" xml:space="preserve"><value>不再提示</value></data>
   <data name="GuestCloseButton" xml:space="preserve"><value>关闭</value></data>
   <data name="GuestBackground" xml:space="preserve"><value>关闭窗口后，实例将在后台继续运行。可从启动器或系统托盘重新打开窗口。</value></data>
   <data name="GuestClose" xml:space="preserve"><value>关闭“{0}”的窗口？</value></data>
-  <data name="GuestWarning" xml:space="preserve"><value>强制结束会丢失未保存的更改。</value></data>
-  <data name="GuestWarningBoot" xml:space="preserve"><value>取消启动会立即结束本次会话。</value></data>
-  <data name="GuestManual" xml:space="preserve"><value>手动分辨率</value></data>
-  <data name="GuestResolution" xml:space="preserve"><value>设置分辨率…</value></data>
-  <data name="GuestScale" xml:space="preserve"><value>HiDPI</value></data>
+  <data name="GuestResetWarning" xml:space="preserve"><value>未保存的更改将丢失。</value></data>
+  <data name="GuestEndWarning" xml:space="preserve"><value>结束会立即停止此实例，未保存的更改将丢失。</value></data>
   <data name="GuestFull" xml:space="preserve"><value>全屏</value></data>
   <data name="GuestMapping" xml:space="preserve"><value>查看按键映射</value></data>
-  <data name="GuestMappingText" xml:space="preserve"><value>Alt 对应 Option，Ctrl 对应 Control。&#10;按 Ctrl+Alt 释放输入，按 F10 显示菜单，按 F11 切换全屏。&#10;Windows 系统快捷键由宿主处理。</value></data>
+  <data name="GuestMappingText" xml:space="preserve"><value>Alt 对应 Option，Ctrl 对应 Control。&#10;在“实例详情”的“输入”中启用“独占键盘”后，Windows 键用作 Command 键。&#10;按 Ctrl+Alt 切换输入去向，按 F10 显示菜单，按 F11 切换全屏。</value></data>
+  <data name="GuestKeyboardUnavailable" xml:space="preserve"><value>暂时无法独占键盘。请单击客户机画面重试，或在“实例详情”的“输入”中关闭“独占键盘”。</value></data>
+  <data name="GuestDirectToInstance" xml:space="preserve"><value>要将输入定向到该实例，请将鼠标移入其中或按 Ctrl+Alt。</value></data>
+  <data name="GuestDirectToHost" xml:space="preserve"><value>要将输入定向到宿主机，请将鼠标移出视图或按 Ctrl+Alt。</value></data>
   <data name="GuestInstructions" xml:space="preserve"><value>操作说明</value></data>
-  <data name="GuestInstructionsText" xml:space="preserve"><value>单击画面将键盘输入交给 macOS，按 Ctrl+Alt 释放输入。&#10;按 F10 打开菜单，按 F11 切换全屏。&#10;分辨率和 HiDPI 在下次启动时生效。</value></data>
+  <data name="GuestInstructionsText" xml:space="preserve"><value>将鼠标移入画面即可操作 macOS，移出画面即可操作宿主机。也可按 Ctrl+Alt 切换输入去向。&#10;按 F10 打开菜单，按 F11 切换全屏。&#10;启动分辨率和 HiDPI 可在“实例详情”的“显示”中设置。&#10;正常关机请使用 macOS 的苹果菜单。</value></data>
   <data name="GuestRestartNeeded" xml:space="preserve"><value>此显示设置将在下次启动时生效。</value></data>
   <data name="GuestAbout" xml:space="preserve"><value>关于 WSM</value></data>
   <data name="GuestAboutText" xml:space="preserve"><value>WSM 0.1.0&#10;适用于 Windows x64 的 macOS 用户空间运行环境。</value></data>

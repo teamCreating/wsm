@@ -560,14 +560,10 @@ struct Launcher {
         auto data = obj.GetNamedString(L"data");
         auto dir = instanceDirectory(data);
         auto title = tr(permanent ? L"DeleteInstance" : L"RemoveInstance");
-        ContentDialog dialog;
-        dialog.XamlRoot(library.XamlRoot());
+        auto dialog = removalDialog(library,permanent);
         dialog.Title(box_value(title));
         auto name = obj.GetNamedString(L"name");
         dialog.Content(box_value(permanent ? format(L"DeletePrompt",{name,dir}) : format(L"RemovePrompt",{name,dir})));
-        dialog.PrimaryButtonText(tr(permanent ? L"DeleteButton" : L"RemoveButton"));
-        dialog.CloseButtonText(tr(L"CancelButton"));
-        dialog.DefaultButton(ContentDialogButton::Close);
         try {
             if (co_await dialog.ShowAsync() != ContentDialogResult::Primary) co_return;
         } catch (...) { co_return; }

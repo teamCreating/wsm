@@ -518,9 +518,9 @@ fn supervise(
             thread::sleep(Duration::from_millis(200));
         }
         let status = child.wait()?;
-        if host.is_some() {
-            // Losing PID 1, even with exit code zero, does not prove that
-            // loginwindow finished saving and approved a guest shutdown.
+        // Only launchd's final reboot(RB_HALT) confirms guest shutdown.
+        // An ordinary exit(0) or a worker failure still loses the desktop.
+        if host.is_some() && !(status.success() && kernel.halted()) {
             return Err(io::Error::other("desktop worker exited unexpectedly"));
         }
         Ok(status.code().unwrap_or(1))

@@ -6,6 +6,21 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
 
+            <DataTemplate x:Key="DeleteDialog">
+                <ContentDialog>
+                    <ContentDialog.Resources>
+                        <SolidColorBrush x:Key="AccentButtonBackground" Color="{ThemeResource SystemFillColorCritical}"/>
+                        <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="{ThemeResource SystemFillColorCritical}" Opacity="0.9"/>
+                        <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="{ThemeResource SystemFillColorCritical}" Opacity="0.8"/>
+                    </ContentDialog.Resources>
+                </ContentDialog>
+            </DataTemplate>
+            <DataTemplate x:Key="GuestStopPrompt">
+                <StackPanel Spacing="12">
+                    <TextBlock x:Name="Warning" TextWrapping="Wrap"/>
+                    <CheckBox x:Name="SkipConfirmation" x:Uid="SkipConfirmation"/>
+                </StackPanel>
+            </DataTemplate>
             <DataTemplate x:Key="WindowChrome">
                 <Grid RowDefinitions="Auto,*">
                     <TitleBar x:Name="Caption">
@@ -70,13 +85,20 @@
             <Style x:Key="SourceAction" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
                 <Setter Property="HorizontalAlignment" Value="Stretch"/>
                 <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
+                <Setter Property="Background" Value="{ThemeResource AcrylicInAppFillColorDefaultBrush}"/>
                 <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
                 <Setter Property="CornerRadius" Value="8"/>
                 <Setter Property="Padding" Value="20,16"/>
             </Style>
             <DataTemplate x:Key="Home">
                 <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled">
+                    <ScrollViewer.Background>
+                        <ImageBrush AlignmentX="Right" AlignmentY="Bottom" Stretch="None">
+                            <ImageBrush.ImageSource>
+                                <SvgImageSource UriSource="ms-appx:///Assets/HomeBackground.svg" RasterizePixelWidth="640" RasterizePixelHeight="360"/>
+                            </ImageBrush.ImageSource>
+                        </ImageBrush>
+                    </ScrollViewer.Background>
                     <StackPanel x:Name="Welcome" Padding="32" HorizontalAlignment="Center" VerticalAlignment="Top" Spacing="28">
                         <Grid x:Name="WelcomeHeader" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto">
                             <TextBlock x:Name="WelcomeTitle" x:Uid="WelcomeTitle" Grid.Row="1"
@@ -90,6 +112,12 @@
                             </Image>
                         </Grid>
                         <StackPanel Spacing="6">
+                            <StackPanel.Resources>
+                                <AcrylicBrush x:Key="ButtonBackgroundPointerOver" TintColor="{ThemeResource SolidBackgroundFillColorQuarternary}"
+                                              TintOpacity="0.05" FallbackColor="{ThemeResource SolidBackgroundFillColorQuarternary}"/>
+                                <AcrylicBrush x:Key="ButtonBackgroundPressed" TintColor="{ThemeResource SolidBackgroundFillColorBase}"
+                                              TintOpacity="0.5" FallbackColor="{ThemeResource SolidBackgroundFillColorBase}"/>
+                            </StackPanel.Resources>
                             <Button x:Name="NewInstance" Style="{StaticResource SourceAction}">
                                 <Grid ColumnDefinitions="24,*,16" ColumnSpacing="16">
                                     <FontIcon Glyph="&#xE710;" FontSize="20" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
@@ -313,6 +341,9 @@
                         <NavigationViewItem x:Name="DisplayTab" x:Uid="DisplayTab">
                             <NavigationViewItem.Icon><FontIcon Glyph="&#xE7F4;"/></NavigationViewItem.Icon>
                         </NavigationViewItem>
+                        <NavigationViewItem x:Name="InputTab" x:Uid="InputTab">
+                            <NavigationViewItem.Icon><FontIcon Glyph="&#xE765;"/></NavigationViewItem.Icon>
+                        </NavigationViewItem>
                         <NavigationViewItem x:Name="DataTab" x:Uid="DataTab" Icon="Folder"/>
                     </NavigationView.MenuItems>
                     <Grid RowDefinitions="*,Auto">
@@ -349,6 +380,18 @@
                                 </Grid>
                             </StackPanel>
                         </ScrollViewer>
+                        <ScrollViewer x:Name="InputPage" Visibility="Collapsed">
+                            <StackPanel Padding="28,24" Spacing="18" MaxWidth="760">
+                                <TextBlock x:Uid="Input" Style="{ThemeResource TitleTextBlockStyle}"/>
+                                <Border Style="{StaticResource InfoCard}">
+                                    <StackPanel Spacing="6">
+                                        <CheckBox x:Name="ExclusiveKeyboard" x:Uid="ExclusiveKeyboard"/>
+                                        <TextBlock x:Uid="ExclusiveKeyboardHint" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                                <TextBlock x:Uid="KeyboardShortcuts" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </ScrollViewer>
                         <ScrollViewer x:Name="DataPage" Visibility="Collapsed">
                             <StackPanel Padding="28,24" Spacing="18" MaxWidth="760">
                                 <TextBlock x:Uid="Locations" Style="{ThemeResource TitleTextBlockStyle}"/>
@@ -375,11 +418,28 @@
                 </NavigationView>
             </DataTemplate>
             <DataTemplate x:Key="Desktop">
-                <Grid RowDefinitions="Auto,*">
+                <Grid RowDefinitions="Auto,*,Auto">
                     <MenuBar x:Name="Menu"/>
-                    <Grid x:Name="Viewport" Grid.Row="1" Background="Black">
-                        <SwapChainPanel x:Name="Panel"/>
+                    <Grid x:Name="Viewport" Grid.Row="1" ColumnDefinitions="*,Auto" RowDefinitions="*,Auto">
+                        <Canvas x:Name="ImageArea" Background="Black">
+                            <Canvas.Clip><RectangleGeometry/></Canvas.Clip>
+                            <Viewbox x:Name="Picture" Stretch="Fill">
+                                <SwapChainPanel x:Name="Panel" IsTabStop="True" UseSystemFocusVisuals="False">
+                                    <Border Background="Transparent"/>
+                                </SwapChainPanel>
+                            </Viewbox>
+                        </Canvas>
+                        <ScrollBar x:Name="VerticalBar" Grid.Column="1" Orientation="Vertical" Width="16"
+                                   IndicatorMode="MouseIndicator" IsTabStop="False" Visibility="Collapsed"/>
+                        <ScrollBar x:Name="HorizontalBar" Grid.Row="1" Orientation="Horizontal" Height="16"
+                                   IndicatorMode="MouseIndicator" IsTabStop="False" Visibility="Collapsed"/>
                     </Grid>
+                    <Border x:Name="StatusBar" Grid.Row="2" Padding="12,5" BorderThickness="0,1,0,0"
+                            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                        <TextBlock x:Name="InputStatus" TextWrapping="Wrap"
+                                   Style="{ThemeResource CaptionTextBlockStyle}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </Border>
                 </Grid>
             </DataTemplate>
         </ResourceDictionary>

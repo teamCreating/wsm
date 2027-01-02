@@ -9,7 +9,7 @@
     <VCToolsRedistDir Condition="'$(VCToolsRedistDir)'==''">$(VCInstallDir)Redist\MSVC\$(VCToolsVersion)\</VCToolsRedistDir>
   </PropertyGroup>
   <ItemGroup>
-    <Content Include="Assets\Workspace.svg">
+    <Content Include="Assets\Workspace.svg;Assets\HomeBackground.svg">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="$(ReleaseDir)\wsm.exe;$(ReleaseDir)\wsm_host.dll;$(ReleaseDir)\wsm-launcher-store.exe;$(ReleaseDir)\wsm-fwprep.exe;$(GraphicsDir)\wsm_reims.dll;$(VCToolsRedistDir)x64\Microsoft.VC*.CRT\*.dll">

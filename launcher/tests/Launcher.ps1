@@ -37,6 +37,9 @@ public static class LauncherFixture {
     [DllImport("user32")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, int flags);
     [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32")] public static extern bool GetWindowRect(IntPtr h, [Out] int[] coords);
+    [DllImport("user32")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+    [DllImport("user32")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr h, IntPtr process);
     [DllImport("user32")] static extern bool GetGUIThreadInfo(int thread, ref GuiInfo info);
     [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, int flags);
@@ -80,6 +83,16 @@ public static class LauncherFixture {
             !PostMessage(info.focus, 0x100, new IntPtr(key), new IntPtr(flags)) ||
             !PostMessage(info.focus, 0x101, new IntPtr(key), new IntPtr(flags | unchecked((int)0xc0000000))))
             throw new Exception("Tray menu key failed");
+    }
+    public static void ToggleInput(IntPtr window) {
+        var info = new GuiInfo { size = Marshal.SizeOf(typeof(GuiInfo)) };
+        int tid = GetWindowThreadProcessId(window, IntPtr.Zero);
+        if (tid == 0 || !GetGUIThreadInfo(tid, ref info) || GetAncestor(info.focus, 2) != window ||
+            !PostMessage(info.focus, 0x100, (IntPtr)0x11, (IntPtr)0x1d0001) ||
+            !PostMessage(info.focus, 0x100, (IntPtr)0x12, (IntPtr)0x380001) ||
+            !PostMessage(info.focus, 0x101, (IntPtr)0x12, (IntPtr)unchecked((int)0xc0380001)) ||
+            !PostMessage(info.focus, 0x101, (IntPtr)0x11, (IntPtr)unchecked((int)0xc01d0001)))
+            throw new Exception("Failed to send Ctrl+Alt to the test view");
     }
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool CreateProcess(string exe, StringBuilder args, IntPtr p, IntPtr t, bool inherit,
@@ -399,7 +412,164 @@ function Confirm-UiChild($window) {
     }
     [void](Wait-UiState 'child keyboard focus' { [LauncherFixture]::Focused($window.Current.NativeWindowHandle) })
 }
+function Invoke-GuestAction($window, $action, $button) {
+    $menu = Get-UiControl $window 'GuestInstance'
+    $menu.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $item = Wait-UiState $action { Find-UiPopupItem $action }
+    $label = $strings.SelectSingleNode("/root/data[@name='$action']/value").InnerText
+    if (!$item.Current.IsEnabled -or $item.Current.Name -ne $label) { throw "Unexpected action $action" }
+    $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    if (!$button) { return }
+    $skip = Get-UiControl $window 'SkipConfirmation'
+    $toggle = $skip.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    if ($toggle.Current.ToggleState -ne 'Off' -or
+        $skip.Current.Name -ne $strings.SelectSingleNode("/root/data[@name='SkipConfirmation.Content']/value").InnerText -or
+        (Get-UiControl $window 'PrimaryButton').Current.Name -ne $label) {
+        throw "Unexpected confirmation for $action"
+    }
+    $toggle.Toggle()
+    [void](Wait-UiState 'remember action checked' { $toggle.Current.ToggleState -eq 'On' })
+    Invoke-UiButton $window $button
+    if ($button -eq 'CloseButton') {
+        [void](Wait-UiState 'cancel guest action' { !(Find-UiControl $window 'PrimaryButton') })
+    }
+}
+function Set-GuestDisplay($window, $id) {
+    $menu = Get-UiControl $window 'GuestDisplay'
+    $menu.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $item = Wait-UiState $id { Find-UiPopupItem $id }
+    $item.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+    [void](Wait-UiState 'display menu closed' { !(Find-UiPopupItem $id) })
+}
+function Test-GuestColors($handle, $panel, [switch]$half) {
+    $r = [int[]]::new(4)
+    if (![LauncherFixture]::GetWindowRect($handle,$r)) { return $false }
+    $b = $panel.Current.BoundingRectangle
+    if ($b.IsEmpty -or $b.Width -lt 4 -or $b.Height -lt 4) { return $false }
+    $bmp = [Drawing.Bitmap]::new($r[2]-$r[0],$r[3]-$r[1])
+    try {
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $dc = $g.GetHdc()
+        try { if (![LauncherFixture]::PrintWindow($handle,$dc,2)) { return $false } }
+        finally { $g.ReleaseHdc($dc); $g.Dispose() }
+        $x = $b.Left - $r[0]
+        $y = $b.Top - $r[1]
+        $colors = @(0xff0000,0x00ff00,0x0000ff,0xffff00)
+        for ($i=0; $i -lt 4; $i++) {
+            $px = $x + $b.Width * (0.25 + 0.5 * ($i % 2))
+            $py = $y + $b.Height * (0.25 + 0.5 * [Math]::Floor($i / 2))
+            if (($bmp.GetPixel($px,$py).ToArgb() -band 0xffffff) -ne $colors[$i]) { return $false }
+        }
+        if ($half) {
+            # In the mock frame, the four colors of a 2x2 cell average to gray.
+            $gray = $bmp.GetPixel($x+160,$y+90)
+            foreach ($channel in $gray.R,$gray.G,$gray.B) {
+                if ([Math]::Abs([int]$channel - 128) -gt 2) { return $false }
+            }
+        }
+        return $true
+    } finally { $bmp.Dispose() }
+}
+function Send-GuestWheel($handle, $control) {
+    $r = $control.Current.BoundingRectangle
+    $x = [int]($r.Left + $r.Width/2)
+    $y = [int]($r.Top + $r.Height/2)
+    $point = ($y -shl 16) -bor ($x -band 0xffff)
+    if (![LauncherFixture]::PostMessage($handle,0x20a,(-120 -shl 16),$point)) { throw 'Wheel failed' }
+}
+function Test-GuestDisplay($window) {
+    $handle = $window.Current.NativeWindowHandle
+    $panel = Get-UiControl $window 'Panel'
+    [void](Wait-UiState 'guest keyboard focus' { [LauncherFixture]::Focused($handle) })
+    $status = Get-UiControl $window 'InputStatus'
+    $initial = $strings.SelectSingleNode("/root/data[@name='GuestDirectToInstance']/value").InnerText
+    if ($status.Current.Name -ne $initial) { throw 'Wrong initial input status' }
+    foreach ($key in 'GuestDirectToHost','GuestDirectToInstance') {
+        [LauncherFixture]::ToggleInput($handle)
+        $expected = $strings.SelectSingleNode("/root/data[@name='$key']/value").InnerText
+        [void](Wait-UiState $key { $status.Current.Name -eq $expected })
+    }
+    $rect = [int[]]::new(4)
+    [void][LauncherFixture]::GetWindowRect($handle,$rect)
+    $border = $rect[2] - $rect[0] - (Get-UiControl $window 'Menu').Current.BoundingRectangle.Width
+    [LauncherFixture]::Resize($handle,(1280 + $border),1000)
+    [void](Wait-UiState 'proportional fit and bilinear swap-chain filtering' {
+        $b = $panel.Current.BoundingRectangle
+        if ([Math]::Abs($b.Width - 1280) -lt 1 -and [Math]::Abs($b.Height - 720) -lt 1) {
+            Test-GuestColors $handle $panel -half
+        } elseif ($b.Height -lt 720) { Test-GuestColors $handle $panel }
+    })
+    [LauncherFixture]::Resize($handle,912,741)
+    Set-GuestDisplay $window 'PixelsLabel'
+    $h = Get-UiControl $window 'HorizontalBar'
+    $v = Get-UiControl $window 'VerticalBar'
+    $hr = $h.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+    $vr = $v.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+    [void](Wait-UiState 'one physical pixel per guest pixel' {
+        $b = $panel.Current.BoundingRectangle
+        [Math]::Abs($b.Width + $hr.Current.Maximum - 2560) -lt 1 -and
+        [Math]::Abs($b.Height + $vr.Current.Maximum - 1440) -lt 1
+    })
+    Send-GuestWheel $handle $h
+    [void](Wait-UiState 'wheel over bottom bar' { $hr.Current.Value -gt 0 -and !$vr.Current.Value })
+    $left = $hr.Current.Value
+    Send-GuestWheel $handle $panel
+    Send-GuestWheel $handle $v
+    [void](Wait-UiState 'wheel over right bar' { $vr.Current.Value -gt 0 })
+    if ($hr.Current.Value -ne $left -or $vr.Current.Value -ne $left) { throw 'Wheel scrolled the wrong view' }
+    $hr.SetValue($hr.Current.Maximum)
+    $vr.SetValue($vr.Current.Maximum)
+    Set-GuestDisplay $window 'FitLabel'
+    [void](Wait-UiState 'fit after scrolling' {
+        !(Find-UiControl $window 'VerticalBar') -and !(Find-UiControl $window 'HorizontalBar') -and
+            (Test-GuestColors $handle $panel)
+    })
+    $original = $window.Current.BoundingRectangle
+    $screen = [Windows.Forms.Screen]::FromHandle($handle).Bounds
+    Set-GuestDisplay $window 'GuestFull'
+    [void](Wait-UiState 'borderless full-screen view' {
+        $bounds = $window.Current.BoundingRectangle
+        $bounds.Left -eq $screen.Left -and $bounds.Top -eq $screen.Top -and
+        $bounds.Width -eq $screen.Width -and $bounds.Height -eq $screen.Height -and
+        !(Find-UiControl $window 'Menu') -and !(Find-UiControl $window 'InputStatus') -and
+        !(Find-UiControl $window 'Caption') -and (Test-GuestColors $handle $panel)
+    })
+    [LauncherFixture]::SendTrayKey($handle,0x7a,0x57) # F11
+    [void](Wait-UiState 'restored guest window and status bar' {
+        $window.Current.BoundingRectangle -eq $original -and (Find-UiControl $window 'InputStatus')
+    })
+    Write-Result 'Guest input status, native scroll bars, bilinear fit and full screen passed'
+}
+function Test-GuestActions($guest, $instance, [switch]$remembered) {
+    $script:app = $guest
+    $window = Wait-UiState 'guest window' { Get-UiWindows | Select-Object -First 1 }
+    $handle = $window.Current.NativeWindowHandle
+    $logs = Join-Path (Split-Path $instance.data) 'Logs'
+    $started = [Math]::Floor($guest.StartTime.ToFileTimeUtc() / 10000)
+    $readBoot = {
+        $latest = Get-Content -Raw -LiteralPath "$logs/latest.json" -ErrorAction SilentlyContinue | ConvertFrom-Json
+        if ($latest.boot -ge $started -and $latest.firstFrameMs -and $latest.width -eq 2560) { $latest.boot }
+    }
+    $before = Wait-UiState 'guest first frame' $readBoot
+    $button = $null
+    if (!$remembered) {
+        Invoke-GuestAction $window 'GuestReset' 'CloseButton'
+        $button = 'PrimaryButton'
+    }
+    Invoke-GuestAction $window 'GuestReset' $button
+    [void](Wait-UiState 'new boot in the original window' {
+        (& $readBoot) -gt $before -and [LauncherFixture]::IsWindowVisible($handle)
+    })
+    if ((Get-Content -Raw -LiteralPath "$logs/previous.json" | ConvertFrom-Json).boot -ne $before) {
+        throw 'Reset lost the previous boot or restarted twice'
+    }
+    if (!$remembered) { Invoke-GuestAction $window 'GuestEnd' 'CloseButton' }
+    Invoke-GuestAction $window 'GuestEnd' $button
+    if (!$guest.WaitForExit(8000) -or $guest.ExitCode -ne 2) { throw 'Expected confirmed end' }
+}
 function Test-BackgroundSessions {
+    Add-Type -AssemblyName System.Drawing
+    [void][LauncherFixture]::SetThreadDpiAwarenessContext([IntPtr](-4))
     $dir = Split-Path $exe
     if ((Test-Path "$dir/wsm.exe") -or !(Test-Path "$dir/GuestHost.obj")) {
         throw 'Background test requires a private copy with only the mock GuestHost DLL'
@@ -408,6 +578,8 @@ function Test-BackgroundSessions {
     $events = @()
     try {
         $instances = @((New-InstanceFixture 'Studio A'),(New-InstanceFixture 'Studio B & C'))
+        # A private desktop cannot acquire the physical foreground keyboard.
+        $instances[0].exclusiveKeyboard = $false
         foreach ($instance in $instances) {
             $instance.displayPolicy = 'manual'
             $instance.width = 1280
@@ -424,6 +596,13 @@ function Test-BackgroundSessions {
             $start.EnvironmentVariables['WSM_DATA_DIR'] = $instance.data
             $start.EnvironmentVariables['WSM_DESKTOP_TITLE'] = $instance.name
             $guests += [Diagnostics.Process]::Start($start)
+            if ($guests.Count -eq 1) {
+                $script:app = $guests[0]
+                $window = Wait-UiState 'first guest' { Get-UiWindows | Select-Object -First 1 }
+                $log = Join-Path (Split-Path $instance.data) 'Logs/latest.json'
+                [void](Wait-UiState 'first guest frame' { Test-Path -LiteralPath $log })
+                Test-GuestDisplay $window
+            }
         }
         foreach ($guest in $guests) {
             $script:app = $guest
@@ -454,18 +633,25 @@ function Test-BackgroundSessions {
         Hide-UiLauncher
         Exit-UiLauncher
         if ($guests[0].HasExited -or $guests[1].HasExited) { throw 'Exiting launcher stopped a guest' }
+        Test-GuestActions $guests[0] $instances[0]
+        Write-Result 'Cancel, reset in place and end passed with launcher closed'
+        $guests[0] = [Diagnostics.Process]::Start($guests[0].StartInfo)
+        $script:app = $guests[0]
+        [void](Wait-UiState 'new guest process' { Get-UiWindows | Select-Object -First 1 })
         Start-UiFixture
         [void](Wait-UiState 'reconnected guest' {
             (Find-UiControl $main 'Status').Current.Name -eq $strings.SelectSingleNode("/root/data[@name='Running']/value").InnerText
         })
         Hide-UiLauncher
         Write-Result 'Tray exit left both guests running and launcher reconnected'
-        foreach ($i in 0,1) {
-            if ($app.HasExited) { throw 'Launcher exited with live guests' }
-            [void]$events[$i].Set()
-            if (!$guests[$i].WaitForExit(8000) -or $guests[$i].ExitCode) { throw "Mock guest $i failed" }
-            Start-Sleep -Milliseconds 500
-        }
+        $launcher = $app
+        try { Test-GuestActions $guests[0] $instances[0] -remembered }
+        finally { $script:app = $launcher }
+        if ($app.HasExited -or $guests[1].HasExited) { throw 'Ending one guest stopped another process' }
+        Write-Result 'Both actions skipped confirmation after guest and launcher relaunch'
+        [void]$events[1].Set()
+        if (!$guests[1].WaitForExit(8000) -or $guests[1].ExitCode) { throw 'Second mock guest failed' }
+        Start-Sleep -Milliseconds 500
         Show-UiLauncher
         Hide-UiLauncher
         Open-TrayMenu
@@ -524,7 +710,7 @@ function Open-UiEditor($name) {
 function Select-UiSection($window, $tab, $field) {
     Select-UiPage (Get-UiControl $window $tab)
     [void](Wait-UiState $tab {
-        foreach ($id in 'Name','Policy','Data') {
+        foreach ($id in 'Name','Policy','ExclusiveKeyboard','Data') {
             $control = Find-UiControl $window $id
             if (($null -ne $control -and !$control.Current.IsOffscreen) -ne ($id -eq $field)) { return $false }
         }
@@ -891,6 +1077,13 @@ try {
     Confirm-UiChild $editor
     (Get-UiValue $editor 'Name').SetValue('Discarded')
     Select-UiSection $editor 'DisplayTab' 'Policy'
+    Select-UiSection $editor 'InputTab' 'ExclusiveKeyboard'
+    $exclusive = (Get-UiControl $editor 'ExclusiveKeyboard').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    if ($exclusive.Current.ToggleState -ne 'On') { throw 'Missing keyboard default for old instances' }
+    $exclusive.Toggle()
+    Select-UiSection $editor 'DataTab' 'Data'
+    Select-UiSection $editor 'InputTab' 'ExclusiveKeyboard'
+    if ($exclusive.Current.ToggleState -ne 'Off') { throw 'Lost keyboard preference draft' }
     Select-UiSection $editor 'DataTab' 'Data'
     if ((Get-UiControl $editor 'Data').Current.Name -ne $a.data) { throw 'Wrong instance data' }
     if (Find-UiControl $editor 'LastSession') { throw 'Unexpected session details on the data page' }
@@ -938,6 +1131,11 @@ try {
     Write-Result 'Editor reuse, cancellation and close confirmation passed'
 
     $editor = Open-UiEditor $a.name
+    Select-UiSection $editor 'InputTab' 'ExclusiveKeyboard'
+    $exclusive = (Get-UiControl $editor 'ExclusiveKeyboard').GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    if ($exclusive.Current.ToggleState -ne 'On') { throw 'Cancel saved keyboard changes' }
+    $exclusive.Toggle()
+    Select-UiSection $editor 'GeneralTab' 'Name'
     (Get-UiValue $editor 'Name').SetValue('Saved A {0}')
     $list = Get-UiControl $main 'MenuItemsHost'
     Select-UiPage ($list.FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition) |
@@ -966,6 +1164,9 @@ try {
     $state = Get-Content -Raw -LiteralPath $library -Encoding UTF8 | ConvertFrom-Json
     if ($state.selected -ne $b.id -or $state.instances[0].name -ne 'Saved A {0}' -or
         $state.instances[1].name -ne 'Saved B') { throw 'Unexpected library after independent saves' }
+    if ($state.instances[0].exclusiveKeyboard -ne $false -or $state.instances[1].exclusiveKeyboard -ne $true) {
+        throw 'Keyboard exclusivity was not saved per instance'
+    }
     Write-Result 'Selection isolation and saving after closing the main window passed'
     # An old session log must not affect the instance page.
     $logs = [IO.Directory]::CreateDirectory((Join-Path (Split-Path $b.data) 'Logs')).FullName

@@ -20,6 +20,7 @@ void activate(Window const& window);
 void centerWindow(Window const& window, Window const& launcher, int width, int height);
 void animateNavigation(UIElement const& content, float fromX, float fromY);
 FrameworkElement view(hstring const& key);
+ContentDialog removalDialog(FrameworkElement const& root, bool permanent);
 TitleBar windowFrame(Window const& window, FrameworkElement const& content, hstring const& title);
 
 template<class T>

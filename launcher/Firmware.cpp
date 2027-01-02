@@ -508,14 +508,10 @@ struct Library : FirmwarePage, std::enable_shared_from_this<Library> {
         auto runtime = row->runtime;
         auto label = format(L"FirmwareLabel",{find<TextBlock>(row->card,L"SystemName").Text(),
                                                find<TextBlock>(row->card,L"SystemVersion").Text()});
-        ContentDialog dialog;
-        dialog.XamlRoot(root.XamlRoot());
+        auto dialog = removalDialog(root,permanent);
         dialog.Title(box_value(permanent ? row->erase.Text() : row->unlist.Text()));
         dialog.Content(box_value(permanent ? format(L"DeleteFirmwarePrompt",{label,runtime.path})
                                           : format(L"RemoveFirmwarePrompt",{label,runtime.path})));
-        dialog.PrimaryButtonText(tr(permanent ? L"DeleteButton" : L"RemoveButton"));
-        dialog.CloseButtonText(tr(L"CancelButton"));
-        dialog.DefaultButton(ContentDialogButton::Close);
         try {
             if (co_await dialog.ShowAsync() != ContentDialogResult::Primary) co_return;
         } catch (hresult_error const&) { co_return; }

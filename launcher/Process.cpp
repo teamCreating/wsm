@@ -617,10 +617,14 @@ GuestCommand GuestChannel::poll() {
         s.refresh = ctl.refresh;
     }
     auto now = GetTickCount64();
-    if (s.published && (ctl.expires <= now || s.published != ctl.subscription)) {
+    bool subscribed = ctl.expires > now && s.published == ctl.subscription;
+    if (s.published && (!subscribed || !s.progress.presented)) {
         auto& frame = *s.frame.view;
         SecureZeroMemory(frame.pixels, sizeof(frame.pixels));
-        frame.subscription = 0;
+        // A reset keeps the same window and subscription. Clear the launcher's
+        // cached image and request a fresh frame even if its serial repeats.
+        if (subscribed) ++frame.sequence;
+        else frame.subscription = 0;
         s.published = 0;
     }
     if (ctl.expires > now && (s.subscription != ctl.subscription || now >= s.nextFrame)) {

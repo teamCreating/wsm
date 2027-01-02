@@ -1,6 +1,7 @@
 // Compile with Process.cpp as wsm-launcher-store.exe in a private copy of the
 // WinUI payload. Use only with GuestHost.cpp built there as wsm_host.dll.
 #include "../SessionChannel.h"
+#include "../GuestKeyboard.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -8,6 +9,27 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+
+static bool keyboardShortcuts() {
+    using Action = wsm::GuestKeys::Action;
+    static_assert(wsm::keyScan(DIK_LWIN) == 0x015b0000);
+    static_assert(wsm::keyScan(DIK_RWIN) == 0x015c0000);
+    static_assert(wsm::keyScan(DIK_C) == 0x002e0000);
+    wsm::GuestKeys keys;
+    for (auto key : {DIK_LWIN, DIK_C, DIK_RWIN}) {
+        if (keys.update(key, true) != Action::Forward || keys.update(key, false) != Action::Forward)
+            return false;
+    }
+    return keys.update(DIK_F11, true) == Action::Fullscreen &&
+           keys.update(DIK_F11, true) == Action::Ignore &&
+           keys.update(DIK_F11, false) == Action::Ignore &&
+           keys.update(DIK_F10, true) == Action::Menu &&
+           keys.update(DIK_RCONTROL, true) == Action::Forward &&
+           keys.update(DIK_LMENU, true) == Action::ToggleInput &&
+           keys.update(DIK_LMENU, true) == Action::Ignore &&
+           keys.update(DIK_RCONTROL, false) == Action::Forward &&
+           keys.update(DIK_LCONTROL, true) == Action::ToggleInput;
+}
 
 static int snapshot() {
     std::string request;
@@ -31,6 +53,7 @@ static HWND guestWindow(DWORD pid) {
 }
 
 static int run(bool failure) {
+    if (!keyboardShortcuts()) return 14;
     std::random_device random;
     std::wstring id(32, L'0');
     for (auto& c : id) c = L"0123456789abcdef"[random() & 15];

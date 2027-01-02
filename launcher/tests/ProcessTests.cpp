@@ -68,11 +68,16 @@ static int guest() {
     auto deadline = GetTickCount64() + 15000;
     std::vector<uint8_t> pixels(wsm::previewBytes, static_cast<uint8_t>(id.front()));
     check(!channel.publish(pixels));
+    bool presented = true;
     while (GetTickCount64() < deadline) {
         auto cmd = channel.poll();
+        if (cmd.refresh && (cmd.name == L"reset" || cmd.name == L"ready")) {
+            presented = cmd.name == L"ready";
+            channel.progress({.revision = 17, .presented = presented});
+        }
         if (cmd.refresh && cmd.name == L"改名") check(wsm::openLauncher(true));
         if (cmd.activate) check(wsm::openLauncher(false));
-        if (cmd.preview && cmd.forceFrame) channel.publish(pixels);
+        if (presented && cmd.preview && cmd.forceFrame) channel.publish(pixels);
         if (cmd.refresh && cmd.name == L"close") {
             DestroyWindow(window);
             return 0;
@@ -126,13 +131,14 @@ static void test(fs::path const& exe) {
             return true;
         });
     };
-    auto preview = [](wsm::Session& session, char value) {
+    auto preview = [](wsm::Session& session, char value, bool keep = false) {
         std::vector<uint8_t> frame(wsm::previewBytes);
         session.subscribe(true);
         check(!session.preview(std::span(frame).first(15)));
         eventually([&] { return session.preview(frame); });
         check(std::all_of(frame.begin(), frame.end(), [&](auto x) { return x == value; }));
         check(!session.preview(frame));
+        if (keep) return;
         session.subscribe(false);
         check(!session.preview(frame));
     };
@@ -155,7 +161,11 @@ static void test(fs::path const& exe) {
     });
     preview(one, 'a');
     preview(two, 'b');
-    preview(one, 'a'); // a new lease must retransmit the unchanged frame
+    preview(one, 'a', true); // a new lease must retransmit the unchanged frame
+    one.rename(L"reset");
+    preview(one, 0, true); // clear the previous boot without reconnecting
+    one.rename(L"ready");
+    preview(one, 'a');
     one.rename(L"改名");
     receive(a.id, true);
     check(two.activate());

@@ -16,6 +16,12 @@ pub struct Preferences {
     height: u32,
     guest_scale: String,
     view: String,
+    #[serde(default = "default_exclusive_keyboard")]
+    exclusive_keyboard: bool,
+}
+
+fn default_exclusive_keyboard() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +33,7 @@ pub struct Changes {
     height: Option<u32>,
     guest_scale: Option<String>,
     view: Option<String>,
+    exclusive_keyboard: Option<bool>,
 }
 
 impl Preferences {
@@ -38,6 +45,7 @@ impl Preferences {
             height: 1080,
             guest_scale: "auto".into(),
             view: "fit".into(),
+            exclusive_keyboard: default_exclusive_keyboard(),
         };
         prefs.validate()?;
         Ok(prefs)
@@ -78,7 +86,15 @@ impl Preferences {
                 }
             )*};
         }
-        apply!(name, display_policy, width, height, guest_scale, view);
+        apply!(
+            name,
+            display_policy,
+            width,
+            height,
+            guest_scale,
+            view,
+            exclusive_keyboard
+        );
         self.validate()
     }
 }
@@ -185,6 +201,13 @@ fn read_instance(dir: &Path) -> Result<Instance> {
     Ok(instance)
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum GuestAction {
+    End,
+    Reset,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Library {
@@ -192,6 +215,8 @@ struct Library {
     storage: PathBuf,
     #[serde(default = "default_threads")]
     download_threads: u32,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    skip_guest_confirmations: BTreeSet<GuestAction>,
     selected: String,
     // Keep the last known snapshot so unplugging an external disk preserves the list.
     instances: Vec<Instance>,
@@ -227,6 +252,7 @@ impl Library {
                     schema_version: 1,
                     storage,
                     download_threads: default_threads(),
+                    skip_guest_confirmations: BTreeSet::new(),
                     selected: String::new(),
                     instances: Vec::new(),
                     pending_roots,
@@ -557,6 +583,12 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
     let mut lib = Library::open(root)?;
     match request {
         Request::List => Ok(lib.snapshot()),
+        Request::GuestConfirmation { action, skip } => {
+            if skip && lib.skip_guest_confirmations.insert(action) {
+                lib.save(root)?;
+            }
+            Ok(json!({"ok":true, "skip":lib.skip_guest_confirmations.contains(&action)}))
+        }
         Request::Catalog { storage } => {
             drop(guard);
             let storage = storage_path(root, storage.as_deref().unwrap_or(&lib.storage))?;

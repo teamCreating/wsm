@@ -85,6 +85,11 @@ enum Request {
         storage: PathBuf,
         download_threads: Option<u32>,
     },
+    GuestConfirmation {
+        action: library::GuestAction,
+        #[serde(default)]
+        skip: bool,
+    },
     Rename {
         id: String,
         revision: u64,

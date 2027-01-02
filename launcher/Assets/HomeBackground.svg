@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1672" height="941" viewBox="0 0 1672 941">
+  <defs>
+    <linearGradient id="lavender" gradientUnits="userSpaceOnUse" x1="1108" y1="615" x2="1755" y2="132">
+      <stop stop-color="#c1acfa"/>
+      <stop offset=".5" stop-color="#b096f9"/>
+      <stop offset="1" stop-color="#a284fb"/>
+    </linearGradient>
+    <linearGradient id="violet" gradientUnits="userSpaceOnUse" x1="913" y1="679" x2="1021" y2="754">
+      <stop stop-color="#6066f5"/>
+      <stop offset="1" stop-color="#4f52f0"/>
+    </linearGradient>
+    <linearGradient id="indigo" gradientUnits="userSpaceOnUse" x1="1096" y1="478" x2="1654" y2="613">
+      <stop stop-color="#6970f6"/>
+      <stop offset=".5" stop-color="#4746ed"/>
+      <stop offset="1" stop-color="#3036de"/>
+    </linearGradient>
+    <linearGradient id="cyan" gradientUnits="userSpaceOnUse" x1="321" y1="797" x2="661" y2="984">
+      <stop stop-color="#39cefb"/>
+      <stop offset="1" stop-color="#2badfc"/>
+    </linearGradient>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="711" y1="786" x2="827" y2="929">
+      <stop stop-color="#30a9fc"/>
+      <stop offset=".5" stop-color="#2594fc"/>
+      <stop offset="1" stop-color="#1a89fc"/>
+    </linearGradient>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="1167" y1="613" x2="1552" y2="1039">
+      <stop stop-color="#2caafc"/>
+      <stop offset=".35" stop-color="#0e79fb"/>
+      <stop offset=".65" stop-color="#015bf9"/>
+      <stop offset="1" stop-color="#003ef4"/>
+    </linearGradient>
+  </defs>
+  <path d="M1107 644 Q1344 380 1581 112 Q1627 61 1672 0 V941 H1107 Z" fill="url(#lavender)"/>
+  <path d="M795 799 Q951 723 1107 644 V941 H795 Z" fill="url(#violet)"/>
+  <path d="M821 941 Q964 797 1107 644 Q1390 503 1672 355 V941 Z" fill="url(#indigo)"/>
+  <path d="M221 941 Q508 871 795 799 V941 Z" fill="url(#cyan)"/>
+  <path d="M498 941 Q647 871 795 799 Q1234 687 1672 566 V941 Z" fill="url(#sky)"/>
+  <path d="M821 941 Q918 843 1015 742 Q1344 657 1672 566 V941 Z" fill="url(#blue)"/>
+</svg>

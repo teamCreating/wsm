@@ -82,6 +82,7 @@ const ENOSYS: i32 = 78;
 const ENOATTR: i32 = 93;
 const SIGKILL: u32 = 9;
 const SIGTERM: u32 = 15;
+const RB_HALT: u32 = 0x08;
 
 #[derive(Debug)]
 enum FdKind {
@@ -910,6 +911,12 @@ impl DarwinProcess {
             }
             // exit(status)
             1 => return Ok(Some(a0 as i32)),
+            // reboot(RB_HALT) is launchd's final, non-returning power-off.
+            // A restart, panic or forced halt is not a clean shutdown.
+            55 if a0 as u32 == RB_HALT => match self.ipc.halt() {
+                Ok(()) => return Ok(Some(0)),
+                Err(errno) => self.set_bsd_err(errno),
+            },
             2 => self.sys_fork(),
             167 | 159 => match self.ram_mount_call(num, a0, a1, a2, a3) {
                 Ok(()) => self.set_bsd_ok(0),
@@ -1382,6 +1389,7 @@ impl DarwinProcess {
             | 407
             | 410
             | 423
+            | 454
             | 478
             | 499
             | 515

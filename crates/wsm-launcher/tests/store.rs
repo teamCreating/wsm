@@ -127,6 +127,7 @@ fn create(root: &Path) -> Value {
     assert_eq!(instance["id"], result["selected"]);
     assert_eq!(instance["name"], "工作室");
     assert_eq!(instance["view"], "fit");
+    assert_eq!(instance["exclusiveKeyboard"], true);
     assert!(
         fs::read_dir(instance["data"].as_str().unwrap())
             .unwrap()
@@ -134,6 +135,27 @@ fn create(root: &Path) -> Value {
             .is_none()
     );
     instance
+}
+
+#[test]
+fn guest_confirmations_are_independent_and_survive_relaunch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let check = |action| request(root, json!({"op":"guestConfirmation","action":action}));
+    let skip = |action| {
+        request(
+            root,
+            json!({"op":"guestConfirmation","action":action,"skip":true}),
+        )
+    };
+    assert_eq!(check("end")["skip"], false);
+    assert_eq!(check("reset")["skip"], false);
+    assert_eq!(skip("reset")["skip"], true);
+    assert_eq!(check("reset")["skip"], true);
+    assert_eq!(check("end")["skip"], false);
+    assert_eq!(skip("end")["skip"], true);
+    assert_eq!(check("reset")["skip"], true);
+    assert_eq!(check("end")["skip"], true);
 }
 
 #[test]
@@ -719,16 +741,18 @@ fn merge_independent_edits_and_reject_conflicts_without_switching_instance() {
     let id = &a["id"];
     let changed = request(
         root,
-        json!({"op":"rename","id":id,"revision":1,"view":"pixels","guestScale":"2"}),
+        json!({"op":"rename","id":id,"revision":1,"view":"pixels","guestScale":"2","exclusiveKeyboard":false}),
     );
     assert_eq!(changed["instances"][0]["revision"], 2);
     let saved = request(
         root,
-        json!({"op":"rename","id":id,"revision":1,"base":a,"name":"新名称","view":"fit"}),
+        json!({"op":"rename","id":id,"revision":1,"base":a,"name":"新名称","view":"fit","exclusiveKeyboard":true}),
     );
     assert_eq!(saved["selected"], b["id"]);
     assert_eq!(saved["instances"][0]["name"], "新名称");
     assert_eq!(saved["instances"][0]["view"], "pixels");
+    assert_eq!(saved["instances"][0]["exclusiveKeyboard"], false);
+    assert_eq!(saved["instances"][1]["exclusiveKeyboard"], true);
     assert_eq!(saved["instances"][0]["revision"], 3);
     for edit in [
         json!({"op":"rename","id":id,"revision":1,"name":"旧值"}),

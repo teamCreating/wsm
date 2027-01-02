@@ -2,16 +2,19 @@
 #include "App.xaml.h"
 #include "Ui.h"
 #include "Host.h"
+#include "GuestKeyboard.h"
 #include "SessionLog.h"
 
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Core.h>
 #include <microsoft.ui.xaml.media.dxinterop.h>
+#include <commctrl.h>
 #include <inspectable.h>
 #include <shellscalingapi.h>
 #include <algorithm>
@@ -19,7 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
-#include <map>
+#include <optional>
 #include <vector>
 
 namespace ABI::Microsoft::UI::Input { struct IInputCursor; }
@@ -35,6 +38,7 @@ namespace mi = winrt::Microsoft::UI::Input;
 namespace mw = winrt::Microsoft::UI::Windowing;
 namespace fs = std::filesystem;
 using Key = winrt::Windows::System::VirtualKey;
+using ScrollBar = Controls::Primitives::ScrollBar;
 using Cursor = std::shared_ptr<std::remove_pointer_t<HCURSOR>>;
 int guestResult = 3;
 
@@ -161,26 +165,36 @@ struct GuestWindow {
     FrameworkElement root = view(L"Desktop");
     MenuBar menu = find<MenuBar>(root, L"Menu");
     Grid viewport = find<Grid>(root, L"Viewport");
+    Border statusBar = find<Border>(root, L"StatusBar");
+    TextBlock inputStatus = find<TextBlock>(root, L"InputStatus");
+    Canvas imageArea = find<Canvas>(root, L"ImageArea");
+    ScrollBar horizontal = find<ScrollBar>(root, L"HorizontalBar");
+    ScrollBar vertical = find<ScrollBar>(root, L"VerticalBar");
+    Viewbox picture = find<Viewbox>(root, L"Picture");
     SwapChainPanel panel = find<SwapChainPanel>(root, L"Panel");
     StackPanel progress;
     ProgressRing spinner;
-    ScrollViewer scroller;
     winrt::Microsoft::UI::Dispatching::DispatcherQueue queue = window.DispatcherQueue();
     winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer timer = queue.CreateTimer();
-    std::map<hstring, ToggleMenuFlyoutItem> toggles;
+    ToggleMenuFlyoutItem fitItem, pixelsItem, fullItem;
+    wsm::GuestKeyboard keyboard;
+    wsm::GuestKeys xamlKeys;
+    bool exclusiveKeyboard{}, directed{}, pointerInside{};
     WsmHost* host{};
     std::future<int> run;
     std::future<Preview> preview;
     std::future<std::string> request;
     JsonObject prefs{nullptr};
-    uint64_t lastFrame{}, started = GetTickCount64();
+    uint64_t lastFrame{}, started{}, generation{};
     wsm::SessionProgress state;
     SessionLog log;
     std::future<bool> logging;
     bool rotated{}, changed{};
     unsigned frameWidth{}, frameHeight{};
     int guestScale{1};
-    bool discardPreview{}, reload{}, pixels{}, fullscreen{}, dialogOpen{}, stopping{}, finished{};
+    enum class StopAction { End, Reset };
+    std::optional<StopAction> stopping;
+    bool discardPreview{}, reload{}, pixels{}, viewPending{}, fullscreen{}, dialogOpen{}, finished{};
     Cursor sourceCursor, scaledCursor;
     bool cursorReady{};
     double cursorScale{};
@@ -194,10 +208,8 @@ struct GuestWindow {
     void open() {
         channel.attach(handle);
         caption = windowFrame(window,root,hstring{setting(L"WSM_DESKTOP_TITLE")});
-        FILETIME time{};
-        GetSystemTimeAsFileTime(&time);
-        log.boot = (uint64_t(time.dwHighDateTime) << 32 | time.dwLowDateTime) / 10000;
         buildMenu();
+        inputStatus.Text(tr(L"GuestDirectToInstance"));
         progress.Orientation(Orientation::Horizontal);
         progress.Spacing(8);
         progress.HorizontalAlignment(HorizontalAlignment::Center);
@@ -206,28 +218,20 @@ struct GuestWindow {
         progress.IsHitTestVisible(false);
         spinner.Width(16);
         spinner.Height(16);
-        spinner.IsActive(true);
         TextBlock status;
         status.Text(tr(L"Booting"));
         progress.Children().Append(spinner);
         progress.Children().Append(status);
-        viewport.Children().Clear();
-        // SwapChainPanel rejects Background. Bubble pointer events from a
-        // transparent child covering exactly the composited image.
-        Border hitArea;
-        hitArea.Background(Media::SolidColorBrush(winrt::Windows::UI::Color{}));
-        panel.Children().Append(hitArea);
-        panel.HorizontalAlignment(HorizontalAlignment::Center);
-        panel.VerticalAlignment(VerticalAlignment::Center);
-        panel.IsTabStop(true);
-        panel.UseSystemFocusVisuals(false);
         Automation::AutomationProperties::SetName(panel, tr(L"GuestPanel"));
-        scroller.Content(panel);
-        scroller.IsTabStop(false);
-        scroller.ZoomMode(ZoomMode::Disabled);
-        viewport.Children().Append(scroller);
         viewport.Children().Append(progress);
         inputEvents();
+        connectBar(horizontal);
+        connectBar(vertical);
+        imageArea.SizeChanged([this](auto&&, auto const& e) {
+            auto size = e.NewSize();
+            imageArea.Clip().Rect({0, 0, size.Width, size.Height});
+            positionPicture();
+        });
         viewport.SizeChanged([this](auto&&, auto&&) { layout(); });
         panel.CompositionScaleChanged([this](auto&&, auto&&) { layout(); });
         window.AppWindow().Closing([this](auto&&, auto const& e) {
@@ -243,7 +247,7 @@ struct GuestWindow {
             window.Activate();
         }
         if (restoreFull) toggleFull();
-        requestSettings(op(L"list"));
+        beginBoot();
         timer.Interval(66ms);
         timer.Tick([this](auto&&, auto&&) {
             try { tick(); }
@@ -256,17 +260,50 @@ struct GuestWindow {
         timer.Start();
     }
 
+    void beginBoot() {
+        ++generation;
+        started = GetTickCount64();
+        FILETIME time{};
+        GetSystemTimeAsFileTime(&time);
+        log = {};
+        log.boot = (uint64_t(time.dwHighDateTime) << 32 | time.dwLowDateTime) / 10000;
+        rotated = changed = false;
+        state.presented = false;
+        pointerInside = false;
+        frameWidth = frameHeight = 0;
+        horizontal.Visibility(Visibility::Collapsed);
+        vertical.Visibility(Visibility::Collapsed);
+        horizontal.Value(0);
+        vertical.Value(0);
+        lastFrame = 0;
+        progress.Visibility(Visibility::Visible);
+        spinner.IsActive(true);
+        prefs = nullptr;
+        reload = false;
+        requestSettings(op(L"list"));
+    }
+
     void requestSettings(JsonObject const& command) {
         auto json = to_string(command.Stringify());
         request = std::async(std::launch::async, [json] { return wsm::request(json); });
     }
 
-    void change(hstring const& key, hstring const& value) {
+    void applyView(bool originalPixels) {
+        pixels = originalPixels;
         updateChecks();
-        if (!prefs || request.valid() || prefs.GetNamedString(key) == value) return;
+        layout();
+    }
+
+    void changeView(bool originalPixels) {
+        applyView(originalPixels);
+        // Keep only the latest selection while another write or refresh is in flight.
+        viewPending = request.valid();
+        if (!prefs || viewPending) return;
+        hstring value = pixels ? L"pixels" : L"fit";
+        if (prefs.GetNamedString(L"view") == value) return;
         auto command = op(L"rename");
         put(command, L"id", id);
-        put(command, key, value);
+        put(command, L"view", value);
         command.SetNamedValue(L"base", prefs);
         command.SetNamedValue(L"revision", prefs.GetNamedValue(L"revision"));
         requestSettings(command);
@@ -277,11 +314,15 @@ struct GuestWindow {
         try { data = JsonObject::Parse(to_hstring(request.get())); }
         catch (...) {
             if (!prefs) return finish(3);
+            viewPending = false;
+            applyView(prefs.GetNamedString(L"view") == L"pixels");
             message(error(L"store_unavailable"));
             return;
         }
         if (!data.GetNamedBoolean(L"ok")) {
             if (!prefs) return finish(3);
+            viewPending = false;
+            applyView(prefs.GetNamedString(L"view") == L"pixels");
             message(error(data.GetNamedString(L"error")));
             return;
         }
@@ -294,17 +335,12 @@ struct GuestWindow {
                  prefs.GetNamedNumber(L"width") != item.GetNamedNumber(L"width") ||
                  prefs.GetNamedNumber(L"height") != item.GetNamedNumber(L"height"));
             prefs = item;
+            exclusiveKeyboard = item.GetNamedBoolean(L"exclusiveKeyboard", true);
+            if (directed && exclusiveKeyboard != keyboard.active()) release();
             state.revision = uint64_t(prefs.GetNamedNumber(L"revision"));
             title(item.GetNamedString(L"name"));
-            pixels = item.GetNamedString(L"view") == L"pixels";
-            auto mode = pixels ? ScrollMode::Enabled : ScrollMode::Disabled;
-            auto bars = pixels ? ScrollBarVisibility::Auto : ScrollBarVisibility::Disabled;
-            scroller.HorizontalScrollMode(mode);
-            scroller.VerticalScrollMode(mode);
-            scroller.HorizontalScrollBarVisibility(bars);
-            scroller.VerticalScrollBarVisibility(bars);
-            updateChecks();
-            layout();
+            if (viewPending) changeView(pixels);
+            else applyView(item.GetNamedString(L"view") == L"pixels");
             if (changed && host) message(tr(L"GuestRestartNeeded"));
             return;
         }
@@ -316,7 +352,7 @@ struct GuestWindow {
         auto scale = prefs.GetNamedString(L"guestScale");
         int w = int(std::round(follow ? viewport.ActualWidth() : prefs.GetNamedNumber(L"width")));
         int h = int(std::round(follow ? viewport.ActualHeight() : prefs.GetNamedNumber(L"height")));
-        bool automatic = scale == L"auto" && panel.CompositionScaleX() >= 1.5 && w <= 1920 && h <= 1080;
+        bool automatic = scale == L"auto" && viewport.XamlRoot().RasterizationScale() >= 1.5 && w <= 1920 && h <= 1080;
         int factor = (scale == L"2" || automatic) ? 2 : 1;
         guestScale = factor;
         w = std::clamp(w, 1024, 3840 / factor);
@@ -346,12 +382,14 @@ struct GuestWindow {
     } catch (...) {}
 
     void tick() {
-        if (ready(run)) {
+        if (ready(run) || (stopping && !host)) {
             if (preview.valid()) {
                 if (!ready(preview)) return;
                 preview = {};
             }
-            return finish(run.get());
+            // Let a pending settings write finish before reading the next boot's mode.
+            if (stopping == StopAction::Reset && request.valid() && !ready(request)) return;
+            return finish(host ? run.get() : 2);
         }
         if (ready(preview)) {
             try {
@@ -411,9 +449,7 @@ struct GuestWindow {
 
     void finish(int code) {
         if (finished) return;
-        guestResult = code;
-        finished = true;
-        timer.Stop();
+        release();
         if (state.presented) placement.save(handle, fullscreen, frameWidth, frameHeight, guestScale, true);
         if (host && code != 4) record(true);
         if (host) {
@@ -421,6 +457,20 @@ struct GuestWindow {
             wsm_host_destroy(host);
             host = nullptr;
         }
+        // Only a confirmed reset may start another host. The old run has
+        // drained its workers and released the volume lock by this point.
+        if (code == 2 && stopping == StopAction::Reset) {
+            stopping.reset();
+            panel.as<IUIElementProtected>().ProtectedCursor(nullptr);
+            sourceCursor.reset();
+            scaledCursor.reset();
+            cursorReady = false;
+            beginBoot();
+            return;
+        }
+        guestResult = code;
+        finished = true;
+        timer.Stop();
         window.Close();
     }
 
@@ -430,9 +480,12 @@ struct GuestWindow {
         if (chain) check_hresult(chain->QueryInterface(IID_PPV_ARGS(swap.put())));
         auto reply = std::make_shared<std::promise<bool>>();
         auto result = reply->get_future();
-        if (!self->queue.TryEnqueue([self, swap, reply, w, h] {
+        if (!self->queue.TryEnqueue([self, swap, reply, w, h, boot = self->generation] {
             try {
-                if (self->stopping || self->finished) { reply->set_value(false); return; }
+                if (boot != self->generation || self->stopping || self->finished) {
+                    reply->set_value(false);
+                    return;
+                }
                 check_hresult(self->panel.as<::ISwapChainPanelNative>()->SetSwapChain(swap.get()));
                 if (self->state.presented) self->release();
                 self->state.presented = false;
@@ -444,6 +497,10 @@ struct GuestWindow {
                 }
                 self->frameWidth = w;
                 self->frameHeight = h;
+                // Preserve the entire surface at native size. WinUI composites the
+                // Viewbox transform in a single bilinear pass over the swap chain.
+                self->panel.Width(w);
+                self->panel.Height(h);
                 self->layout();
                 if (!self->dialogOpen) self->panel.Focus(FocusState::Programmatic);
                 reply->set_value(true);
@@ -456,8 +513,8 @@ struct GuestWindow {
         auto self = static_cast<GuestWindow*>(context);
         Cursor copy(image ? CopyCursor(image) : nullptr, DestroyCursor);
         if (image && !copy) return;
-        self->queue.TryEnqueue([self, copy] {
-            if (self->finished) return;
+        self->queue.TryEnqueue([self, copy, boot = self->generation] {
+            if (boot != self->generation || self->stopping || self->finished) return;
             self->sourceCursor = copy;
             self->cursorReady = true;
             self->cursorScale = 0;
@@ -466,7 +523,7 @@ struct GuestWindow {
     } catch (...) {}
 
     void updateCursor(double factor) noexcept try {
-        if (!cursorReady || factor == cursorScale) return;
+        if (!directed || !cursorReady || factor == cursorScale) return;
         HCURSOR image{};
         if (sourceCursor) {
             ICONINFO icon{};
@@ -495,27 +552,100 @@ struct GuestWindow {
         cursorScale = factor;
     } catch (...) {}
 
+    static bool wheelOnBar(ScrollBar const& bar, double x, double y, int delta, bool sideways) {
+        if (bar.Visibility() != Visibility::Visible || x < 0 || x >= bar.ActualWidth() ||
+            y < 0 || y >= bar.ActualHeight()) return false;
+        double ticks = delta / double(WHEEL_DELTA);
+        double amount = ticks * bar.SmallChange() * (sideways ? 3 : -3);
+        bar.Value(std::clamp(bar.Value() + amount, 0., bar.Maximum()));
+        return true;
+    }
+
+    void connectBar(ScrollBar const& bar) {
+        bar.ValueChanged([this](auto&&, auto&&) { positionPicture(); });
+        // No ScrollViewer around the guest. Only these two controls can pan it.
+        bar.PointerWheelChanged([](winrt::Windows::Foundation::IInspectable const& source,
+                                   Input::PointerRoutedEventArgs const& e) {
+            auto sender = source.as<ScrollBar>();
+            auto point = e.GetCurrentPoint(sender);
+            auto pos = point.Position();
+            auto p = point.Properties();
+            e.Handled(wheelOnBar(sender, pos.X, pos.Y, p.MouseWheelDelta(), p.IsHorizontalMouseWheel()));
+        });
+    }
+
+    // Legacy wheel messages sent to the focused HWND can bypass XAML routing.
+    // Hit-test the screen position in the same units as the XAML pointer path.
+    bool windowWheel(WPARAM w, LPARAM l, bool sideways) {
+        if (!pixels || dialogOpen || stopping || !state.presented) return false;
+        POINT p{short(LOWORD(l)), short(HIWORD(l))};
+        if (!ScreenToClient(handle, &p)) return false;
+        double dpi = viewport.XamlRoot().RasterizationScale();
+        for (auto const& bar : {horizontal, vertical}) {
+            if (bar.Visibility() != Visibility::Visible) continue;
+            auto origin = bar.TransformToVisual(window.Content()).TransformPoint({0, 0});
+            if (wheelOnBar(bar, p.x / dpi - origin.X, p.y / dpi - origin.Y,
+                           GET_WHEEL_DELTA_WPARAM(w), sideways)) return true;
+        }
+        return false;
+    }
+
+    void positionPicture() {
+        if (!frameWidth || !frameHeight) return;
+        double dpi = viewport.XamlRoot().RasterizationScale();
+        auto offset = [dpi](double space, double scroll) {
+            return (std::max(0., std::floor(space * dpi / 2)) - std::round(scroll)) / dpi;
+        };
+        Canvas::SetLeft(picture, offset(imageArea.ActualWidth() - picture.Width(), horizontal.Value()));
+        Canvas::SetTop(picture, offset(imageArea.ActualHeight() - picture.Height(), vertical.Value()));
+    }
+
     void layout() {
         if (!frameWidth || !frameHeight || viewport.ActualWidth() <= 0 || viewport.ActualHeight() <= 0) return;
-        double sx = panel.CompositionScaleX(), sy = panel.CompositionScaleY();
-        if (sx <= 0 || sy <= 0) return;
-        double fit = pixels ? 1.0 : std::min(viewport.ActualWidth() * sx / frameWidth,
-                                             viewport.ActualHeight() * sy / frameHeight);
-        panel.Width(std::round(frameWidth * fit) / sx);
-        panel.Height(std::round(frameHeight * fit) / sy);
+        double dpi = viewport.XamlRoot().RasterizationScale();
+        double width = std::round(viewport.ActualWidth() * dpi);
+        double height = std::round(viewport.ActualHeight() * dpi);
+        double fit = pixels ? 1.0 : std::min(width / frameWidth, height / frameHeight);
+        picture.Width(std::round(frameWidth * fit) / dpi);
+        picture.Height(std::round(frameHeight * fit) / dpi);
+        // One bar can make the other necessary. Start from the whole viewport
+        // so both disappear as soon as the unscaled picture fits again.
+        bool x = pixels && frameWidth > width, y = pixels && frameHeight > height;
+        x |= y && frameWidth > width - std::round(vertical.Width() * dpi);
+        y |= x && frameHeight > height - std::round(horizontal.Height() * dpi);
+        auto configure = [dpi](ScrollBar const& bar, bool visible, double size, double page) {
+            page = std::max(0., page);
+            bar.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
+            bar.Maximum(visible ? size - page : 0);
+            bar.ViewportSize(page);
+            bar.SmallChange(16 * dpi);
+            bar.LargeChange(page);
+            if (!visible) bar.Value(0);
+        };
+        configure(horizontal, x, frameWidth, width - (y ? std::round(vertical.Width() * dpi) : 0));
+        configure(vertical, y, frameHeight, height - (x ? std::round(horizontal.Height() * dpi) : 0));
+        positionPicture();
         updateCursor(fit);
     }
 
     void send(UINT message, WPARAM w = 0, LPARAM l = 0) {
         if (!host || stopping || !state.presented) return;
-        int width = int(std::round(panel.ActualWidth() * panel.CompositionScaleX()));
-        int height = int(std::round(panel.ActualHeight() * panel.CompositionScaleY()));
+        double dpi = viewport.XamlRoot().RasterizationScale();
+        int width = int(std::round(picture.ActualWidth() * dpi));
+        int height = int(std::round(picture.ActualHeight() * dpi));
         wsm_host_input(host, message, w, l, width, height);
     }
 
     void release() {
+        keyboard.release();
+        xamlKeys.held.reset();
+        if (!directed) return;
+        directed = false;
         send(WM_KILLFOCUS);
         panel.ReleasePointerCaptures();
+        panel.as<IUIElementProtected>().ProtectedCursor(nullptr);
+        cursorScale = 0;
+        inputStatus.Text(tr(L"GuestDirectToInstance"));
     }
 
     void focusMenu() {
@@ -529,8 +659,28 @@ struct GuestWindow {
         panel.Focus(FocusState::Programmatic);
     }
 
+    void directToGuest(bool explicitRequest) {
+        if (directed || !state.presented || stopping || dialogOpen || finished ||
+            GetActiveWindow() != handle || IsIconic(handle) || !IsWindowVisible(handle)) return;
+        focusGuest();
+        if (panel.FocusState() == FocusState::Unfocused) return;
+        if (exclusiveKeyboard && !keyboard.acquire(handle)) {
+            if (explicitRequest) message(tr(L"GuestKeyboardUnavailable"));
+            return;
+        }
+        directed = true;
+        xamlKeys.held.reset();
+        inputStatus.Text(tr(L"GuestDirectToHost"));
+        layout();
+    }
+
     void key(Input::KeyRoutedEventArgs const& e, bool down) {
         if (dialogOpen) return;
+        // Avoid duplicate delivery if XAML sees a key during acquisition.
+        if (keyboard.active()) {
+            e.Handled(true);
+            return;
+        }
         auto value = e.Key();
         auto status = e.KeyStatus();
         if (value == Key::F11 || value == Key::F10) {
@@ -541,36 +691,50 @@ struct GuestWindow {
             e.Handled(true);
             return;
         }
-        if (panel.FocusState() == FocusState::Unfocused || !state.presented) return;
-        if (down && (value == Key::Control || value == Key::Menu) &&
-            (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000)) {
-            focusMenu();
+        auto key = status.ScanCode | (status.IsExtendedKey ? 0x80u : 0u);
+        if (xamlKeys.update(key, down) == wsm::GuestKeys::Action::ToggleInput && !status.WasKeyDown) {
+            if (directed) release();
+            else directToGuest(true);
             e.Handled(true);
             return;
         }
+        if (!directed) return;
         if (value == Key::LeftWindows || value == Key::RightWindows ||
             (GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000) ||
             (status.IsMenuKeyDown && (value == Key::F4 || value == Key::Tab || value == Key::Space))) {
             release();
             return;
         }
-        auto scan = (status.ScanCode << 16) | (status.IsExtendedKey ? 1u << 24 : 0u);
-        send(down ? WM_KEYDOWN : WM_KEYUP, 0, scan);
+        send(down ? WM_KEYDOWN : WM_KEYUP, 0, wsm::keyScan(key));
         e.Handled(true);
     }
 
+    void leavePicture() {
+        pointerInside = false;
+        release();
+    }
+
     void pointer(Input::PointerRoutedEventArgs const& e, bool wheel = false) {
-        if (!host || !state.presented || dialogOpen) return;
-        auto point = e.GetCurrentPoint(panel);
+        if (!host || stopping || !state.presented || dialogOpen) return;
+        auto visible = e.GetCurrentPoint(imageArea).Position();
+        auto point = e.GetCurrentPoint(picture);
         auto position = point.Position();
-        if (position.X < 0 || position.X >= panel.ActualWidth() ||
-            position.Y < 0 || position.Y >= panel.ActualHeight()) {
-            send(WM_MOUSELEAVE);
-            panel.ReleasePointerCapture(e.Pointer());
+        if (visible.X < 0 || visible.X >= imageArea.ActualWidth() ||
+            visible.Y < 0 || visible.Y >= imageArea.ActualHeight() ||
+            position.X < 0 || position.X >= picture.ActualWidth() ||
+            position.Y < 0 || position.Y >= picture.ActualHeight()) {
+            leavePicture();
             return;
         }
         auto p = point.Properties();
+        // Ctrl+Alt releases input even while the pointer remains over the image.
+        // Only a new entry, a click or another Ctrl+Alt can reclaim it.
+        if (!pointerInside) {
+            pointerInside = true;
+            directToGuest(false);
+        }
         if (wheel) {
+            if (!directed) return;
             send(p.IsHorizontalMouseWheel() ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
                  MAKEWPARAM(0, p.MouseWheelDelta()));
             e.Handled(true);
@@ -599,25 +763,66 @@ struct GuestWindow {
         }
         if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN ||
             message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN) {
-            focusGuest();
-            panel.CapturePointer(e.Pointer());
+            directToGuest(true);
+            if (directed) panel.CapturePointer(e.Pointer());
         }
-        auto x = int(position.X * panel.CompositionScaleX());
-        auto y = int(position.Y * panel.CompositionScaleY());
+        if (!directed) return;
+        double dpi = viewport.XamlRoot().RasterizationScale();
+        auto x = int(position.X * dpi);
+        auto y = int(position.Y * dpi);
         send(message, MAKEWPARAM(mask, extra), MAKELPARAM(x, y));
         if (!mask && message != WM_MOUSEMOVE) panel.ReleasePointerCapture(e.Pointer());
         e.Handled(true);
     }
 
+    void readKeyboard() {
+        if (!keyboard.active()) return;
+        if (GetActiveWindow() != handle || panel.FocusState() == FocusState::Unfocused ||
+            !state.presented || dialogOpen || stopping || finished) return release();
+        using Action = wsm::GuestKeys::Action;
+        if (!keyboard.drain([this](Action action, LPARAM scan, bool down) {
+            switch (action) {
+            case Action::Menu: focusMenu(); break;
+            case Action::ToggleInput: release(); break;
+            case Action::Fullscreen: toggleFull(); break;
+            case Action::Forward: send(down ? WM_KEYDOWN : WM_KEYUP, 0, scan); break;
+            case Action::Ignore: break;
+            }
+        })) release();
+    }
+
+    static LRESULT CALLBACK inputMessage(HWND hwnd, UINT msg, WPARAM w, LPARAM l,
+                                         UINT_PTR id, DWORD_PTR context) {
+        auto& self = *reinterpret_cast<GuestWindow*>(context);
+        try {
+            if ((msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) &&
+                self.windowWheel(w, l, msg == WM_MOUSEHWHEEL)) return 0;
+            if (msg == wsm::GuestKeyboard::ready) self.readKeyboard();
+            if (msg == WM_ENTERSIZEMOVE || msg == WM_ENTERMENULOOP) self.release();
+        } catch (...) {
+            try { self.release(); } catch (...) {}
+        }
+        if (msg == wsm::GuestKeyboard::ready) return 0;
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, inputMessage, id);
+        return DefSubclassProc(hwnd, msg, w, l);
+    }
+
     void inputEvents() {
+        check_bool(SetWindowSubclass(handle, inputMessage, 1, reinterpret_cast<DWORD_PTR>(this)));
         root.PreviewKeyDown([this](auto&&, auto const& e) { key(e, true); });
         root.PreviewKeyUp([this](auto&&, auto const& e) { key(e, false); });
+        panel.PointerEntered([this](auto&&, auto&&) {
+            if (state.presented && !dialogOpen) {
+                pointerInside = true;
+                directToGuest(false);
+            }
+        });
         panel.PointerMoved([this](auto&&, auto const& e) { pointer(e); });
         panel.PointerPressed([this](auto&&, auto const& e) { pointer(e); });
         panel.PointerReleased([this](auto&&, auto const& e) { pointer(e); });
         panel.PointerWheelChanged([this](auto&&, auto const& e) { pointer(e, true); });
-        panel.PointerExited([this](auto&&, auto&&) { send(WM_MOUSELEAVE); });
-        panel.PointerCanceled([this](auto&&, auto&&) { send(WM_CANCELMODE); });
+        panel.PointerExited([this](auto&&, auto&&) { leavePicture(); });
+        panel.PointerCanceled([this](auto&&, auto&&) { leavePicture(); });
         panel.PointerCaptureLost([this](auto&&, auto&&) { send(WM_CAPTURECHANGED); });
         panel.LostFocus([this](auto&&, auto&&) { release(); });
         menu.GotFocus([this](auto&&, auto&&) { release(); });
@@ -630,29 +835,26 @@ struct GuestWindow {
         fullscreen = !fullscreen;
         if (fullscreen) {
             previous = window.AppWindow().Presenter();
+            window.SetTitleBar(nullptr);
+            window.ExtendsContentIntoTitleBar(false);
             window.AppWindow().SetPresenter(mw::AppWindowPresenterKind::FullScreen);
         } else {
             window.AppWindow().SetPresenter(previous);
             previous = nullptr;
+            window.ExtendsContentIntoTitleBar(true);
+            window.SetTitleBar(caption);
         }
         caption.Visibility(fullscreen ? Visibility::Collapsed : Visibility::Visible);
         menu.Visibility(fullscreen ? Visibility::Collapsed : Visibility::Visible);
+        statusBar.Visibility(fullscreen ? Visibility::Collapsed : Visibility::Visible);
         updateChecks();
         focusGuest();
     }
 
     void updateChecks() {
-        toggles.at(L"GuestFull").IsChecked(fullscreen);
-        if (!prefs) return;
-        auto follow = prefs.GetNamedString(L"displayPolicy") == L"follow";
-        auto scale = prefs.GetNamedString(L"guestScale");
-        toggles.at(L"FollowLabel").IsChecked(follow);
-        toggles.at(L"GuestManual").IsChecked(!follow);
-        toggles.at(L"ScaleAuto").IsChecked(scale == L"auto");
-        toggles.at(L"ScaleOne").IsChecked(scale == L"1");
-        toggles.at(L"ScaleTwo").IsChecked(scale == L"2");
-        toggles.at(L"FitLabel").IsChecked(!pixels);
-        toggles.at(L"PixelsLabel").IsChecked(pixels);
+        fullItem.IsChecked(fullscreen);
+        fitItem.IsChecked(!pixels);
+        pixelsItem.IsChecked(pixels);
     }
 
     void launch(bool edit) {
@@ -664,52 +866,36 @@ struct GuestWindow {
         auto group = [this](hstring const& key) {
             MenuBarItem item;
             item.Title(tr(key));
+            Automation::AutomationProperties::SetAutomationId(item, key);
             menu.Items().Append(item);
             return item;
         };
         auto action = [](auto const& parent, hstring const& label, auto invoke) {
             MenuFlyoutItem item;
             item.Text(tr(label));
+            Automation::AutomationProperties::SetAutomationId(item, label);
             item.Click([invoke](auto&&, auto&&) { invoke(); });
             parent.Items().Append(item);
-            return item;
-        };
-        auto toggle = [this](auto const& parent, hstring const& label, auto invoke) {
-            ToggleMenuFlyoutItem item;
-            item.Text(tr(label));
-            item.Click([invoke](auto&&, auto&&) { invoke(); });
-            parent.Items().Append(item);
-            toggles.emplace(label, item);
             return item;
         };
         auto instance = group(L"GuestInstance");
         action(instance, L"GuestReturn", [this] { launch(false); });
         action(instance, L"GuestDetails", [this] { launch(true); });
         instance.Items().Append(MenuFlyoutSeparator());
-        for (auto key : {L"Restart", L"GuestShutdown"}) {
-            MenuFlyoutItem item;
-            item.Text(tr(key));
-            item.IsEnabled(false);
-            ToolTipService::SetToolTip(item, box_value(tr(L"GuestPowerUnavailable")));
-            instance.Items().Append(item);
-        }
-        instance.Items().Append(MenuFlyoutSeparator());
-        action(instance, L"GuestForce", [this] { confirmStop(); });
+        action(instance, L"GuestReset", [this] { confirmStop(StopAction::Reset); });
+        action(instance, L"GuestEnd", [this] { confirmStop(StopAction::End); });
 
         auto display = group(L"GuestDisplay");
-        toggle(display, L"FollowLabel", [this] { change(L"displayPolicy", L"follow"); });
-        toggle(display, L"GuestManual", [this] { change(L"displayPolicy", L"manual"); });
-        action(display, L"GuestResolution", [this] { launch(true); });
-        MenuFlyoutSubItem scale;
-        scale.Text(tr(L"GuestScale"));
-        display.Items().Append(scale);
-        toggle(scale, L"ScaleAuto", [this] { change(L"guestScale", L"auto"); });
-        toggle(scale, L"ScaleOne", [this] { change(L"guestScale", L"1"); });
-        toggle(scale, L"ScaleTwo", [this] { change(L"guestScale", L"2"); });
-        display.Items().Append(MenuFlyoutSeparator());
-        toggle(display, L"FitLabel", [this] { change(L"view", L"fit"); });
-        toggle(display, L"PixelsLabel", [this] { change(L"view", L"pixels"); });
-        toggle(display, L"GuestFull", [this] { toggleFull(); }).KeyboardAcceleratorTextOverride(tr(L"GuestF11"));
+        auto toggle = [&](ToggleMenuFlyoutItem const& item, hstring const& label, auto invoke) {
+            item.Text(tr(label));
+            Automation::AutomationProperties::SetAutomationId(item, label);
+            item.Click([invoke](auto&&, auto&&) { invoke(); });
+            display.Items().Append(item);
+        };
+        toggle(fitItem, L"FitLabel", [this] { changeView(false); });
+        toggle(pixelsItem, L"PixelsLabel", [this] { changeView(true); });
+        toggle(fullItem, L"GuestFull", [this] { toggleFull(); });
+        fullItem.KeyboardAcceleratorTextOverride(tr(L"GuestF11"));
 
         auto input = group(L"GuestInput");
         action(input, L"GuestMapping", [this] { message(tr(L"GuestMappingText")); });
@@ -719,32 +905,30 @@ struct GuestWindow {
         action(help, L"GuestAbout", [this] { message(tr(L"GuestAboutText")); });
     }
 
-    ContentDialog dialog(hstring const& text) {
+    ContentDialog dialog(winrt::Windows::Foundation::IInspectable const& content, hstring const& action = {}) {
         release();
         ContentDialog box;
         box.XamlRoot(root.XamlRoot());
         box.Title(box_value(window.Title()));
-        box.Content(box_value(text));
-        box.CloseButtonText(tr(L"CancelButton"));
-        box.DefaultButton(ContentDialogButton::Close);
+        box.Content(content);
+        box.PrimaryButtonText(action.empty() ? tr(L"GuestOK") : action);
+        if (!action.empty()) box.CloseButtonText(tr(L"CancelButton"));
+        box.DefaultButton(ContentDialogButton::Primary);
         dialogOpen = true;
         return box;
     }
 
     fire_and_forget message(hstring text) {
         if (dialogOpen) co_return;
-        auto box = dialog(text);
-        box.CloseButtonText(tr(L"GuestOK"));
+        auto box = dialog(box_value(text));
         try { co_await box.ShowAsync(); } catch (...) {}
         dialogOpen = false;
     }
 
     fire_and_forget confirmClose() {
         if (dialogOpen || stopping) co_return;
-        auto box = dialog(tr(L"GuestBackground"));
+        auto box = dialog(box_value(tr(L"GuestBackground")),tr(L"GuestCloseButton"));
         box.Title(box_value(ui::format(L"GuestClose", {window.Title()})));
-        box.PrimaryButtonText(tr(L"GuestCloseButton"));
-        box.DefaultButton(ContentDialogButton::Primary);
         ContentDialogResult response{};
         try { response = co_await box.ShowAsync(); } catch (...) {}
         dialogOpen = false;
@@ -754,22 +938,41 @@ struct GuestWindow {
         window.AppWindow().Hide();
     }
 
-    fire_and_forget confirmStop() {
-        if (dialogOpen || stopping) co_return;
-        auto box = dialog(tr(state.presented ? L"GuestWarning" : L"GuestWarningBoot"));
-        box.Title(box_value(window.Title()));
-        box.PrimaryButtonText(tr(state.presented ? L"GuestForce" : L"GuestAbort"));
-        ContentDialogResult response{};
-        try { response = co_await box.ShowAsync(); } catch (...) {}
-        dialogOpen = false;
-        if (response == ContentDialogResult::Primary && !finished) {
-            stopping = true;
-            if (!host) {
-                finish(2);
+    fire_and_forget confirmStop(StopAction action) {
+        if (dialogOpen || stopping || finished) co_return;
+        release();
+        dialogOpen = true;
+        bool reset = action == StopAction::Reset;
+        auto command = op(L"guestConfirmation");
+        put(command,L"action",reset ? L"reset" : L"end");
+        // Another guest window may have saved this preference since boot.
+        apartment_context ui;
+        co_await resume_background();
+        auto result = call(command);
+        co_await ui;
+        if (finished) co_return;
+        if (!result.GetNamedBoolean(L"skip",false)) {
+            auto prompt = view(L"GuestStopPrompt");
+            find<TextBlock>(prompt,L"Warning").Text(tr(reset ? L"GuestResetWarning" : L"GuestEndWarning"));
+            auto skip = find<CheckBox>(prompt,L"SkipConfirmation");
+            auto box = dialog(prompt,tr(reset ? L"GuestReset" : L"GuestEnd"));
+            ContentDialogResult response{};
+            try { response = co_await box.ShowAsync(); } catch (...) {}
+            if (response != ContentDialogResult::Primary || finished) {
+                dialogOpen = false;
                 co_return;
             }
-            wsm_host_stop(host);
+            if (skip.IsChecked().Value()) {
+                command.SetNamedValue(L"skip",JsonValue::CreateBooleanValue(true));
+                co_await resume_background();
+                call(command);
+                co_await ui;
+                if (finished) co_return;
+            }
         }
+        dialogOpen = false;
+        stopping = action;
+        if (host) wsm_host_stop(host);
     }
 };
 } // namespace
