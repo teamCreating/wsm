@@ -62,6 +62,14 @@ enum Request {
     ImportInstance {
         path: PathBuf,
     },
+    RemoveInstance {
+        id: String,
+    },
+    DeleteInstance {
+        id: String,
+        data: PathBuf,
+        data_key: String,
+    },
     Select {
         id: String,
     },

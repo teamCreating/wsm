@@ -42,6 +42,7 @@
   <data name="RuntimePath.Text" xml:space="preserve"><value>系统位置</value></data>
   <data name="Retry.Content" xml:space="preserve"><value>重试</value></data>
   <data name="Edit.Content" xml:space="preserve"><value>编辑</value></data>
+  <data name="EditInstance" xml:space="preserve"><value>编辑</value></data>
   <data name="Browse.Content" xml:space="preserve"><value>浏览</value></data>
   <data name="Create.Content" xml:space="preserve"><value>创建实例</value></data>
   <data name="Save.Content" xml:space="preserve"><value>保存</value></data>
@@ -91,8 +92,6 @@
   <data name="Off" xml:space="preserve"><value>已关机</value></data>
   <data name="Booting" xml:space="preserve"><value>正在启动</value></data>
   <data name="Running" xml:space="preserve"><value>运行中</value></data>
-  <data name="ExitUnexpected" xml:space="preserve"><value>已异常退出</value></data>
-  <data name="ExitForced" xml:space="preserve"><value>已强制结束</value></data>
   <data name="ExitReason" xml:space="preserve"><value>客户机会话已结束，退出代码为 {0}。</value></data>
   <data name="CurrentVersion" xml:space="preserve"><value>macOS {0} ({1})</value></data>
   <data name="FollowLabel" xml:space="preserve"><value>跟随窗口（启动时）</value></data>
@@ -111,7 +110,20 @@
   <data name="Unsaved" xml:space="preserve"><value>保存对“{0}”的更改？</value></data>
   <data name="SaveButton" xml:space="preserve"><value>保存</value></data>
   <data name="Discard" xml:space="preserve"><value>放弃更改</value></data>
+  <data name="DismissDiagnostics" xml:space="preserve"><value>不再显示</value></data>
+  <data name="Error_dismiss_diagnostics" xml:space="preserve"><value>无法保存隐藏设置，请检查实例日志目录的写入权限。</value></data>
   <data name="CancelButton" xml:space="preserve"><value>取消</value></data>
+  <data name="OpenInstanceFolder" xml:space="preserve"><value>打开实例所在目录</value></data>
+  <data name="Error_open_instance_folder" xml:space="preserve"><value>无法打开实例所在目录，请检查目录是否存在及访问权限。</value></data>
+  <data name="DeleteButton" xml:space="preserve"><value>删除</value></data>
+  <data name="RemoveButton" xml:space="preserve"><value>移除</value></data>
+  <data name="RemoveInstance" xml:space="preserve"><value>从列表中移除</value></data>
+  <data name="DeleteInstance" xml:space="preserve"><value>删除此实例</value></data>
+  <data name="RemovePrompt" xml:space="preserve"><value>确定要从列表中移除“{0}”吗？所有文件都会保留。以后可从首页重新导入以下目录。&#10;&#10;{1}</value></data>
+  <data name="DeletePrompt" xml:space="preserve"><value>确定要永久删除“{0}”吗？以下目录中的所有文件（包括账户、设置和数据）都会被删除，无法撤销。共享固件会保留。&#10;&#10;{1}</value></data>
+  <data name="CleanupFailed" xml:space="preserve"><value>实例已从列表中移除，但部分文件未能删除。请检查目录 {0}</value></data>
+  <data name="Error_instance_open" xml:space="preserve"><value>请先停止该实例并关闭它的编辑窗口。</value></data>
+  <data name="Error_delete_failed" xml:space="preserve"><value>无法删除实例，请检查目录权限及文件占用情况。</value></data>
   <data name="DataUsage" xml:space="preserve"><value>数据占用 {0} GiB</value></data>
   <data name="UsagePending" xml:space="preserve"><value>正在统计数据占用</value></data>
   <data name="StopDuringInstall" xml:space="preserve"><value>正在准备系统，请等待任务完成后再关闭此窗口。</value></data>
@@ -130,8 +142,6 @@
   <data name="SetupRecorded" xml:space="preserve"><value>已记录安装进度</value></data>
   <data name="SetupObserved" xml:space="preserve"><value>设置助理已运行</value></data>
   <data name="SetupUnknown" xml:space="preserve"><value>未记录设置进度</value></data>
-  <data name="SetupActive" xml:space="preserve"><value>正在设置 macOS</value></data>
-  <data name="SetupIncomplete" xml:space="preserve"><value>设置未完成</value></data>
   <data name="FirstFrame" xml:space="preserve"><value>首帧耗时 {0} 毫秒&#10;画面大小 {1} × {2} 像素&#10;渲染倍率 {3} 倍</value></data>
   <data name="NoFrame" xml:space="preserve"><value>未记录首帧</value></data>
   <data name="ExitUnknown" xml:space="preserve"><value>未记录退出原因</value></data>
@@ -189,7 +199,8 @@
   <data name="GuestPowerUnavailable" xml:space="preserve"><value>当前版本尚不支持由 Windows 发起正常关机或重新启动。</value></data>
   <data name="GuestForce" xml:space="preserve"><value>强制结束</value></data>
   <data name="GuestAbort" xml:space="preserve"><value>取消启动</value></data>
-  <data name="GuestMinimize" xml:space="preserve"><value>保持运行并最小化</value></data>
+  <data name="GuestCloseButton" xml:space="preserve"><value>关闭</value></data>
+  <data name="GuestBackground" xml:space="preserve"><value>关闭窗口后，实例将在后台继续运行。可从启动器或系统托盘重新打开窗口。</value></data>
   <data name="GuestClose" xml:space="preserve"><value>关闭“{0}”的窗口？</value></data>
   <data name="GuestWarning" xml:space="preserve"><value>强制结束会丢失未保存的更改。</value></data>
   <data name="GuestWarningBoot" xml:space="preserve"><value>取消启动会立即结束本次会话。</value></data>

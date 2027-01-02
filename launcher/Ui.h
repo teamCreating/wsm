@@ -15,6 +15,7 @@ using namespace winrt::Windows::Data::Json;
 hstring tr(hstring const& key);
 hstring format(hstring const& key, std::initializer_list<hstring> args);
 HWND hwnd(Window const& window);
+HICON appIcon(int size);
 void activate(Window const& window);
 void centerWindow(Window const& window, Window const& launcher, int width, int height);
 void animateNavigation(UIElement const& content, float fromX, float fromY);

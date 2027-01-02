@@ -1,4 +1,5 @@
 #include "Ui.h"
+#include "resource.h"
 #include <microsoft.ui.xaml.window.h>
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
@@ -29,6 +30,12 @@ HWND hwnd(Window const& window) {
     HWND h{};
     check_hresult(window.as<IWindowNative>()->get_WindowHandle(&h));
     return h;
+}
+
+// The window and notification area borrow shared handles for the life of the process.
+HICON appIcon(int size) {
+    return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_WSM),
+        IMAGE_ICON, size, size, LR_SHARED));
 }
 
 void activate(Window const& window) {
@@ -97,6 +104,12 @@ TitleBar windowFrame(Window const& window, FrameworkElement const& content, hstr
     window.SystemBackdrop(Media::MicaBackdrop());
     window.Content(root);
     window.SetTitleBar(caption);
+    auto handle = hwnd(window);
+    auto dpi = GetDpiForWindow(handle);
+    auto smallIcon = appIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi));
+    auto largeIcon = appIcon(GetSystemMetricsForDpi(SM_CXICON, dpi));
+    SendMessageW(handle, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+    SendMessageW(handle, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(largeIcon));
     window.Title(title);
     caption.Title(title);
     return caption;

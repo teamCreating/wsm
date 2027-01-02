@@ -202,9 +202,9 @@ struct GuestWindow {
         buildMenu();
         progress.Orientation(Orientation::Horizontal);
         progress.Spacing(8);
-        progress.HorizontalAlignment(HorizontalAlignment::Right);
+        progress.HorizontalAlignment(HorizontalAlignment::Center);
         progress.VerticalAlignment(VerticalAlignment::Center);
-        progress.Margin({0, 0, 16, 0});
+        progress.RequestedTheme(ElementTheme::Dark);
         progress.IsHitTestVisible(false);
         spinner.Width(16);
         spinner.Height(16);
@@ -213,10 +213,6 @@ struct GuestWindow {
         status.Text(tr(L"Booting"));
         progress.Children().Append(spinner);
         progress.Children().Append(status);
-        root.as<Grid>().Children().Append(progress);
-        root.SizeChanged([status](auto&&, auto const& e) {
-            status.Visibility(e.NewSize().Width >= 520 ? Visibility::Visible : Visibility::Collapsed);
-        });
         viewport.Children().Clear();
         // SwapChainPanel rejects Background. Bubble pointer events from a
         // transparent child covering exactly the composited image.
@@ -232,13 +228,14 @@ struct GuestWindow {
         scroller.IsTabStop(false);
         scroller.ZoomMode(ZoomMode::Disabled);
         viewport.Children().Append(scroller);
+        viewport.Children().Append(progress);
         inputEvents();
         viewport.SizeChanged([this](auto&&, auto&&) { layout(); });
         panel.CompositionScaleChanged([this](auto&&, auto&&) { layout(); });
         window.AppWindow().Closing([this](auto&&, auto const& e) {
             if (!finished) {
                 e.Cancel(true);
-                if (!stopping) confirm(true);
+                if (!stopping) confirmClose();
             }
         });
         bool restoreFull = false;
@@ -367,7 +364,10 @@ struct GuestWindow {
         }
         channel.progress(state);
         auto cmd = channel.poll();
-        if (cmd.activate) activate(window);
+        if (cmd.activate) {
+            if (!IsWindowVisible(handle)) window.AppWindow().Show();
+            activate(window);
+        }
         if (cmd.refresh) {
             if (!cmd.name.empty()) title(hstring{cmd.name});
             reload = true;
@@ -651,7 +651,6 @@ struct GuestWindow {
         }
         caption.Visibility(fullscreen ? Visibility::Collapsed : Visibility::Visible);
         menu.Visibility(fullscreen ? Visibility::Collapsed : Visibility::Visible);
-        progress.Visibility(spinner.IsActive() && !fullscreen ? Visibility::Visible : Visibility::Collapsed);
         updateChecks();
         focusGuest();
     }
@@ -709,7 +708,7 @@ struct GuestWindow {
             instance.Items().Append(item);
         }
         instance.Items().Append(MenuFlyoutSeparator());
-        action(instance, L"GuestForce", [this] { confirm(false); });
+        action(instance, L"GuestForce", [this] { confirmStop(); });
 
         auto display = group(L"GuestDisplay");
         toggle(display, L"FollowLabel", [this] { change(L"displayPolicy", L"follow"); });
@@ -787,17 +786,30 @@ struct GuestWindow {
         }
     }
 
-    fire_and_forget confirm(bool closing) {
+    fire_and_forget confirmClose() {
         if (dialogOpen || stopping) co_return;
-        auto box = dialog(tr(state.presented ? L"GuestWarning" : L"GuestWarningBoot"));
+        auto box = dialog(tr(L"GuestBackground"));
         box.Title(box_value(ui::format(L"GuestClose", {window.Title()})));
-        box.PrimaryButtonText(tr(state.presented ? L"GuestForce" : L"GuestAbort"));
-        if (closing) box.SecondaryButtonText(tr(L"GuestMinimize"));
+        box.PrimaryButtonText(tr(L"GuestCloseButton"));
+        box.DefaultButton(ContentDialogButton::Primary);
         ContentDialogResult response{};
         try { response = co_await box.ShowAsync(); } catch (...) {}
         dialogOpen = false;
-        if (response == ContentDialogResult::Secondary) ShowWindow(handle, SW_MINIMIZE);
-        if (response == ContentDialogResult::Primary) {
+        if (response != ContentDialogResult::Primary || finished || stopping) co_return;
+        // Keep the host, compositor and command dispatcher alive without a taskbar window.
+        release();
+        window.AppWindow().Hide();
+    }
+
+    fire_and_forget confirmStop() {
+        if (dialogOpen || stopping) co_return;
+        auto box = dialog(tr(state.presented ? L"GuestWarning" : L"GuestWarningBoot"));
+        box.Title(box_value(window.Title()));
+        box.PrimaryButtonText(tr(state.presented ? L"GuestForce" : L"GuestAbort"));
+        ContentDialogResult response{};
+        try { response = co_await box.ShowAsync(); } catch (...) {}
+        dialogOpen = false;
+        if (response == ContentDialogResult::Primary && !finished) {
             stopping = true;
             if (!host) {
                 finish(2);

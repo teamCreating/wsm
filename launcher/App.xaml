@@ -8,7 +8,15 @@
 
             <DataTemplate x:Key="WindowChrome">
                 <Grid RowDefinitions="Auto,*">
-                    <TitleBar x:Name="Caption"/>
+                    <TitleBar x:Name="Caption">
+                        <TitleBar.IconSource>
+                            <ImageIconSource>
+                                <ImageIconSource.ImageSource>
+                                    <SvgImageSource UriSource="ms-appx:///Assets/WsmLogo.svg"/>
+                                </ImageIconSource.ImageSource>
+                            </ImageIconSource>
+                        </TitleBar.IconSource>
+                    </TitleBar>
                     <ContentPresenter x:Name="Body" Grid.Row="1" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
                 </Grid>
             </DataTemplate>

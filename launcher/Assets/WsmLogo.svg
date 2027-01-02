@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1152" height="1152" viewBox="47 75 1152 1152">
+  <title>WSM</title>
+  <defs>
+    <linearGradient id="tuftBack" gradientUnits="userSpaceOnUse" x1="260" y1="257" x2="307" y2="386">
+      <stop stop-color="#21d2d9"/>
+      <stop offset=".55" stop-color="#1e9eca"/>
+      <stop offset="1" stop-color="#0b388d"/>
+    </linearGradient>
+    <radialGradient id="crown" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(551 0 0 452 637 441)">
+      <stop stop-color="#2095e4"/>
+      <stop offset=".27" stop-color="#187be0"/>
+      <stop offset=".46" stop-color="#1956d8"/>
+      <stop offset=".69" stop-color="#223bb7"/>
+      <stop offset=".91" stop-color="#1c2295"/>
+      <stop offset="1" stop-color="#191d8c"/>
+    </radialGradient>
+    <radialGradient id="rim" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(431 -18 20 459 506 752)">
+      <stop offset=".86" stop-color="#8582e6" stop-opacity="0"/>
+      <stop offset=".96" stop-color="#8181ea" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#9d9ffb" stop-opacity=".27"/>
+    </radialGradient>
+    <radialGradient id="sky" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(264 -44 14 81 390 395)">
+      <stop stop-color="#659fff" stop-opacity=".31"/>
+      <stop offset="1" stop-color="#7692f0" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="temple" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(148 133 -56 62 773 370)">
+      <stop stop-color="#1748d2" stop-opacity=".78"/>
+      <stop offset="1" stop-color="#1645d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="tuftShadow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(262 26 -8 89 438 302)">
+      <stop stop-color="#052070"/>
+      <stop offset=".38" stop-color="#062d87" stop-opacity=".67"/>
+      <stop offset=".8" stop-color="#062e87" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#062e87" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="tuft" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(429 60 -28 198 288 218)">
+      <stop stop-color="#4cf5f4"/>
+      <stop offset=".29" stop-color="#2af0f1"/>
+      <stop offset=".53" stop-color="#28e9f0"/>
+      <stop offset=".74" stop-color="#24c8ec"/>
+      <stop offset=".95" stop-color="#198de4"/>
+      <stop offset="1" stop-color="#1880e1"/>
+    </radialGradient>
+    <linearGradient id="tuftLight" gradientUnits="userSpaceOnUse" x1="405" y1="207" x2="414" y2="287">
+      <stop stop-color="#6ef8f6" stop-opacity=".52"/>
+      <stop offset="1" stop-color="#68f6f5" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tuftTip" gradientUnits="userSpaceOnUse" x1="676" y1="373" x2="682" y2="443">
+      <stop stop-color="#188de3" stop-opacity="0"/>
+      <stop offset="1" stop-color="#1a8ae2"/>
+    </linearGradient>
+    <radialGradient id="face" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(493 -44 34 323 638 586)">
+      <stop stop-color="#bce5f6"/>
+      <stop offset=".42" stop-color="#b4dff5"/>
+      <stop offset=".72" stop-color="#8dbdee"/>
+      <stop offset="1" stop-color="#598ce3"/>
+    </radialGradient>
+    <radialGradient id="cheek" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(442 76 -94 427 360 669)">
+      <stop stop-color="#dcf7fa"/>
+      <stop offset=".34" stop-color="#b2dcf4"/>
+      <stop offset=".66" stop-color="#72a9e9"/>
+      <stop offset="1" stop-color="#4373d1"/>
+    </radialGradient>
+    <radialGradient id="billShadow" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(241 90 -62 172 511 1009)">
+      <stop stop-color="#332e83"/>
+      <stop offset=".52" stop-color="#433fa2" stop-opacity=".64"/>
+      <stop offset="1" stop-color="#65459d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="eye" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#212e52"/>
+      <stop offset=".6" stop-color="#151f39"/>
+      <stop offset="1" stop-color="#1e2645"/>
+    </linearGradient>
+    <linearGradient id="farEye" x1=".9" y1="0" x2=".3" y2="1">
+      <stop stop-color="#242843"/>
+      <stop offset=".42" stop-color="#1a1d34"/>
+      <stop offset="1" stop-color="#2b263c"/>
+    </linearGradient>
+    <radialGradient id="mandible" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(255 161 -68 109 534 986)">
+      <stop stop-color="#822020"/>
+      <stop offset=".62" stop-color="#a42a2b"/>
+      <stop offset="1" stop-color="#be4842"/>
+    </radialGradient>
+    <radialGradient id="billEdge" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(524 -31 0 321 860 785)">
+      <stop offset=".65" stop-color="#f8e34a"/>
+      <stop offset=".72" stop-color="#f1c12c"/>
+      <stop offset=".79" stop-color="#eb9924"/>
+      <stop offset=".86" stop-color="#e57620"/>
+      <stop offset=".93" stop-color="#d95b1f"/>
+      <stop offset="1" stop-color="#ca4a1f"/>
+    </radialGradient>
+    <radialGradient id="hinge" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(186 62 -33 109 298 856)">
+      <stop stop-color="#e47127"/>
+      <stop offset=".45" stop-color="#e36321" stop-opacity=".84"/>
+      <stop offset="1" stop-color="#dd5820" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bill" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(714 0 0 444 431 815)">
+      <stop stop-color="#e46a24"/>
+      <stop offset=".24" stop-color="#e6752c"/>
+      <stop offset=".49" stop-color="#eb972d"/>
+      <stop offset=".7" stop-color="#f0bd34"/>
+      <stop offset=".9" stop-color="#f5da42"/>
+      <stop offset="1" stop-color="#f7e34d"/>
+    </radialGradient>
+    <radialGradient id="billLight" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
+                    gradientTransform="matrix(359 -89 25 113 1008 1027)">
+      <stop stop-color="#fff882"/>
+      <stop offset=".44" stop-color="#fdf26c" stop-opacity=".68"/>
+      <stop offset="1" stop-color="#fff05b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="billTop" gradientUnits="userSpaceOnUse" x1="723" y1="661" x2="712" y2="768">
+      <stop stop-color="#efb14a"/>
+      <stop offset="1" stop-color="#f5b03b" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="nostril" x1=".4" y1=".1" x2=".7" y2="1">
+      <stop stop-color="#ad361b"/>
+      <stop offset=".55" stop-color="#d15120"/>
+      <stop offset="1" stop-color="#e67827"/>
+    </linearGradient>
+
+    <path id="head" d="M94 879 C79 841 72 815 72 768 C72 575 197 405 334 346
+      C442 299 609 278 710 326 C837 386 899 503 920 577
+      C942 641 942 702 932 762 L685 920 230 974Z"/>
+    <path id="feather" d="M209 228 C227 242 250 251 278 251
+      C355 251 403 205 503 205 C647 205 746 316 718 445
+      Q672 451 645 417 C594 358 515 311 402 311 C304 311 245 285 209 228Z"/>
+    <path id="breast" d="M94 879 C79 826 96 770 145 735
+      C214 685 319 671 432 735 C483 763 526 761 600 723 L720 852 541 1073
+      Q497 1079 452 1079 C231 1079 112 944 94 879Z"/>
+    <path id="edge" d="M294 885 C385 887 477 1026 588 1070
+      C635 1089 692 1098 756 1098 C932 1098 1174 1023 1174 904
+      C1174 853 1130 822 1091 810 L908 763 520 793Z"/>
+    <path id="beak" d="M283 900 C283 834 358 815 406 808
+      C487 796 505 791 545 749 C605 686 676 666 720 666
+      C782 666 817 694 864 726 C930 771 990 780 1040 792
+      C1092 805 1148 824 1166 871 C1136 960 912 1030 742 1030
+      C512 1030 369 895 323 895 Q294 889 283 900Z"/>
+  </defs>
+
+  <!-- Crown and swept feather -->
+  <path fill="url(#tuftBack)" d="M209 228 C218 287 272 333 343 348 L530 311 279 264Z"/>
+  <use xlink:href="#head" fill="url(#crown)"/>
+  <use xlink:href="#head" fill="url(#sky)"/>
+  <use xlink:href="#head" fill="url(#temple)"/>
+  <use xlink:href="#head" fill="url(#rim)"/>
+  <use xlink:href="#head" fill="url(#tuftShadow)"/>
+  <path fill="url(#tuftShadow)" d="M342 345 Q480 284 577 319 L645 417 C578 365 432 355 301 369Z"/>
+  <use xlink:href="#feather" fill="url(#tuft)"/>
+  <use xlink:href="#feather" fill="url(#tuftLight)"/>
+  <use xlink:href="#feather" fill="url(#tuftTip)"/>
+
+  <!-- Face and cheeks -->
+  <path fill="url(#face)" d="M145 735 C195 615 334 514 440 514
+    C510 514 540 549 590 600 C605 616 618 623 630 606 L661 563
+    Q671 549 683 563 L720 605 Q737 625 750 600
+    C783 544 808 511 846 511 C885 511 907 543 920 577
+    C942 641 942 702 932 762 L704 898 255 859Z"/>
+  <use xlink:href="#breast" fill="url(#cheek)"/>
+  <use xlink:href="#breast" fill="url(#billShadow)"/>
+  <path fill="url(#eye)" d="M482 611 C519 611 542 649 542 689
+    C542 730 519 761 482 761 C444 761 419 734 419 691 C419 649 444 611 482 611Z"/>
+  <ellipse fill="#faf9fb" cx="499.5" cy="647.5" rx="16" ry="17" transform="rotate(-23 499.5 647.5)"/>
+  <path fill="url(#farEye)" d="M845 593 C869 593 884 623 884 661
+    C884 698 870 720 850 720 C822 720 801 704 801 663 C801 627 821 593 845 593Z"/>
+  <ellipse fill="#faf9fb" cx="852" cy="621.5" rx="11" ry="13.5" transform="rotate(-15 852 621.5)"/>
+
+  <!-- Bill -->
+  <path fill="url(#mandible)" d="M283 900 Q283 859 344 838 L643 962 588 1070
+    Q571 1073 550 1073 C444 1073 283 973 283 900Z"/>
+  <use xlink:href="#edge" fill="url(#billEdge)"/>
+  <use xlink:href="#beak" fill="url(#bill)"/>
+  <use xlink:href="#beak" fill="url(#billTop)"/>
+  <use xlink:href="#beak" fill="url(#billLight)"/>
+  <path fill="url(#hinge)" d="M283 900 C283 834 358 815 406 808 L499 825 550 1073
+    C444 1073 283 973 283 900Z"/>
+  <path fill="url(#nostril)" d="M689 765 C694 752 717 751 736 762
+    C755 773 767 791 761 800 C751 812 680 790 689 765Z"/>
+  <path fill="url(#nostril)" d="M806 746 C811 735 838 745 853 759
+    C869 774 872 784 861 785 C842 788 799 757 806 746Z"/>
+</svg>

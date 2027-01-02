@@ -10,6 +10,11 @@ pub(crate) struct LocalUser {
 
 const ALPHABET: &[u8; 32] = b"0123456789_bcdfghjklmnpqrstvwxyz";
 
+// Setup Assistant embeds the avatar in jpegphoto. Even a built-in image
+// can exceed 1 MiB before the account fields are added. Keep a size limit
+// on the complete record, which is parsed on Data ownership lookups.
+const MAX_LOCAL_USER_PLIST_BYTES: u64 = 8 * 1024 * 1024;
+
 // Installer-owned private homes. Match both the installed record and the
 // fixed directory component before creating a home or deriving its owner.
 const DB_HOMES: &[(u32, &str, &str)] = &[
@@ -132,7 +137,7 @@ impl GuestVfs {
         let rel = format!("private/var/db/dslocal/nodes/Default/users/{name}.plist");
         let file = fs::File::open(checked_child(&self.data_dir, &rel).ok()?).ok()?;
         let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        if !metadata.is_file() || metadata.len() > MAX_LOCAL_USER_PLIST_BYTES {
             return None;
         }
         let record = plist::Value::from_reader(std::io::BufReader::new(file)).ok()?;

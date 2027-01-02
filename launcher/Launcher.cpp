@@ -8,11 +8,14 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Windows.System.h>
 #include <commctrl.h>
+#include <shellapi.h>
+#include <windowsx.h>
 #include <wtsapi32.h>
 #include <algorithm>
 #include <cmath>
@@ -57,8 +60,9 @@ struct Launcher {
     std::map<hstring,wsm::Session> sessions;
     std::map<hstring,hstring> failures;
     std::map<hstring,SessionLog> reports;
+    std::set<hstring> hiddenReports;
     std::map<hstring,wsm::SessionProgress> progress;
-    std::set<hstring> starting;
+    std::set<hstring> starting, removing, removed;
     hstring selected, subscribed, storage, pendingSelection;
     unsigned downloadThreads{6};
     bool settingsDirty{}, savingSettings{}, closeAfterSave{};
@@ -66,10 +70,86 @@ struct Launcher {
     WriteableBitmap bitmap{nullptr};
     bool switching{}, loading{}, selecting{}, hasFrame{}, locked{};
     uint64_t retryAfter{};
+    static constexpr UINT trayMessage = WM_APP + 42;
+    UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    bool trayAdded{}, background{}, trayMenuOpen{};
+    uint64_t retryTrayAfter{};
+
+    void updateTray() {
+        if (trayAdded || !main || GetTickCount64() < retryTrayAfter) return;
+        retryTrayAfter = GetTickCount64() + 5000;
+        NOTIFYICONDATAW icon{sizeof(icon)};
+        icon.hWnd = hwnd(main);
+        icon.uID = 1;
+        icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+        icon.uCallbackMessage = trayMessage;
+        wcsncpy_s(icon.szTip,tr(L"AppName").c_str(),_TRUNCATE);
+        icon.hIcon = appIcon(GetSystemMetrics(SM_CXSMICON));
+        if (!icon.hIcon) return;
+        trayAdded = Shell_NotifyIconW(NIM_ADD,&icon) != FALSE;
+        if (trayAdded) {
+            icon.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION,&icon);
+        }
+    }
+
+    void removeTray(HWND owner) noexcept {
+        if (trayAdded) {
+            NOTIFYICONDATAW icon{sizeof(icon)};
+            icon.hWnd = owner;
+            icon.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE,&icon);
+        }
+        trayAdded = false;
+        retryTrayAfter = 0;
+    }
+
+    void trayMenu(HWND owner, POINT at) {
+        if (trayMenuOpen) return;
+        // TrackPopupMenu runs a nested message loop. Resolve the chosen ID
+        // against the live sessions again after the menu closes.
+        std::vector<hstring> ids;
+        std::unique_ptr<std::remove_pointer_t<HMENU>,decltype(&DestroyMenu)> popup(CreatePopupMenu(),DestroyMenu);
+        if (!popup) return;
+        AppendMenuW(popup.get(),MF_STRING,1,tr(L"AppName").c_str());
+        SetMenuDefaultItem(popup.get(),1,FALSE);
+        for (auto const& [id,session] : sessions) {
+            if (ids.empty()) AppendMenuW(popup.get(),MF_SEPARATOR,0,nullptr);
+            auto name = std::wstring{records.at(id).GetNamedString(L"name")};
+            for (size_t i = 0; (i = name.find(L'&',i)) != name.npos; i += 2) name.insert(i,1,L'&');
+            ids.push_back(id);
+            AppendMenuW(popup.get(),MF_STRING,ids.size()+1,name.c_str());
+        }
+        trayMenuOpen = true;
+        SetForegroundWindow(owner);
+        auto choice = TrackPopupMenu(popup.get(),TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            at.x,at.y,0,owner,nullptr);
+        trayMenuOpen = false;
+        PostMessageW(owner,WM_NULL,0,0);
+        if (choice == 1) openMain();
+        else if (choice >= 2 && size_t(choice-2) < ids.size()) {
+            auto it = sessions.find(ids[choice-2]);
+            if (it != sessions.end()) it->second.activate();
+        }
+    }
 
     static LRESULT CALLBACK sessionMessage(HWND h, UINT msg, WPARAM w, LPARAM l,
                                             UINT_PTR id, DWORD_PTR context) noexcept {
         auto self = reinterpret_cast<Launcher*>(context);
+        if (self->taskbarCreated && msg == self->taskbarCreated) {
+            self->trayAdded = false;
+            self->retryTrayAfter = 0;
+        }
+        if (msg == trayMessage) {
+            try {
+                switch (LOWORD(l)) {
+                case NIN_SELECT:
+                case NIN_KEYSELECT: self->openMain(); break;
+                case WM_CONTEXTMENU: self->trayMenu(h,{GET_X_LPARAM(w),GET_Y_LPARAM(w)}); break;
+                }
+            } catch (...) {}
+            return 0;
+        }
         if (msg == WM_GETMINMAXINFO) {
             auto result = DefSubclassProc(h,msg,w,l);
             // Leave room for the title bar and both navigation groups. WinUI
@@ -88,6 +168,7 @@ struct Launcher {
                 self->locked = false;
             }
         } else if (msg == WM_NCDESTROY) {
+            self->removeTray(h);
             WTSUnRegisterSessionNotification(h);
             RemoveWindowSubclass(h,sessionMessage,id);
         }
@@ -123,7 +204,14 @@ struct Launcher {
     }
 
     void openMain() {
-        if (main) { activate(main); return; }
+        if (main) {
+            if (background) {
+                background = false;
+                main.AppWindow().Show();
+            }
+            activate(main);
+            return;
+        }
         main = Window();
         locked = false;
         if (SetWindowSubclass(hwnd(main),sessionMessage,1,reinterpret_cast<DWORD_PTR>(this)))
@@ -250,6 +338,13 @@ struct Launcher {
                 return;
             }
             clearPreview();
+            if (!sessions.empty() || !starting.empty()) {
+                args.Handled(true);
+                background = true;
+                main.AppWindow().Hide();
+                return;
+            }
+            removeTray(hwnd(main));
             firmware.reset();
             main = nullptr;
             nav = nullptr;
@@ -263,6 +358,7 @@ struct Launcher {
         auto dpi = GetDpiForWindow(hwnd(main));
         main.AppWindow().Resize({MulDiv(1080,dpi,96),MulDiv(690,dpi,96)});
         main.Activate();
+        updateTray();
     }
 
     float record(hstring const& destination) {
@@ -344,6 +440,110 @@ struct Launcher {
         bar.IsOpen(true);
     }
 
+    static hstring instanceDirectory(hstring const& data) {
+        return hstring{std::filesystem::path(data.c_str()).parent_path().native()};
+    }
+
+    fire_and_forget openInstanceFolder(hstring id) {
+        if (!records.contains(id) || removing.contains(id)) co_return;
+        auto dir = instanceDirectory(records.at(id).GetNamedString(L"data"));
+        try {
+            auto folder = co_await Windows::Storage::StorageFolder::GetFolderFromPathAsync(dir);
+            if (co_await Windows::System::Launcher::LaunchFolderAsync(folder)) co_return;
+        } catch (hresult_error const&) {}
+        if (main) problem(L"open_instance_folder");
+    }
+
+    MenuFlyout instanceMenu(hstring const& id) {
+        MenuFlyout menu;
+        MenuFlyoutItem open;
+        AutomationProperties::SetAutomationId(open,L"OpenInstanceFolder");
+        open.Text(tr(L"OpenInstanceFolder"));
+        open.Icon(SymbolIcon(Symbol::Folder));
+        open.Click([this,id](auto&&,auto&&) { openInstanceFolder(id); });
+        menu.Items().Append(open);
+        for (bool permanent : {false,true}) {
+            MenuFlyoutItem action;
+            AutomationProperties::SetAutomationId(action,permanent ? L"DeleteInstance" : L"RemoveInstance");
+            action.Text(tr(permanent ? L"DeleteInstance" : L"RemoveInstance"));
+            action.Icon(SymbolIcon(permanent ? Symbol::Delete : Symbol::Remove));
+            action.Click([this,id,permanent](auto&&,auto&&) { confirmRemoval(id,permanent); });
+            menu.Items().Append(action);
+        }
+        menu.Items().Append(MenuFlyoutSeparator());
+        MenuFlyoutItem editItem;
+        AutomationProperties::SetAutomationId(editItem,L"EditInstance");
+        editItem.Text(tr(L"EditInstance"));
+        editItem.Icon(SymbolIcon(Symbol::Edit));
+        editItem.Click([this,id](auto&&,auto&&) {
+            afterInvoke([this,id] { edit(id); });
+        });
+        menu.Items().Append(editItem);
+        return menu;
+    }
+
+    fire_and_forget confirmRemoval(hstring id, bool permanent) {
+        if (!records.contains(id) || removing.contains(id)) co_return;
+        auto busy = [&] { return starting.contains(id) || sessions.contains(id) || editors.contains(id); };
+        if (busy()) { problem(L"instance_open"); co_return; }
+        auto obj = records.at(id);
+        auto data = obj.GetNamedString(L"data");
+        auto dir = instanceDirectory(data);
+        auto title = tr(permanent ? L"DeleteInstance" : L"RemoveInstance");
+        ContentDialog dialog;
+        dialog.XamlRoot(library.XamlRoot());
+        dialog.Title(box_value(title));
+        auto name = obj.GetNamedString(L"name");
+        dialog.Content(box_value(permanent ? format(L"DeletePrompt",{name,dir}) : format(L"RemovePrompt",{name,dir})));
+        dialog.PrimaryButtonText(tr(permanent ? L"DeleteButton" : L"RemoveButton"));
+        dialog.CloseButtonText(tr(L"CancelButton"));
+        dialog.DefaultButton(ContentDialogButton::Close);
+        try {
+            if (co_await dialog.ShowAsync() != ContentDialogResult::Primary) co_return;
+        } catch (...) { co_return; }
+        if (!main || !records.contains(id)) co_return;
+        if (busy()) { problem(L"instance_open"); co_return; }
+        if (!removing.insert(id).second) co_return;
+        auto req = op(permanent ? L"deleteInstance" : L"removeInstance");
+        put(req,L"id",id);
+        if (permanent) {
+            put(req,L"data",data);
+            put(req,L"dataKey",obj.GetNamedString(L"dataKey"));
+        }
+        apartment_context ui;
+        co_await resume_background();
+        auto result = call(req);
+        co_await ui;
+        removing.erase(id);
+        if (!result.GetNamedBoolean(L"ok")) {
+            if (main) problem(result.GetNamedString(L"error"));
+            co_return;
+        }
+        removed.insert(id);
+        records.erase(id);
+        reports.erase(id);
+        hiddenReports.erase(id);
+        progress.erase(id);
+        failures.erase(id);
+        if (pendingSelection == id) pendingSelection.clear();
+        if (selected == id) selected.clear();
+        if (!main) co_return;
+        if (current == id) navigate(L"home");
+        std::erase(history,id);
+        caption.IsBackButtonEnabled(!history.empty());
+        if (auto it = items.find(id); it != items.end()) {
+            uint32_t index{};
+            switching = true;
+            if (nav.MenuItems().IndexOf(it->second,index)) nav.MenuItems().RemoveAt(index);
+            switching = false;
+            items.erase(it);
+        }
+        auto bar = find<InfoBar>(library,L"Problem");
+        if (result.HasKey(L"cleanupPath"))
+            bar.Message(format(L"CleanupFailed",{result.GetNamedString(L"cleanupPath")}));
+        bar.IsOpen(result.HasKey(L"cleanupPath"));
+    }
+
     void apply(JsonObject const& snapshot) {
         storage = snapshot.GetNamedString(L"storage");
         downloadThreads = static_cast<unsigned>(snapshot.GetNamedNumber(L"downloadThreads",6));
@@ -352,6 +552,8 @@ struct Launcher {
         for (auto const& v : all) {
             auto obj = v.GetObject();
             auto id = obj.GetNamedString(L"id");
+            // A settings or editor save may return a pre-removal snapshot.
+            if (removed.contains(id)) continue;
             auto data = guest(obj);
             auto previous = records.find(id);
             if (previous != records.end() && previous->second.GetNamedNumber(L"revision") > obj.GetNamedNumber(L"revision")) continue;
@@ -368,6 +570,7 @@ struct Launcher {
                 auto& item = pos->second;
                 if (added) {
                     item.Tag(box_value(id));
+                    item.ContextFlyout(instanceMenu(id));
                     item.Icon(view(L"InstanceIcon").as<PathIcon>());
                     nav.MenuItems().Append(item);
                 }
@@ -425,19 +628,44 @@ struct Launcher {
         apartment_context ui;
         co_await resume_background();
         auto report = SessionLog::read(dir);
+        bool hidden = report.dismissed(dir);
         co_await ui;
-        if (sessions.contains(id) || starting.contains(id)) co_return;
+        if (!records.contains(id) || sessions.contains(id) || starting.contains(id)) co_return;
+        if (hidden) hiddenReports.insert(id);
+        else if (report.boot != reports[id].boot) hiddenReports.erase(id);
         reports[id] = report;
         if (selected == id) describe();
     }
 
     fire_and_forget diagnostics() {
+        auto id = selected;
+        auto obj = records.at(id);
+        auto report = reports[id];
         ContentDialog dialog;
         dialog.XamlRoot(overview.XamlRoot());
-        dialog.Title(box_value(records.at(selected).GetNamedString(L"name")));
-        dialog.Content(box_value(reports[selected].describe()));
+        dialog.Title(box_value(obj.GetNamedString(L"name")));
+        dialog.Content(box_value(report.describe()));
+        dialog.PrimaryButtonText(tr(L"DismissDiagnostics"));
         dialog.CloseButtonText(tr(L"GuestOK"));
-        try { co_await dialog.ShowAsync(); } catch (...) {}
+        dialog.DefaultButton(ContentDialogButton::Close);
+        try {
+            if (co_await dialog.ShowAsync() != ContentDialogResult::Primary) co_return;
+        } catch (...) { co_return; }
+        if (report.boot) {
+            auto dir = std::filesystem::path(obj.GetNamedString(L"data").c_str()).parent_path();
+            apartment_context ui;
+            co_await resume_background();
+            bool saved = report.dismiss(dir);
+            co_await ui;
+            if (!saved) {
+                if (main) problem(L"dismiss_diagnostics");
+                co_return;
+            }
+        }
+        if (records.contains(id) && reports[id].boot == report.boot) {
+            hiddenReports.insert(id);
+            if (selected == id) describe();
+        }
     }
 
     // Serialize selection commits so rapid A -> B -> A navigation cannot
@@ -476,14 +704,8 @@ struct Launcher {
         auto primary = find<Button>(overview,L"Primary");
         primary.Content(box_value(tr(live || boot ? L"ShowGuest" : failed ? L"Restart" : L"Start")));
         primary.IsEnabled(!boot);
-        auto stopped = failed ? L"ExitUnexpected" : reports[selected].exitCode == 2 ? L"ExitForced" : L"Off";
-        auto status = progress[selected];
-        bool setup = status.setup == 1;
-        if (live && (status.presented || hasFrame)) text(L"Status",tr(setup ? L"SetupActive" : L"Running"));
-        else if (live || boot) text(L"Status",tr(L"Booting"));
-        else if (reports[selected].setup == 1) text(L"Status",tr(L"SetupIncomplete"));
-        else text(L"Status",tr(stopped));
-        find<Button>(overview,L"Diagnostics").Visibility(!live && !boot && (failed || reports[selected].boot)
+        text(L"Status",tr(live || boot ? L"Running" : L"Off"));
+        find<Button>(overview,L"Diagnostics").Visibility(!live && !boot && !hiddenReports.contains(selected) && (failed || reports[selected].boot)
             ? Visibility::Visible : Visibility::Collapsed);
         auto preview = find<Button>(overview,L"Preview");
         preview.IsHitTestVisible(live);
@@ -494,6 +716,7 @@ struct Launcher {
     }
 
     void added(JsonObject const& snapshot) {
+        removed.erase(snapshot.GetNamedString(L"selected"));
         apply(snapshot);
         if (!main) return;
         if (current == L"firmware" && firmware) firmware->refresh(storage);
@@ -557,6 +780,7 @@ struct Launcher {
     }
 
     void edit(hstring id) {
+        if (!records.contains(id) || removing.contains(id)) return;
         if (auto it = editors.find(id); it != editors.end()) { activate(it->second); return; }
         auto editor = editInstance(main,records.at(id),[this](auto const& snapshot) { apply(snapshot); },
             [this,id] { editors.erase(id); });
@@ -610,8 +834,10 @@ struct Launcher {
     }
 
     fire_and_forget start(hstring id) {
+        if (!records.contains(id) || removing.contains(id)) co_return;
         if (sessions.contains(id)) { sessions.at(id).activate(); co_return; }
         if (!starting.insert(id).second) co_return;
+        hiddenReports.erase(id);
         failures.erase(id);
         describe();
         apartment_context ui;
@@ -670,17 +896,18 @@ struct Launcher {
             readReport(id);
             describe();
         }
-        if (!main || frame.Content() != overview || !sessions.contains(selected) || locked || IsIconic(hwnd(main))) {
+        if (background && sessions.empty() && starting.empty() && !trayMenuOpen) {
+            background = false;
+            main.Close();
+            return;
+        }
+        updateTray();
+        if (!main || background || frame.Content() != overview || !sessions.contains(selected) || locked || IsIconic(hwnd(main))) {
             if (!subscribed.empty()) clearPreview();
             return;
         }
         auto& session = sessions.at(selected);
-        if (auto state = session.progress()) {
-            auto &old = progress[selected];
-            bool changed = old.presented != state->presented || old.setup != state->setup;
-            old = *state;
-            if (changed) describe();
-        }
+        if (auto state = session.progress()) progress[selected] = *state;
         if (!loading && !selecting && GetTickCount64() >= retryAfter &&
             progress[selected].revision > uint64_t(records.at(selected).GetNamedNumber(L"revision"))) {
             retryAfter = GetTickCount64() + 2000;
@@ -700,7 +927,6 @@ struct Launcher {
             if (!hasFrame) {
                 find<Image>(overview,L"FrameImage").Source(bitmap);
                 hasFrame = true;
-                describe();
             }
         }
     }

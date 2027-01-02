@@ -804,6 +804,43 @@ fn reject_runtime_that_omits_a_referenced_subcache_from_the_manifest() {
 }
 
 #[test]
+fn removal_preserves_files_and_deletion_checks_the_exact_idle_volume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    prepared(&root.join("系统"));
+    let sibling = create(root);
+    let target = create(root);
+    let data = Path::new(target["data"].as_str().unwrap());
+    let dir = data.parent().unwrap();
+    let file = data.join("document");
+    fs::write(&file, b"keep").unwrap();
+    let removed = request(root, json!({"op":"removeInstance","id":target["id"]}));
+    assert_eq!(removed["selected"], sibling["id"]);
+    assert_eq!(removed["instances"], json!([sibling]));
+    assert_eq!(request(root, json!({"op":"list"})), removed);
+    assert_eq!(fs::read(file).unwrap(), b"keep");
+    let restored = request(root, json!({"op":"importInstance","path":dir}));
+    assert_eq!(restored["selected"], target["id"]);
+    let delete = |key: &Value| {
+        request(
+            root,
+            json!({"op":"deleteInstance","id":target["id"],
+        "data":data,"dataKey":key}),
+        )
+    };
+    assert_eq!(delete(&sibling["dataKey"])["error"], "instance_moved");
+    let lock = fs::File::create(data.join(".wsm-session.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(delete(&target["dataKey"])["error"], "instance_busy");
+    assert_eq!(request(root, json!({"op":"list"})), restored);
+    drop(lock);
+    assert_eq!(delete(&target["dataKey"]), removed);
+    assert!(!dir.exists());
+    assert!(Path::new(sibling["data"].as_str().unwrap()).is_dir());
+    assert!(root.join("系统/manifest.json").is_file());
+}
+
+#[test]
 fn import_reuses_the_exact_volume_and_recovers_only_the_chosen_instance() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("原实例库");

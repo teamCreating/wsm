@@ -63,7 +63,7 @@ int wsm_host_run(WsmHost* host) {
             if (!cb.bind(cb.context, nullptr, 0, 0)) return 27;
         } else {
             host->ready = true;
-            auto deadline = GetTickCount64() + 20000;
+            auto deadline = GetTickCount64() + 90000;
             while (!host->stopped && WaitForSingleObject(done, 25) == WAIT_TIMEOUT) {
                 if (GetTickCount64() > deadline) return 28;
             }

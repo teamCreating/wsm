@@ -12,6 +12,8 @@ struct SessionLog {
     int exitCode{-1};
 
     static SessionLog read(std::filesystem::path const& instance) noexcept;
+    bool dismissed(std::filesystem::path const& instance) const noexcept;
+    bool dismiss(std::filesystem::path const& instance) const noexcept;
     bool write(std::filesystem::path const& instance, bool rotate) const noexcept;
     hstring describe() const;
 };

@@ -62,6 +62,12 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <Manifest Include="app.manifest" />
+    <ResourceCompile Include="App.rc" />
+    <ClInclude Include="resource.h" />
+    <Image Include="Assets\WsmLogo.ico" />
+    <Content Include="Assets\WsmLogo.svg">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <None Include="packages.config" />
     <ApplicationDefinition Include="App.xaml" />
     <PRIResource Include="Strings\zh-Hans\Resources.resw" />

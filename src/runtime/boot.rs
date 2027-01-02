@@ -696,6 +696,55 @@ mod tests {
     }
 
     #[test]
+    fn setup_account_with_a_large_avatar_gets_user_owned_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vfs = GuestVfs::empty_at(tmp.path());
+        let users = vfs
+            .data_dir
+            .join("private/var/db/dslocal/nodes/Default/users");
+        fs::create_dir_all(&users).unwrap();
+        fs::create_dir_all(vfs.data_dir.join("Users/lee")).unwrap();
+
+        // Setup Assistant on 26C62 wrote a 1,052,006-byte jpegphoto for
+        // the eight-ball avatar. The VFS must not need to decode the image.
+        let mut record = Dictionary::new();
+        record.insert(
+            "jpegphoto".into(),
+            Value::Array(vec![Value::Data(vec![0; 1_052_006])]),
+        );
+        for (key, value) in [
+            ("name", "lee"),
+            ("home", "/Users/lee"),
+            ("uid", "501"),
+            ("gid", "20"),
+            ("generateduid", "EDE86E60-533F-42D7-BFBC-568B89038A9B"),
+        ] {
+            record.insert(key.into(), Value::Array(vec![value.into()]));
+        }
+        let path = users.join("lee.plist");
+        Value::Dictionary(record).to_file_binary(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(original.len() > 1024 * 1024);
+
+        assert_eq!(
+            prepare_user(&vfs, 501).unwrap().as_deref(),
+            Some("/Users/lee")
+        );
+        for dir in [
+            "/Users/lee",
+            "/Users/lee/Library/Containers",
+            "/Users/lee/Library/Group Containers",
+            "/var/folders/xq/m6wr2l7x1dggxw_t5rk0w_lc0000gn/T",
+            "/var/folders/xq/m6wr2l7x1dggxw_t5rk0w_lc0000gn/C",
+        ] {
+            let st = vfs.stat("/", dir, true).unwrap();
+            assert_eq!((st.uid, st.gid), (501, 20), "{dir}");
+        }
+        assert!(fs::read(&path).unwrap() == original);
+        assert!(!vfs.data_dir.join("private/var/db/.AppleSetupDone").exists());
+    }
+
+    #[test]
     fn provision_only_requested_local_accounts_without_replacing_existing_files() {
         let tmp = tempfile::tempdir().unwrap();
         let mut vfs = GuestVfs::empty_at(tmp.path());

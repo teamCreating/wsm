@@ -3,6 +3,7 @@
 param(
     [string]$Directory = (Join-Path $PSScriptRoot '../../target/launcher'),
     [string]$RuntimeDirectory = '',
+    [switch]$Background,
     [string]$Worker = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -32,6 +33,8 @@ public static class LauncherFixture {
     static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, int flags, int access, IntPtr security);
     [DllImport("user32")] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("user32")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, int flags);
     [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr h, IntPtr process);
@@ -115,7 +118,8 @@ if (!$Worker) {
     if ($RuntimeDirectory) {
         $cmd += ' -RuntimeDirectory "{0}"' -f (Resolve-Path -LiteralPath $RuntimeDirectory).Path
     }
-    $code = [LauncherFixture]::Run($token,$shell,$cmd,((180 + $verifySeconds) * 1000))
+    if ($Background) { $cmd += ' -Background' }
+    $code = [LauncherFixture]::Run($token,$shell,$cmd,((240 + $verifySeconds) * 1000))
     Write-Output "Fixture $scratch"
     Get-Content -LiteralPath (Join-Path $scratch 'result.log') -Encoding UTF8
     if ($code) { throw "Launcher UI test failed ($code)" }
@@ -173,6 +177,33 @@ function Find-UiPopupItem($id) {
         $item = Find-UiControl $root $id
         if ($item -and !$item.Current.IsOffscreen) { return $item }
     }
+}
+function Invoke-InstanceMenu($name, $action, $button) {
+    $list = Get-UiControl $main 'MenuItemsHost'
+    $filter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)
+    $row = Wait-UiState $name { $list.FindFirst('Descendants',$filter) }
+    $row.SetFocus()
+    [void](Wait-UiState 'focused instance' { $row.Current.HasKeyboardFocus })
+    [LauncherFixture]::OpenContextMenu($main.Current.NativeWindowHandle)
+    $previousTop = -1
+    foreach ($id in 'OpenInstanceFolder','RemoveInstance','DeleteInstance','EditInstance') {
+        $item = Wait-UiState $id { Find-UiPopupItem $id }
+        $top = $item.Current.BoundingRectangle.Top
+        if ($top -le $previousTop) { throw "Unexpected menu order at $id" }
+        $previousTop = $top
+        if ($item.Current.Name -ne $strings.SelectSingleNode("/root/data[@name='$id']/value").InnerText) {
+            throw "Unexpected instance action $id"
+        }
+        if ($action -eq $id) { $choice = $item }
+    }
+    $choice.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    if ($action -in 'OpenInstanceFolder','EditInstance') { return }
+    $label = $action.Replace('Instance','Button')
+    if ((Get-UiControl $main 'PrimaryButton').Current.Name -ne $strings.SelectSingleNode("/root/data[@name='$label']/value").InnerText) {
+        throw "Unexpected confirmation for $action"
+    }
+    Invoke-UiButton $main $button
+    [void](Wait-UiState 'dismiss instance dialog' { !(Find-UiControl $main 'PrimaryButton') })
 }
 function Invoke-FirmwareMenu($id) {
     $row = Get-UiControl $main 'RuntimeItem'
@@ -257,6 +288,96 @@ function Confirm-UiChild($window) {
         throw "Expected child at $x,$y relative to $parent, got $bounds"
     }
     [void](Wait-UiState 'child keyboard focus' { [LauncherFixture]::Focused($window.Current.NativeWindowHandle) })
+}
+function Test-BackgroundSessions {
+    $dir = Split-Path $exe
+    if ((Test-Path "$dir/wsm.exe") -or !(Test-Path "$dir/GuestHost.obj")) {
+        throw 'Background test requires a private copy with only the mock GuestHost DLL'
+    }
+    $guests = @()
+    $events = @()
+    try {
+        $instances = @((New-InstanceFixture 'Studio A'),(New-InstanceFixture 'Studio B'))
+        foreach ($instance in $instances) {
+            $instance.displayPolicy = 'manual'
+            $instance.width = 1280
+            $instance.height = 720
+            $instance.guestScale = '2'
+            Write-Fixture (Join-Path (Split-Path $instance.data) 'instance.json') $instance
+        }
+        Write-Fixture $library @{ schemaVersion=1; storage=$storage; selected=$instances[0].id; instances=$instances }
+        foreach ($instance in $instances) {
+            $events += [Threading.EventWaitHandle]::new($false,'ManualReset',"Local\GuestFixture.$($instance.id)")
+            $start = [Diagnostics.ProcessStartInfo]::new("$dir/Wsm.Guest.exe")
+            $start.UseShellExecute = $false
+            $start.EnvironmentVariables['WSM_INSTANCE_ID'] = $instance.id
+            $start.EnvironmentVariables['WSM_DATA_DIR'] = $instance.data
+            $start.EnvironmentVariables['WSM_DESKTOP_TITLE'] = $instance.name
+            $guests += [Diagnostics.Process]::Start($start)
+        }
+        foreach ($guest in $guests) {
+            $script:app = $guest
+            $window = Wait-UiState 'mock guest' { Get-UiWindows | Select-Object -First 1 }
+            $handle = $window.Current.NativeWindowHandle
+            foreach ($button in 'CloseButton','PrimaryButton') {
+                Close-UiWindow $window
+                if ((Get-UiControl $window 'PrimaryButton').Current.Name -ne $strings.SelectSingleNode("/root/data[@name='GuestCloseButton']/value").InnerText -or
+                    (Get-UiControl $window 'CloseButton').Current.Name -ne $strings.SelectSingleNode("/root/data[@name='CancelButton']/value").InnerText -or
+                    (Find-UiControl $window 'SecondaryButton')) { throw 'Unexpected guest close actions' }
+                Invoke-UiButton $window $button
+                [void](Wait-UiState 'dialog dismissed' { !(Find-UiControl $window 'PrimaryButton') })
+                Start-Sleep -Milliseconds 400
+            }
+            [void](Wait-UiState 'hidden guest' { ![LauncherFixture]::IsWindowVisible($handle) })
+            if ([LauncherFixture]::IsIconic($handle)) { throw 'Guest minimized instead of hidden' }
+            $guest | Add-Member -NotePropertyName GuestWindow -NotePropertyValue $handle
+        }
+        Write-Result 'Both guest windows cancelled and then closed to background'
+        Start-UiFixture
+        $owner = $main.Current.NativeWindowHandle
+        Invoke-UiButton $main 'Primary'
+        [void](Wait-UiState 'restore A' { [LauncherFixture]::IsWindowVisible($guests[0].GuestWindow) })
+        Close-UiWindow $main
+        [void](Wait-UiState 'launcher in tray' { ![LauncherFixture]::IsWindowVisible($owner) })
+        # No Explorer on the private desktop. Deliver the shell callback to this fixture alone.
+        [void][LauncherFixture]::PostMessage($owner,0x802a,0x800080,0x1007b)
+        $filter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Studio B')
+        $item = Wait-UiState 'tray menu entry B' {
+            $menus = [Windows.Automation.AutomationElement]::RootElement.FindAll('Children',[Windows.Automation.Condition]::TrueCondition)
+            foreach ($menu in $menus) {
+                if ($menu.Current.ProcessId -eq $app.Id -and $menu.Current.ClassName -eq '#32768') {
+                    return $menu.FindFirst('Descendants',$filter)
+                }
+            }
+        }
+        # Native menu InvokePattern tries to inject global input. Address only
+        # the fixture's menu owner on its private desktop instead.
+        for ($n = 0; $n -lt 4 -and !$item.Current.HasKeyboardFocus; ++$n) {
+            [void][LauncherFixture]::PostMessage($owner,0x100,0x28,1) # Down
+            [void][LauncherFixture]::PostMessage($owner,0x101,0x28,1)
+            Start-Sleep -Milliseconds 200
+        }
+        if (!$item.Current.HasKeyboardFocus) { throw 'Cannot select B in tray menu' }
+        [void][LauncherFixture]::PostMessage($owner,0x100,0x0d,1) # Enter
+        [void][LauncherFixture]::PostMessage($owner,0x101,0x0d,1)
+        [void](Wait-UiState 'restore B from tray' { [LauncherFixture]::IsWindowVisible($guests[1].GuestWindow) })
+        [void][LauncherFixture]::PostMessage($owner,0x802a,0,0x10400)
+        [void](Wait-UiState 'restore launcher from tray' { [LauncherFixture]::IsWindowVisible($owner) })
+        Write-Result 'Launcher and tray restored original guest windows and launcher'
+        Close-UiWindow $main
+        [void](Wait-UiState 'launcher hidden again' { ![LauncherFixture]::IsWindowVisible($owner) })
+        foreach ($i in 0,1) {
+            if ($app.HasExited) { throw 'Launcher exited with live guests' }
+            [void]$events[$i].Set()
+            if (!$guests[$i].WaitForExit(8000) -or $guests[$i].ExitCode) { throw "Mock guest $i failed" }
+            Start-Sleep -Milliseconds 500
+        }
+        Confirm-UiExit
+        Write-Result 'Hidden launcher exited only after last guest stopped'
+    } finally {
+        foreach ($event in $events) { [void]$event.Set(); $event.Dispose() }
+        foreach ($guest in $guests) { if (!$guest.WaitForExit(5000)) { $guest.Kill() } }
+    }
 }
 function Start-UiFixture {
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
@@ -417,6 +538,7 @@ function Confirm-UiValidation($window, $button, $key) {
 try {
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
     $strings = [xml](Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot '../Strings/zh-Hans/Resources.resw'))
+    if ($Background) { Test-BackgroundSessions; return }
     Start-UiFixture
     $heading = Get-UiControl $main 'WelcomeTitle'
     $title = $strings.SelectSingleNode("/root/data[@name='WelcomeTitle.Text']/value").InnerText
@@ -730,6 +852,77 @@ try {
     if ($state.selected -ne $b.id -or $state.instances[0].name -ne 'Saved A {0}' -or
         $state.instances[1].name -ne 'Saved B') { throw 'Unexpected library after independent saves' }
     Write-Result 'Selection isolation and saving after closing the main window passed'
+    $logs = [IO.Directory]::CreateDirectory((Join-Path (Split-Path $b.data) 'Logs')).FullName
+    Write-Fixture (Join-Path $logs 'latest.json') @{
+        schema=1; boot=1; elapsedMs=5000; firstFrameMs=1000; width=1920; height=1080; scale=1; setup=1; exit=2
+    }
+    Start-UiFixture
+    [void](Get-UiControl $main 'Heading')
+    [void](Get-UiControl $main 'Diagnostics')
+    if ((Get-UiControl $main 'Status').Current.Name -ne $strings.SelectSingleNode("/root/data[@name='Off']/value").InnerText) {
+        throw 'Prior forced exit or setup progress changed the power status'
+    }
+    Write-Result 'Stopped instance shows Off after loading forced-exit diagnostics'
+    $latest = Join-Path $logs 'latest.json'
+    $original = [IO.File]::ReadAllText($latest)
+    $dismissLabel = $strings.SelectSingleNode("/root/data[@name='DismissDiagnostics']/value").InnerText
+    foreach ($button in 'CloseButton','PrimaryButton') {
+        Invoke-UiButton $main 'Diagnostics'
+        if ((Get-UiControl $main 'PrimaryButton').Current.Name -ne $dismissLabel) {
+            throw 'Incorrect dismiss button'
+        }
+        Invoke-UiButton $main $button
+        [void](Wait-UiState 'close diagnostics' { !(Find-UiControl $main 'PrimaryButton') })
+        Start-Sleep -Milliseconds 450
+    }
+    [void](Wait-UiState 'hide dismissed diagnostics' { !(Find-UiControl $main 'Diagnostics') })
+    Close-UiWindow $main
+    Confirm-UiExit
+    if ([IO.File]::ReadAllText($latest) -ne $original) { throw 'Dismissal modified session log' }
+    Start-UiFixture
+    [void](Get-UiControl $main 'Heading')
+    Start-Sleep -Milliseconds 800
+    if (Find-UiControl $main 'Diagnostics') { throw 'Dismissed diagnostic returned on restart' }
+    Close-UiWindow $main
+    Confirm-UiExit
+    $next = $original | ConvertFrom-Json
+    $next.boot = 2
+    Write-Fixture $latest $next
+    Start-UiFixture
+    [void](Get-UiControl $main 'Diagnostics')
+    Write-Result 'Dismissal survives restart and a new session restores diagnostics'
+    Invoke-InstanceMenu 'Saved A {0}' 'EditInstance'
+    $editor = Wait-UiState 'context editor for A' {
+        Get-UiWindows | Where-Object { ([string]$_.Current.Name).Contains('Saved A {0}') } | Select-Object -First 1
+    }
+    if ((Get-UiValue $editor 'Name').Current.Value -ne 'Saved A {0}' -or
+        (Get-UiControl $main 'Heading').Current.Name -ne 'Saved B') { throw 'Context edit changed target or selection' }
+    Invoke-UiButton $editor 'Cancel'
+    [void](Wait-UiState 'close context editor' { @(Get-UiWindows).Count -eq 1 })
+    # Exercise the folder command without opening Explorer on the user's desktop.
+    $dir = Split-Path $a.data
+    [IO.Directory]::Move($dir,"$dir.offline")
+    try {
+        Invoke-InstanceMenu 'Saved A {0}' 'OpenInstanceFolder'
+        [void](Get-UiControl $main 'Reload')
+    } finally { [IO.Directory]::Move("$dir.offline",$dir) }
+    Invoke-InstanceMenu 'Saved A {0}' 'DeleteInstance' 'CloseButton'
+    if (!(Test-Path -LiteralPath $a.data)) { throw 'Cancel deleted data' }
+    Invoke-InstanceMenu 'Saved A {0}' 'RemoveInstance' 'PrimaryButton'
+    [void](Wait-UiState 'unlist A' {
+        (Get-Content -Raw -Encoding UTF8 -LiteralPath $library | ConvertFrom-Json).instances.Count -eq 1
+    })
+    if (!(Test-Path -LiteralPath $a.data) -or (Get-UiControl $main 'Heading').Current.Name -ne 'Saved B') {
+        throw 'Removing A lost data or changed B selection'
+    }
+    Invoke-InstanceMenu 'Saved B' 'DeleteInstance' 'PrimaryButton'
+    [void](Get-UiControl $main 'NewInstance')
+    if ((Test-Path -LiteralPath (Split-Path $b.data)) -or !(Test-Path -LiteralPath $a.data)) {
+        throw 'Deletion did not isolate B'
+    }
+    Close-UiWindow $main
+    Confirm-UiExit
+    Write-Result 'Instance menu, cancellation, removal and permanent deletion passed'
 } catch {
     Write-Result "$_ $($_.ScriptStackTrace)"
     exit 1

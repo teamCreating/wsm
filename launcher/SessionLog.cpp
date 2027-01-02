@@ -51,6 +51,21 @@ SessionLog SessionLog::read(fs::path const& instance) noexcept try {
         uint32_t(number(L"setup")) & 3u, int(code)};
 } catch (...) { return {}; }
 
+bool SessionLog::dismissed(fs::path const& instance) const noexcept try {
+    if (!boot) return false;
+    auto path = instance / L"Logs" / L"dismissed";
+    auto attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return false;
+    uint64_t value{};
+    return (std::ifstream(path) >> value) && value == boot;
+} catch (...) { return false; }
+
+bool SessionLog::dismiss(fs::path const& instance) const noexcept try {
+    auto dir = instance / L"Logs";
+    return boot && directory(instance) && directory(dir) && saveFile(dir / L"dismissed", std::to_string(boot));
+} catch (...) { return false; }
+
 bool SessionLog::write(fs::path const& instance, bool rotate) const noexcept try {
     if (!directory(instance)) return false;
     auto dir = instance / L"Logs";

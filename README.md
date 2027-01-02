@@ -1,4 +1,10 @@
-# WSM · 适用于 macOS 的 Windows 子系统
+<p align="center">
+  <img src="launcher/Assets/WsmLogo.svg" width="160" height="160" alt="">
+</p>
+
+<h1 align="center">WSM</h1>
+
+<p align="center"><strong>适用于 macOS 的 Windows 子系统</strong></p>
 
 [![Windows x64 回归测试](https://github.com/teamCreating/wsm/actions/workflows/windows-ci.yml/badge.svg?branch=main)](https://github.com/teamCreating/wsm/actions/workflows/windows-ci.yml)
 

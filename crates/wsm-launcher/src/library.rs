@@ -367,6 +367,74 @@ impl Library {
         self.save(root)
     }
 
+    fn remove(
+        &mut self,
+        root: &Path,
+        id: &str,
+        delete: Option<(PathBuf, String)>,
+    ) -> Result<Value> {
+        let index = self
+            .instances
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or("not_found")?;
+        let instance = self.instances.remove(index);
+        if self.selected == id {
+            self.selected = self
+                .instances
+                .first()
+                .map(|i| i.id.clone())
+                .unwrap_or_default();
+        }
+        let Some((data, key)) = delete else {
+            // Unlisting must also work for a disconnected drive.
+            return self.save(root);
+        };
+        let dir = instance.dir()?;
+        if data != instance.data
+            || key != instance.data_key
+            || storage::directory(dir).as_deref() != Some(dir)
+            || root.starts_with(dir)
+            || instance.runtime.starts_with(dir)
+            || self
+                .instances
+                .iter()
+                .any(|i| i.data.starts_with(dir) || i.runtime.starts_with(dir))
+        {
+            return Err("instance_moved");
+        }
+        let pin = instance.pin_data()?;
+        instance.current()?;
+        let idle = instance.idle_volume()?;
+        // Detach the whole directory before committing the index. Never run
+        // recursive deletion at the original, launchable path.
+        let detached = dir.with_file_name(format!(".deleting-{id}"));
+        if detached.try_exists().map_err(|_| "delete_failed")? {
+            return Err("delete_failed");
+        }
+        drop(idle);
+        drop(pin);
+        fs::rename(dir, &detached).map_err(|_| "delete_failed")?;
+        let commit = || {
+            let mut moved = instance.clone();
+            moved.data = detached.join("Data");
+            if storage::directory(&detached).as_ref() != Some(&detached) {
+                return Err("instance_moved");
+            }
+            // Recheck after releasing the Windows handles needed for rename.
+            let _pin = moved.pin_data()?;
+            let _idle = moved.idle_volume()?;
+            self.save(root)
+        };
+        let mut result = commit().inspect_err(|_| {
+            let _ = fs::rename(&detached, dir);
+        })?;
+        if fs::remove_dir_all(&detached).is_err() {
+            result["cleanupPath"] = json!(detached);
+        }
+        Ok(result)
+    }
+
     fn create(
         &mut self,
         root: &Path,
@@ -546,6 +614,10 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
             } else {
                 firmware::register(root, &runtime)
             }
+        }
+        Request::RemoveInstance { id } => lib.remove(root, &id, None),
+        Request::DeleteInstance { id, data, data_key } => {
+            lib.remove(root, &id, Some((data, data_key)))
         }
         Request::ImportInstance { path } => {
             let dir = storage::directory(&path).ok_or("invalid_instance")?;
