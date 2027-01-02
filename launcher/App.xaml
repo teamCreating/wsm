@@ -21,6 +21,67 @@
                     <CheckBox x:Name="SkipConfirmation" x:Uid="SkipConfirmation"/>
                 </StackPanel>
             </DataTemplate>
+            <!-- Key legends adapted from Kenney Input Prompts (CC0), https://opengameart.org/content/input-prompts -->
+            <Style x:Key="GuestKeycap" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource ControlFillColorDefaultBrush}"/>
+                <Setter Property="BorderBrush" Value="{ThemeResource ControlStrongStrokeColorDefaultBrush}"/>
+                <Setter Property="BorderThickness" Value="1,1,1,3"/>
+                <Setter Property="CornerRadius" Value="6"/>
+                <Setter Property="MinHeight" Value="38"/>
+                <Setter Property="Padding" Value="8,4"/>
+            </Style>
+            <Style x:Key="MappingArrow" TargetType="FontIcon">
+                <Setter Property="Glyph" Value="&#xE72A;"/>
+                <Setter Property="FontSize" Value="16"/>
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+            </Style>
+            <DataTemplate x:Key="GuestKeyMapping">
+                <StackPanel HorizontalAlignment="Center" Spacing="16" Margin="0,8,0,0">
+                    <Grid ColumnDefinitions="72,56,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="14">
+                        <Border Style="{StaticResource GuestKeycap}">
+                            <BitmapIcon x:Uid="KeyAlt" x:Name="KeyAlt" UriSource="ms-appx:///Assets/Keys/Alt.png" Width="27" Height="13"/>
+                        </Border>
+                        <FontIcon Grid.Column="1" Style="{StaticResource MappingArrow}"/>
+                        <Border Grid.Column="2" Style="{StaticResource GuestKeycap}" MinWidth="116">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                                <BitmapIcon UriSource="ms-appx:///Assets/Keys/Option.png" Width="17" Height="14"/>
+                                <TextBlock x:Uid="KeyOption" x:Name="KeyOption"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Row="1" Style="{StaticResource GuestKeycap}">
+                            <BitmapIcon x:Uid="KeyCtrl" x:Name="KeyCtrl" UriSource="ms-appx:///Assets/Keys/Ctrl.png" Width="32" Height="12"/>
+                        </Border>
+                        <FontIcon Grid.Row="1" Grid.Column="1" Style="{StaticResource MappingArrow}"/>
+                        <Border Grid.Row="1" Grid.Column="2" Style="{StaticResource GuestKeycap}">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                                <BitmapIcon UriSource="ms-appx:///Assets/Keys/Control.png" Width="15" Height="10"/>
+                                <TextBlock x:Uid="KeyControl" x:Name="KeyControl"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Row="2" Style="{StaticResource GuestKeycap}">
+                            <BitmapIcon x:Uid="KeyWindows" x:Name="KeyWindows" UriSource="ms-appx:///Assets/Keys/Windows.png" Width="16" Height="16"/>
+                        </Border>
+                        <FontIcon Grid.Row="2" Grid.Column="1" Style="{StaticResource MappingArrow}"/>
+                        <Border Grid.Row="2" Grid.Column="2" Style="{StaticResource GuestKeycap}">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                                <BitmapIcon UriSource="ms-appx:///Assets/Keys/Command.png" Width="16" Height="16"/>
+                                <TextBlock x:Uid="KeyCommand" x:Name="KeyCommand"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                    <Rectangle Height="1" Fill="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+                    <Grid HorizontalAlignment="Center" ColumnDefinitions="72,Auto" RowDefinitions="Auto,Auto" RowSpacing="14" ColumnSpacing="20">
+                        <Border Style="{StaticResource GuestKeycap}">
+                            <BitmapIcon x:Uid="KeyF10" x:Name="KeyF10" UriSource="ms-appx:///Assets/Keys/F10.png" Width="28" Height="13"/>
+                        </Border>
+                        <TextBlock Grid.Column="1" x:Uid="KeyMenu" x:Name="KeyMenu" VerticalAlignment="Center"/>
+                        <Border Grid.Row="1" Style="{StaticResource GuestKeycap}">
+                            <BitmapIcon x:Uid="KeyF11" x:Name="KeyF11" UriSource="ms-appx:///Assets/Keys/F11.png" Width="23" Height="13"/>
+                        </Border>
+                        <TextBlock Grid.Row="1" Grid.Column="1" x:Uid="KeyFullscreen" x:Name="KeyFullscreen" VerticalAlignment="Center"/>
+                    </Grid>
+                </StackPanel>
+            </DataTemplate>
             <DataTemplate x:Key="WindowChrome">
                 <Grid RowDefinitions="Auto,*">
                     <TitleBar x:Name="Caption">
@@ -333,7 +394,7 @@
                 </ListViewItem>
             </DataTemplate>
             <DataTemplate x:Key="Details">
-                <NavigationView x:Name="DetailNav" PaneDisplayMode="Auto" OpenPaneLength="200" CompactPaneLength="48"
+                <NavigationView x:Name="DetailNav" PaneDisplayMode="Left" IsPaneOpen="True" OpenPaneLength="200" CompactPaneLength="48"
                     ExpandedModeThresholdWidth="690" CompactModeThresholdWidth="460" IsBackButtonVisible="Collapsed"
                     IsSettingsVisible="False" IsPaneToggleButtonVisible="False" IsTitleBarAutoPaddingEnabled="False">
                     <NavigationView.MenuItems>
@@ -347,8 +408,8 @@
                         <NavigationViewItem x:Name="DataTab" x:Uid="DataTab" Icon="Folder"/>
                     </NavigationView.MenuItems>
                     <Grid RowDefinitions="*,Auto">
-                        <ScrollViewer x:Name="GeneralPage">
-                            <StackPanel Padding="28,24" Spacing="20" MaxWidth="760">
+                        <ScrollViewer x:Name="GeneralPage" MaxWidth="760">
+                            <StackPanel Padding="28,24" Spacing="20">
                                 <TextBlock x:Uid="General" Style="{ThemeResource TitleTextBlockStyle}"/>
                                 <TextBox x:Name="Name" x:Uid="Name" MaxLength="128"/>
                                 <Border Style="{StaticResource InfoCard}">
@@ -359,8 +420,8 @@
                                 </Border>
                             </StackPanel>
                         </ScrollViewer>
-                        <ScrollViewer x:Name="DisplayPage" Visibility="Collapsed">
-                            <StackPanel Padding="28,24" Spacing="18" MaxWidth="760">
+                        <ScrollViewer x:Name="DisplayPage" MaxWidth="760" Visibility="Collapsed">
+                            <StackPanel Padding="28,24" Spacing="18">
                                 <TextBlock x:Uid="Display" Style="{ThemeResource TitleTextBlockStyle}"/>
                                 <ComboBox x:Name="Policy" x:Uid="PolicyBox" HorizontalAlignment="Stretch">
                                     <ComboBoxItem x:Uid="Follow"/>
@@ -380,29 +441,43 @@
                                 </Grid>
                             </StackPanel>
                         </ScrollViewer>
-                        <ScrollViewer x:Name="InputPage" Visibility="Collapsed">
-                            <StackPanel Padding="28,24" Spacing="18" MaxWidth="760">
+                        <ScrollViewer x:Name="InputPage" MaxWidth="760" Visibility="Collapsed">
+                            <StackPanel Padding="28,24" Spacing="18">
                                 <TextBlock x:Uid="Input" Style="{ThemeResource TitleTextBlockStyle}"/>
                                 <Border Style="{StaticResource InfoCard}">
-                                    <StackPanel Spacing="6">
-                                        <CheckBox x:Name="ExclusiveKeyboard" x:Uid="ExclusiveKeyboard"/>
-                                        <TextBlock x:Uid="ExclusiveKeyboardHint" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
-                                    </StackPanel>
+                                    <CheckBox x:Name="ExclusiveKeyboard" x:Uid="ExclusiveKeyboard"/>
                                 </Border>
-                                <TextBlock x:Uid="KeyboardShortcuts" TextWrapping="Wrap"/>
                             </StackPanel>
                         </ScrollViewer>
-                        <ScrollViewer x:Name="DataPage" Visibility="Collapsed">
-                            <StackPanel Padding="28,24" Spacing="18" MaxWidth="760">
+                        <ScrollViewer x:Name="DataPage" MaxWidth="760" Visibility="Collapsed">
+                            <StackPanel Padding="28,24" Spacing="18">
                                 <TextBlock x:Uid="Locations" Style="{ThemeResource TitleTextBlockStyle}"/>
-                                <Border Style="{StaticResource InfoCard}">
-                                    <StackPanel Spacing="8">
-                                        <TextBlock x:Uid="RuntimePath" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                                        <TextBlock x:Name="Runtime" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
-                                        <Rectangle Height="1" Margin="0,6" Fill="{ThemeResource DividerStrokeColorDefaultBrush}"/>
-                                        <TextBlock x:Uid="DataPath" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
-                                        <TextBlock x:Name="Data" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
-                                        <TextBlock x:Name="Usage" Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
+                                <Border Style="{StaticResource InfoCard}" Padding="0">
+                                    <StackPanel>
+                                        <StackPanel x:Name="RuntimeCard" Background="Transparent" Padding="16,16,16,14" Spacing="8">
+                                            <TextBlock x:Uid="RuntimePath" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+                                            <TextBlock x:Name="Runtime" IsTabStop="True" UseSystemFocusVisuals="True"
+                                                       IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <Rectangle Height="1" Margin="16,0" Fill="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+                                        <Grid x:Name="DataCard" Background="Transparent" Padding="16,14,16,16"
+                                              ColumnDefinitions="*,Auto" ColumnSpacing="16" RowDefinitions="Auto,Auto">
+                                            <StackPanel VerticalAlignment="Center" Spacing="8">
+                                                <TextBlock x:Uid="DataPath" Style="{ThemeResource BodyStrongTextBlockStyle}"/>
+                                                <TextBlock x:Name="Data" IsTabStop="True" UseSystemFocusVisuals="True"
+                                                           IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" x:Name="UsagePanel" VerticalAlignment="Center" Visibility="Collapsed" Spacing="4">
+                                                <TextBlock x:Uid="DataUsage" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                <TextBlock x:Name="Usage" HorizontalAlignment="Right" IsTextSelectionEnabled="True"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                                                    <Run x:Name="UsageValue" FontSize="{ThemeResource TitleTextBlockFontSize}"
+                                                         Foreground="{ThemeResource TextFillColorPrimaryBrush}"/><Run x:Uid="UsageUnit"/>
+                                                </TextBlock>
+                                            </StackPanel>
+                                            <TextBlock x:Name="UsageStatus" x:Uid="UsagePending" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap"/>
+                                        </Grid>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

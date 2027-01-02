@@ -1,5 +1,7 @@
 #include "Details.h"
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Documents.h>
 #include <filesystem>
 #include <format>
 #include <cmath>
@@ -47,13 +49,39 @@ struct Editor : std::enable_shared_from_this<Editor> {
         section = next;
     }
 
+    void folderMenu(hstring const& name, hstring const& path) {
+        MenuFlyout menu;
+        MenuFlyoutItem open;
+        Automation::AutomationProperties::SetAutomationId(open, L"Open" + name + L"Folder");
+        open.Text(tr(L"OpenFolder"));
+        open.Icon(SymbolIcon(Symbol::Folder));
+        open.Click([weak = weak_from_this(), path](auto&&, auto&&) {
+            if (auto e = weak.lock(); e && !e->done) e->openLocation(path);
+        });
+        menu.Items().Append(open);
+        find<FrameworkElement>(root, name + L"Card").ContextFlyout(menu);
+        // Selectable text has its own context menu, so share the card's menu with it.
+        auto field = find<TextBlock>(root, name);
+        field.Text(path);
+        field.ContextFlyout(menu);
+    }
+
+    fire_and_forget openLocation(hstring path) {
+        auto keep = shared_from_this();
+        if (validation.Message() == error(L"open_folder")) validation.IsOpen(false);
+        if (!(co_await openFolder(path)) && !done) invalid(L"open_folder");
+    }
+
     void show(Window const& launcher, JsonObject const& instance) {
         base = instance;
         name.Text(base.GetNamedString(L"name"));
         auto version = base.GetNamedString(L"version");
         find<TextBlock>(root, L"Build").Text(format(L"CurrentVersion", {version, base.GetNamedString(L"build")}));
-        find<TextBlock>(root, L"Runtime").Text(base.GetNamedString(L"runtime"));
-        find<TextBlock>(root, L"Data").Text(base.GetNamedString(L"data"));
+        folderMenu(L"Runtime", base.GetNamedString(L"runtime"));
+        folderMenu(L"Data", base.GetNamedString(L"data"));
+        auto dataMenu = find<Grid>(root, L"DataCard").ContextFlyout();
+        find<TextBlock>(root, L"Usage").ContextFlyout(dataMenu);
+        find<TextBlock>(root, L"UsageStatus").ContextFlyout(dataMenu);
         auto dimensions = find<Grid>(root, L"Dimensions");
         policy.SelectionChanged([dimensions](auto const& sender, auto&&) {
             dimensions.Visibility(sender.template as<ComboBox>().SelectedIndex() ? Visibility::Visible : Visibility::Collapsed);
@@ -65,7 +93,14 @@ struct Editor : std::enable_shared_from_this<Editor> {
         scale.SelectedIndex(s == L"2" ? 2 : s == L"1" ? 1 : 0);
         fit.SelectedIndex(base.GetNamedString(L"view") == L"pixels");
         exclusiveKeyboard.IsChecked(base.GetNamedBoolean(L"exclusiveKeyboard", true));
+        centerWindow(window, launcher, 810, 600);
+        // Start expanded so Auto doesn't animate from a zero-width layout on first show.
+        nav.Loaded([](auto const& sender, auto&&) {
+            sender.template as<NavigationView>().PaneDisplayMode(NavigationViewPaneDisplayMode::Auto);
+        });
         auto caption = windowFrame(window, root, format(L"EditTitle", {name.Text()}));
+        // Initialize the check glyph while the input page is still collapsed.
+        exclusiveKeyboard.ApplyTemplate();
         auto self = shared_from_this();
         auto weak = weak_from_this();
         caption.IsPaneToggleButtonVisible(true);
@@ -91,7 +126,6 @@ struct Editor : std::enable_shared_from_this<Editor> {
             self->root = nullptr;
             self->window = nullptr;
         });
-        centerWindow(window, launcher, 810, 600);
         activate(window);
         usage();
     }
@@ -195,8 +229,6 @@ struct Editor : std::enable_shared_from_this<Editor> {
 
     fire_and_forget usage() {
         auto keep = shared_from_this();
-        auto field = find<TextBlock>(root,L"Usage");
-        field.Text(tr(L"UsagePending"));
         auto dir = fs::path{base.GetNamedString(L"data").c_str()};
         apartment_context ui;
         co_await resume_background();
@@ -213,7 +245,14 @@ struct Editor : std::enable_shared_from_this<Editor> {
         }
         co_await ui;
         if (done) co_return;
-        field.Text(ec ? error(L"data_unavailable") : format(L"DataUsage", {gibibytes(bytes)}));
+        auto status = find<TextBlock>(root, L"UsageStatus");
+        if (ec) {
+            status.Text(error(L"data_unavailable"));
+            co_return;
+        }
+        find<Documents::Run>(root, L"UsageValue").Text(gibibytes(bytes));
+        status.Visibility(Visibility::Collapsed);
+        find<StackPanel>(root, L"UsagePanel").Visibility(Visibility::Visible);
     }
 };
 

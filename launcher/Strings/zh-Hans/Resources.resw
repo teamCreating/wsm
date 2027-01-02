@@ -4,7 +4,7 @@
   <resheader name="version"><value>2.0</value></resheader>
   <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms</value></resheader>
   <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms</value></resheader>
-  <data name="AppName" xml:space="preserve"><value>WSM 启动器</value></data>
+  <data name="AppName" xml:space="preserve"><value>WSM</value></data>
   <data name="TrayExit" xml:space="preserve"><value>退出</value></data>
   <data name="WelcomeTitle.Text" xml:space="preserve"><value>Windows Subsystem for macOS</value></data>
   <data name="HomeNav.Content" xml:space="preserve"><value>首页</value></data>
@@ -83,8 +83,6 @@
   <data name="InputTab.Content" xml:space="preserve"><value>输入</value></data>
   <data name="Input.Text" xml:space="preserve"><value>输入</value></data>
   <data name="ExclusiveKeyboard.Content" xml:space="preserve"><value>独占键盘</value></data>
-  <data name="ExclusiveKeyboardHint.Text" xml:space="preserve"><value>输入定向到实例时，Windows 键用作 Command 键。将鼠标移出画面、按 Ctrl+Alt 或切换到其他窗口可释放键盘。</value></data>
-  <data name="KeyboardShortcuts.Text" xml:space="preserve"><value>Alt 对应 Option，Ctrl 对应 Control。&#10;按 F10 显示菜单，按 F11 切换全屏。</value></data>
   <data name="DataTab.Content" xml:space="preserve"><value>数据</value></data>
   <data name="PolicyBox.Header" xml:space="preserve"><value>显示模式</value></data>
   <data name="Follow.Content" xml:space="preserve"><value>跟随窗口</value></data>
@@ -125,7 +123,9 @@
   <data name="Discard" xml:space="preserve"><value>放弃更改</value></data>
   <data name="CancelButton" xml:space="preserve"><value>取消</value></data>
   <data name="OpenInstanceFolder" xml:space="preserve"><value>打开实例所在目录</value></data>
+  <data name="OpenFolder" xml:space="preserve"><value>在文件资源管理器中打开</value></data>
   <data name="Error_open_instance_folder" xml:space="preserve"><value>无法打开实例所在目录，请检查目录是否存在及访问权限。</value></data>
+  <data name="Error_open_folder" xml:space="preserve"><value>无法打开目录，请检查目录是否存在及访问权限。</value></data>
   <data name="DeleteButton" xml:space="preserve"><value>删除</value></data>
   <data name="RemoveButton" xml:space="preserve"><value>移除</value></data>
   <data name="RemoveInstance" xml:space="preserve"><value>从列表中移除</value></data>
@@ -135,8 +135,9 @@
   <data name="CleanupFailed" xml:space="preserve"><value>实例已从列表中移除，但部分文件未能删除。请检查目录 {0}</value></data>
   <data name="Error_instance_open" xml:space="preserve"><value>请先停止该实例并关闭它的编辑窗口。</value></data>
   <data name="Error_delete_failed" xml:space="preserve"><value>无法删除实例，请检查目录权限及文件占用情况。</value></data>
-  <data name="DataUsage" xml:space="preserve"><value>数据占用 {0} GiB</value></data>
-  <data name="UsagePending" xml:space="preserve"><value>正在统计数据占用</value></data>
+  <data name="DataUsage.Text" xml:space="preserve"><value>数据占用</value></data>
+  <data name="UsageUnit.Text" xml:space="preserve"><value>&#160;GiB</value></data>
+  <data name="UsagePending.Text" xml:space="preserve"><value>正在统计数据占用</value></data>
   <data name="StopDuringInstall" xml:space="preserve"><value>正在处理固件，请等待任务完成后再关闭此窗口。</value></data>
   <data name="Stage_probe" xml:space="preserve"><value>正在检查运行环境</value></data>
   <data name="Stage_download" xml:space="preserve"><value>正在下载系统</value></data>
@@ -202,21 +203,37 @@
   <data name="GuestCloseButton" xml:space="preserve"><value>关闭</value></data>
   <data name="GuestBackground" xml:space="preserve"><value>关闭窗口后，实例将在后台继续运行。可从启动器或系统托盘重新打开窗口。</value></data>
   <data name="GuestClose" xml:space="preserve"><value>关闭“{0}”的窗口？</value></data>
+  <data name="GuestResetTitle" xml:space="preserve"><value>重置实例“{0}”？</value></data>
+  <data name="GuestEndTitle" xml:space="preserve"><value>结束实例“{0}”？</value></data>
   <data name="GuestResetWarning" xml:space="preserve"><value>未保存的更改将丢失。</value></data>
   <data name="GuestEndWarning" xml:space="preserve"><value>结束会立即停止此实例，未保存的更改将丢失。</value></data>
   <data name="GuestFull" xml:space="preserve"><value>全屏</value></data>
   <data name="GuestMapping" xml:space="preserve"><value>查看按键映射</value></data>
-  <data name="GuestMappingText" xml:space="preserve"><value>Alt 对应 Option，Ctrl 对应 Control。&#10;在“实例详情”的“输入”中启用“独占键盘”后，Windows 键用作 Command 键。&#10;按 Ctrl+Alt 切换输入去向，按 F10 显示菜单，按 F11 切换全屏。</value></data>
-  <data name="GuestKeyboardUnavailable" xml:space="preserve"><value>暂时无法独占键盘。请单击客户机画面重试，或在“实例详情”的“输入”中关闭“独占键盘”。</value></data>
+  <data name="GuestMappingTitle" xml:space="preserve"><value>按键映射</value></data>
+  <data name="KeyAlt.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Alt</value></data>
+  <data name="KeyCtrl.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Ctrl</value></data>
+  <data name="KeyWindows.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>Windows</value></data>
+  <data name="KeyOption.Text" xml:space="preserve"><value>Option</value></data>
+  <data name="KeyControl.Text" xml:space="preserve"><value>Control</value></data>
+  <data name="KeyCommand.Text" xml:space="preserve"><value>Command</value></data>
+  <data name="KeyF10.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>F10</value></data>
+  <data name="KeyF11.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>F11</value></data>
+  <data name="KeyMenu.Text" xml:space="preserve"><value>菜单</value></data>
+  <data name="KeyFullscreen.Text" xml:space="preserve"><value>全屏</value></data>
+  <data name="GuestKeyboardUnavailable" xml:space="preserve"><value>暂时无法独占键盘</value></data>
+  <data name="GuestKeyboardUnavailableText" xml:space="preserve"><value>请单击客户机画面重试，或在“实例详情”的“输入”中关闭“独占键盘”。</value></data>
   <data name="GuestDirectToInstance" xml:space="preserve"><value>要将输入定向到该实例，请将鼠标移入其中或按 Ctrl+Alt。</value></data>
   <data name="GuestDirectToHost" xml:space="preserve"><value>要将输入定向到宿主机，请将鼠标移出视图或按 Ctrl+Alt。</value></data>
   <data name="GuestInstructions" xml:space="preserve"><value>操作说明</value></data>
-  <data name="GuestInstructionsText" xml:space="preserve"><value>将鼠标移入画面即可操作 macOS，移出画面即可操作宿主机。也可按 Ctrl+Alt 切换输入去向。&#10;按 F10 打开菜单，按 F11 切换全屏。&#10;启动分辨率和 HiDPI 可在“实例详情”的“显示”中设置。&#10;正常关机请使用 macOS 的苹果菜单。</value></data>
-  <data name="GuestRestartNeeded" xml:space="preserve"><value>此显示设置将在下次启动时生效。</value></data>
+  <data name="GuestInstructionsText" xml:space="preserve"><value>启动分辨率和 HiDPI 可在“实例详情”的“显示”中设置。&#10;正常关机请使用 macOS 的苹果菜单。</value></data>
+  <data name="GuestSettingsError" xml:space="preserve"><value>无法更新实例设置</value></data>
+  <data name="GuestDisplayChanged" xml:space="preserve"><value>显示设置已更改</value></data>
+  <data name="GuestRestartNeeded" xml:space="preserve"><value>新设置将在下次启动实例时生效。</value></data>
   <data name="GuestAbout" xml:space="preserve"><value>关于 WSM</value></data>
   <data name="GuestAboutText" xml:space="preserve"><value>WSM 0.1.0&#10;适用于 Windows x64 的 macOS 用户空间运行环境。</value></data>
   <data name="GuestOK" xml:space="preserve"><value>确定</value></data>
-  <data name="GuestLaunchFailed" xml:space="preserve"><value>无法打开启动器。请确认程序文件完整。</value></data>
+  <data name="GuestLaunchFailed" xml:space="preserve"><value>无法打开启动器</value></data>
+  <data name="GuestLaunchFailedText" xml:space="preserve"><value>请确认程序文件完整。</value></data>
   <data name="GuestPanel" xml:space="preserve"><value>客户机画面</value></data>
 
 </root>

@@ -4,6 +4,8 @@
 #include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <algorithm>
 
@@ -43,6 +45,15 @@ void activate(Window const& window) {
     if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
     window.Activate();
     SetForegroundWindow(h);
+}
+
+Windows::Foundation::IAsyncOperation<bool> openFolder(hstring path) {
+    try {
+        auto folder = co_await Windows::Storage::StorageFolder::GetFolderFromPathAsync(path);
+        co_return co_await Windows::System::Launcher::LaunchFolderAsync(folder);
+    } catch (hresult_error const&) {
+        co_return false;
+    }
 }
 
 // Use the launcher only as a placement reference. The new window must remain

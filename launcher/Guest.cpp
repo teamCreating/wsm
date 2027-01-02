@@ -254,7 +254,7 @@ struct GuestWindow {
             catch (...) {
                 if (!host || !run.valid()) return finish(3);
                 // An optional preview or settings failure cannot terminate a live desktop.
-                if (!dialogOpen) message(error(L"store_unavailable"));
+                if (!dialogOpen) message(tr(L"GuestSettingsError"), error(L"store_unavailable"));
             }
         });
         timer.Start();
@@ -316,14 +316,14 @@ struct GuestWindow {
             if (!prefs) return finish(3);
             viewPending = false;
             applyView(prefs.GetNamedString(L"view") == L"pixels");
-            message(error(L"store_unavailable"));
+            message(tr(L"GuestSettingsError"), error(L"store_unavailable"));
             return;
         }
         if (!data.GetNamedBoolean(L"ok")) {
             if (!prefs) return finish(3);
             viewPending = false;
             applyView(prefs.GetNamedString(L"view") == L"pixels");
-            message(error(data.GetNamedString(L"error")));
+            message(tr(L"GuestSettingsError"), error(data.GetNamedString(L"error")));
             return;
         }
         for (auto const& entry : data.GetNamedArray(L"instances")) {
@@ -341,7 +341,7 @@ struct GuestWindow {
             title(item.GetNamedString(L"name"));
             if (viewPending) changeView(pixels);
             else applyView(item.GetNamedString(L"view") == L"pixels");
-            if (changed && host) message(tr(L"GuestRestartNeeded"));
+            if (changed && host) message(tr(L"GuestDisplayChanged"), tr(L"GuestRestartNeeded"));
             return;
         }
         if (!host) return finish(3);
@@ -665,7 +665,7 @@ struct GuestWindow {
         focusGuest();
         if (panel.FocusState() == FocusState::Unfocused) return;
         if (exclusiveKeyboard && !keyboard.acquire(handle)) {
-            if (explicitRequest) message(tr(L"GuestKeyboardUnavailable"));
+            if (explicitRequest) message(tr(L"GuestKeyboardUnavailable"), tr(L"GuestKeyboardUnavailableText"));
             return;
         }
         directed = true;
@@ -859,7 +859,7 @@ struct GuestWindow {
 
     void launch(bool edit) {
         release();
-        if (!wsm::openLauncher(edit)) message(tr(L"GuestLaunchFailed"));
+        if (!wsm::openLauncher(edit)) message(tr(L"GuestLaunchFailed"), tr(L"GuestLaunchFailedText"));
     }
 
     void buildMenu() {
@@ -898,18 +898,19 @@ struct GuestWindow {
         fullItem.KeyboardAcceleratorTextOverride(tr(L"GuestF11"));
 
         auto input = group(L"GuestInput");
-        action(input, L"GuestMapping", [this] { message(tr(L"GuestMappingText")); });
+        action(input, L"GuestMapping", [this] { message(tr(L"GuestMappingTitle"), view(L"GuestKeyMapping")); });
 
         auto help = group(L"GuestHelp");
-        action(help, L"GuestInstructions", [this] { message(tr(L"GuestInstructionsText")); });
-        action(help, L"GuestAbout", [this] { message(tr(L"GuestAboutText")); });
+        action(help, L"GuestInstructions", [this] { message(tr(L"GuestInstructions"), tr(L"GuestInstructionsText")); });
+        action(help, L"GuestAbout", [this] { message(tr(L"GuestAbout"), tr(L"GuestAboutText")); });
     }
 
-    ContentDialog dialog(winrt::Windows::Foundation::IInspectable const& content, hstring const& action = {}) {
+    ContentDialog dialog(hstring const& heading, winrt::Windows::Foundation::IInspectable const& content,
+                         hstring const& action = {}) {
         release();
         ContentDialog box;
         box.XamlRoot(root.XamlRoot());
-        box.Title(box_value(window.Title()));
+        box.Title(box_value(heading));
         box.Content(content);
         box.PrimaryButtonText(action.empty() ? tr(L"GuestOK") : action);
         if (!action.empty()) box.CloseButtonText(tr(L"CancelButton"));
@@ -918,17 +919,17 @@ struct GuestWindow {
         return box;
     }
 
-    fire_and_forget message(hstring text) {
+    fire_and_forget message(hstring heading, auto content) {
         if (dialogOpen) co_return;
-        auto box = dialog(box_value(text));
+        auto box = dialog(heading, box_value(content));
         try { co_await box.ShowAsync(); } catch (...) {}
         dialogOpen = false;
     }
 
     fire_and_forget confirmClose() {
         if (dialogOpen || stopping) co_return;
-        auto box = dialog(box_value(tr(L"GuestBackground")),tr(L"GuestCloseButton"));
-        box.Title(box_value(ui::format(L"GuestClose", {window.Title()})));
+        auto box = dialog(ui::format(L"GuestClose", {window.Title()}),
+                          box_value(tr(L"GuestBackground")), tr(L"GuestCloseButton"));
         ContentDialogResult response{};
         try { response = co_await box.ShowAsync(); } catch (...) {}
         dialogOpen = false;
@@ -955,7 +956,9 @@ struct GuestWindow {
             auto prompt = view(L"GuestStopPrompt");
             find<TextBlock>(prompt,L"Warning").Text(tr(reset ? L"GuestResetWarning" : L"GuestEndWarning"));
             auto skip = find<CheckBox>(prompt,L"SkipConfirmation");
-            auto box = dialog(prompt,tr(reset ? L"GuestReset" : L"GuestEnd"));
+            auto heading = reset ? ui::format(L"GuestResetTitle", {window.Title()})
+                                 : ui::format(L"GuestEndTitle", {window.Title()});
+            auto box = dialog(heading, prompt, tr(reset ? L"GuestReset" : L"GuestEnd"));
             ContentDialogResult response{};
             try { response = co_await box.ShowAsync(); } catch (...) {}
             if (response != ContentDialogResult::Primary || finished) {

@@ -65,7 +65,7 @@
     <ResourceCompile Include="App.rc" />
     <ClInclude Include="resource.h" />
     <Image Include="Assets\WsmLogo.ico" />
-    <Content Include="Assets\WsmLogo.svg">
+    <Content Include="Assets\WsmLogo.svg;Assets\Keys\*.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <None Include="packages.config" />

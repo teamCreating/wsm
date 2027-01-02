@@ -412,14 +412,51 @@ function Confirm-UiChild($window) {
     }
     [void](Wait-UiState 'child keyboard focus' { [LauncherFixture]::Focused($window.Current.NativeWindowHandle) })
 }
-function Invoke-GuestAction($window, $action, $button) {
-    $menu = Get-UiControl $window 'GuestInstance'
+function Invoke-GuestMenuItem($window, $group, $action) {
+    $menu = Get-UiControl $window $group
     $menu.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     $item = Wait-UiState $action { Find-UiPopupItem $action }
     $label = $strings.SelectSingleNode("/root/data[@name='$action']/value").InnerText
     if (!$item.Current.IsEnabled -or $item.Current.Name -ne $label) { throw "Unexpected action $action" }
     $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    return $label
+}
+function Confirm-GuestDialogTitle($window, $key) {
+    $expected = $strings.SelectSingleNode("/root/data[@name='$key']/value").InnerText -f $window.Current.Name
+    $content = Get-UiControl $window 'ContentScrollViewer'
+    $heading = [Windows.Automation.TreeWalker]::ControlViewWalker.GetFirstChild($content)
+    if (!$expected -or $heading.Current.Name -ne $expected) {
+        throw "Expected dialog title '$expected', got '$($heading.Current.Name)'"
+    }
+}
+function Test-GuestMessage($window, $group, $action, $title = $action) {
+    [void](Invoke-GuestMenuItem $window $group $action)
+    Confirm-GuestDialogTitle $window $title
+    if ($action -eq 'GuestMapping') {
+        $previousBottom = [double]::NegativeInfinity
+        foreach ($row in @('KeyAlt','KeyOption'), @('KeyCtrl','KeyControl'), @('KeyWindows','KeyCommand'),
+                         @('KeyF10','KeyMenu'), @('KeyF11','KeyFullscreen')) {
+            $key = (Get-UiControl $window $row[0]).Current
+            $target = (Get-UiControl $window $row[1]).Current
+            $a = $key.BoundingRectangle
+            $b = $target.BoundingRectangle
+            if (!$key.Name -or !$target.Name -or $a.IsEmpty -or $b.IsEmpty -or
+                $a.Right -ge $b.Left -or $a.Bottom -le $b.Top -or $b.Bottom -le $a.Top -or
+                [Math]::Min($a.Top,$b.Top) -le $previousBottom) {
+                throw "Missing key label or misaligned mapping for $($row[0])"
+            }
+            $previousBottom = [Math]::Max($a.Bottom,$b.Bottom)
+        }
+    }
+    Invoke-UiButton $window 'PrimaryButton'
+    [void](Wait-UiState 'dismiss guest message' { !(Find-UiControl $window 'PrimaryButton') })
+    # The button disappears before ShowAsync resumes and releases the dialog guard.
+    Start-Sleep -Milliseconds 400
+}
+function Invoke-GuestAction($window, $action, $button) {
+    $label = Invoke-GuestMenuItem $window 'GuestInstance' $action
     if (!$button) { return }
+    Confirm-GuestDialogTitle $window "${action}Title"
     $skip = Get-UiControl $window 'SkipConfirmation'
     $toggle = $skip.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
     if ($toggle.Current.ToggleState -ne 'Off' -or
@@ -602,6 +639,10 @@ function Test-BackgroundSessions {
                 $log = Join-Path (Split-Path $instance.data) 'Logs/latest.json'
                 [void](Wait-UiState 'first guest frame' { Test-Path -LiteralPath $log })
                 Test-GuestDisplay $window
+                Test-GuestMessage $window 'GuestHelp' 'GuestAbout'
+                Test-GuestMessage $window 'GuestHelp' 'GuestInstructions'
+                Test-GuestMessage $window 'GuestInput' 'GuestMapping' 'GuestMappingTitle'
+                Write-Result 'Guest dialog titles and five key mapping rows passed'
             }
         }
         foreach ($guest in $guests) {
@@ -610,6 +651,7 @@ function Test-BackgroundSessions {
             $handle = $window.Current.NativeWindowHandle
             foreach ($button in 'CloseButton','PrimaryButton') {
                 Close-UiWindow $window
+                Confirm-GuestDialogTitle $window 'GuestClose'
                 if ((Get-UiControl $window 'PrimaryButton').Current.Name -ne $strings.SelectSingleNode("/root/data[@name='GuestCloseButton']/value").InnerText -or
                     (Get-UiControl $window 'CloseButton').Current.Name -ne $strings.SelectSingleNode("/root/data[@name='CancelButton']/value").InnerText -or
                     (Find-UiControl $window 'SecondaryButton')) { throw 'Unexpected guest close actions' }
@@ -706,6 +748,25 @@ function Confirm-UiCornerResize {
 function Open-UiEditor($name) {
     Invoke-UiButton $main 'Edit'
     Wait-UiState "editor $name" { Get-UiWindows | Where-Object { ([string]$_.Current.Name).Contains($name) } | Select-Object -First 1 }
+}
+function Confirm-UiEditorWidth($editor) {
+    $handle = $editor.Current.NativeWindowHandle
+    $original = $editor.Current.BoundingRectangle
+    $scale = [LauncherFixture]::GetDpiForWindow($handle) / 96.0
+    $name = Get-UiControl $editor 'Name'
+    # Cross the 760-DIP content limit with the 200-DIP navigation pane expanded.
+    foreach ($width in 950,986,1100) {
+        [LauncherFixture]::Resize($handle, ($width * $scale), $original.Height)
+        [void](Wait-UiState "centered detail content at $width" {
+            $window = $editor.Current.BoundingRectangle
+            $box = $name.Current.BoundingRectangle
+            $left = $box.Left - $window.Left - 200 * $scale
+            $right = $window.Right - $box.Right
+            [Math]::Abs($window.Width - $width * $scale) -le 1 -and
+                $right -ge 28 * $scale -and [Math]::Abs($left - $right) -le 4 * $scale
+        })
+    }
+    [LauncherFixture]::Resize($handle, $original.Width, $original.Height)
 }
 function Select-UiSection($window, $tab, $field) {
     Select-UiPage (Get-UiControl $window $tab)
@@ -1075,6 +1136,7 @@ try {
     [LauncherFixture]::Move($main.Current.NativeWindowHandle, 87, 65)
     $editor = Open-UiEditor $a.name
     Confirm-UiChild $editor
+    Confirm-UiEditorWidth $editor
     (Get-UiValue $editor 'Name').SetValue('Discarded')
     Select-UiSection $editor 'DisplayTab' 'Policy'
     Select-UiSection $editor 'InputTab' 'ExclusiveKeyboard'

@@ -17,6 +17,7 @@ hstring format(hstring const& key, std::initializer_list<hstring> args);
 HWND hwnd(Window const& window);
 HICON appIcon(int size);
 void activate(Window const& window);
+Windows::Foundation::IAsyncOperation<bool> openFolder(hstring path);
 void centerWindow(Window const& window, Window const& launcher, int width, int height);
 void animateNavigation(UIElement const& content, float fromX, float fromY);
 FrameworkElement view(hstring const& key);

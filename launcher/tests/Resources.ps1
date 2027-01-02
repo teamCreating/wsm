@@ -29,9 +29,10 @@ function Assert-ResourceReference([string]$Key, [int]$Count = 0) {
 }
 
 $properties = @{
-    TextBlock='Text'; InfoBar='Message'; TextBox='Header'; NumberBox='Header'; ComboBox='Header'
+    TextBlock='Text'; Run='Text'; InfoBar='Message'; TextBox='Header'; NumberBox='Header'; ComboBox='Header'
     NavigationViewItem='Content'; Button='Content'; CheckBox='Content'; ComboBoxItem='Content'
     RadioButtons='Header'; RadioButton='Content'; MenuFlyoutItem='Text'
+    BitmapIcon='[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name'
 }
 $visible = 'Text|Content|Message|Header|Title|PlaceholderText|ToolTip|AutomationProperties\.Name|HelpText|Label|(?:Primary|Secondary|Close)ButtonText|KeyboardAcceleratorTextOverride'
 foreach ($file in Get-ChildItem -LiteralPath $launcher -Filter '*.xaml') {

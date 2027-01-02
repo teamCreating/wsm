@@ -7,7 +7,6 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
-#include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
@@ -517,11 +516,7 @@ struct Launcher {
     fire_and_forget openInstanceFolder(hstring id) {
         if (!records.contains(id) || removing.contains(id)) co_return;
         auto dir = instanceDirectory(records.at(id).GetNamedString(L"data"));
-        try {
-            auto folder = co_await Windows::Storage::StorageFolder::GetFolderFromPathAsync(dir);
-            if (co_await Windows::System::Launcher::LaunchFolderAsync(folder)) co_return;
-        } catch (hresult_error const&) {}
-        if (main) problem(L"open_instance_folder");
+        if (!(co_await openFolder(dir)) && main) problem(L"open_instance_folder");
     }
 
     MenuFlyout instanceMenu(hstring const& id) {
