@@ -381,7 +381,6 @@ impl DarwinProcess {
         }
         self.vfs.effective_uid = self.credentials.user[1];
         let mut diagnostics = boot_diagnostics::Sampler::start(self);
-        let mut setup_pending = crate::ipc::setup_image(&self.loaded.canonical_exe_path);
         let mut idle = crate::session::IdleWindow::new();
         let mut cpu = if self.loaded.canonical_exe_path == "/usr/libexec/xpcproxy" {
             DynarmicCpu::new_for_proxy(&mut self.vm, &self.clock)?
@@ -408,12 +407,6 @@ impl DarwinProcess {
             }
             match step {
                 StepExit::Svc(imm) => {
-                    // SetImage precedes descriptor import and CPU creation.
-                    // Wait for the image's first real syscall before reporting it.
-                    if setup_pending {
-                        self.ipc.setup_started();
-                        setup_pending = false;
-                    }
                     self.begin_syscall();
                     self.update_commpage_on_svc();
                     let num = self.ctx.x[16] as i32;
@@ -434,7 +427,6 @@ impl DarwinProcess {
                         return Ok(code);
                     }
                     if std::mem::take(&mut self.exec_pending) {
-                        setup_pending = crate::ipc::setup_image(&self.loaded.canonical_exe_path);
                         if !self.boot_priority {
                             self.desktop_priority();
                         }

@@ -76,8 +76,6 @@
     <ClCompile Include="App.xaml.cpp" />
     <ClCompile Include="Process.cpp" />
     <ClCompile Include="Ui.cpp" />
-    <ClCompile Include="SessionLog.cpp" />
-    <ClInclude Include="SessionLog.h" />
     <ClInclude Include="Ui.h" />
     <ClInclude Include="SessionChannel.h" />
     <ClCompile Include="$(GeneratedFilesDir)XamlTypeInfo.g.cpp" />

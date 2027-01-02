@@ -326,6 +326,44 @@ impl Library {
         Ok(())
     }
 
+    fn membership(&self, root: &Path, runtime: &firmware::Runtime) -> firmware::Membership {
+        use firmware::Membership;
+        let mut links = self
+            .instances
+            .iter()
+            .filter(|i| i.runtime == runtime.path)
+            .peekable();
+        if links.peek().is_none() && firmware::is_managed(root, &self.storage, runtime) {
+            Membership::Managed
+        } else if links.any(|i| i.runtime_id == runtime.id) {
+            Membership::Linked
+        } else {
+            Membership::Registered
+        }
+    }
+
+    fn check_firmware_deletion(&self, root: &Path, path: &Path) -> Result<()> {
+        if root.starts_with(path)
+            || self.storage.starts_with(path)
+            || path.starts_with(root.join("DesktopData"))
+        {
+            return Err("firmware_mixed_directory");
+        }
+        for instance in &self.instances {
+            let dir = instance.dir()?;
+            if instance.runtime.starts_with(path)
+                || path.starts_with(&instance.runtime)
+                || dir.starts_with(path)
+                || path.starts_with(dir)
+            {
+                return Err("firmware_in_use");
+            }
+        }
+        let parent = path.parent().ok_or("firmware_mixed_directory")?;
+        self.check_storage(parent)
+            .map_err(|_| "firmware_mixed_directory")
+    }
+
     fn registered(&self, candidate: &Instance) -> Result<bool> {
         for other in &self.instances {
             if other == candidate {
@@ -530,6 +568,30 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                 .map(|i| (i.runtime.as_path(), i.runtime_id.as_str()));
             Ok(firmware::catalog(root, &storage, linked))
         }
+        Request::RemoveFirmware {
+            ref runtime,
+            ref runtime_id,
+        }
+        | Request::DeleteFirmware {
+            ref runtime,
+            ref runtime_id,
+        } => {
+            let delete = matches!(request, Request::DeleteFirmware { .. });
+            let runtime = firmware::current(runtime, runtime_id)?;
+            if delete {
+                lib.check_firmware_deletion(root, &runtime.path)?;
+            }
+            let membership = lib.membership(root, &runtime);
+            let detached = firmware::remove(root, &runtime, membership, delete)?;
+            drop(guard);
+            let mut result = json!({"ok":true});
+            if let Some(path) = detached
+                && fs::remove_dir_all(&path).is_err()
+            {
+                result["cleanupPath"] = json!(path);
+            }
+            Ok(result)
+        }
         Request::Create { ref source, .. } | Request::PrepareFirmware { ref source, .. } => {
             let (prefs, catalog_only) = match &request {
                 Request::Create {
@@ -588,25 +650,13 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                 _ => return Err("invalid_request"),
             };
             let _guard = lock()?;
+            // A concurrent deletion may have detached the verified directory.
+            firmware::current(&runtime.path, &runtime.id)?;
             if let Some(prefs) = prefs {
                 let mut latest = Library::open(root)?;
                 if catalog_only {
                     // Recheck the catalog membership under the publication lock.
-                    use firmware::Membership;
-                    let mut links = latest
-                        .instances
-                        .iter()
-                        .filter(|i| i.runtime == runtime.path)
-                        .peekable();
-                    let source = if links.peek().is_none()
-                        && firmware::is_managed(root, &latest.storage, &runtime)
-                    {
-                        Membership::Managed
-                    } else if links.any(|i| i.runtime_id == runtime.id) {
-                        Membership::Linked
-                    } else {
-                        Membership::Registered
-                    };
+                    let source = latest.membership(root, &runtime);
                     firmware::require_ready(root, &runtime.path, &runtime.id, source)?;
                 }
                 events.stage("create");
@@ -642,6 +692,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
             let _guard = lock()?;
             let mut lib = Library::open(root)?;
             let instance = instance.current()?;
+            firmware::current(&instance.runtime, &instance.runtime_id)?;
             let _idle = instance.idle_volume()?;
             lib.import(root, instance)
         }
@@ -698,7 +749,7 @@ pub fn execute(root: &Path, request: Request) -> Result<Value> {
                 root,
                 &instance.runtime,
                 &instance.runtime_id,
-                firmware::Membership::Linked,
+                firmware::Membership::Launch,
             )?;
             drop(guard);
             let _pin = instance.pin_data()?;

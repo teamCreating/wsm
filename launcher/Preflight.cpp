@@ -59,7 +59,7 @@ void checkComponents(bool download) {
         FreeLibrary);
     if (!host) throw std::runtime_error("components_missing");
     for (auto symbol : {"wsm_host_create", "wsm_host_run", "wsm_host_input",
-                        "wsm_host_stop", "wsm_host_preview", "wsm_host_setup", "wsm_host_destroy"}) {
+                        "wsm_host_stop", "wsm_host_preview", "wsm_host_destroy"}) {
         if (!GetProcAddress(host.get(), symbol)) throw std::runtime_error("components_missing");
     }
 }

@@ -260,6 +260,8 @@ struct Row {
     FrameworkElement card = view(L"RuntimeCard");
     MenuFlyoutItem use = find<MenuFlyoutItem>(card,L"UseFirmware");
     MenuFlyoutItem check = find<MenuFlyoutItem>(card,L"CheckFirmware");
+    MenuFlyoutItem unlist = find<MenuFlyoutItem>(card,L"RemoveFirmware");
+    MenuFlyoutItem erase = find<MenuFlyoutItem>(card,L"DeleteFirmware");
     Grid progress = find<Grid>(card,L"RowProgress");
     TextBlock stage = find<TextBlock>(card,L"Stage"), amount = find<TextBlock>(card,L"StageValue");
     ProgressBar bar = find<ProgressBar>(card,L"Bar");
@@ -282,10 +284,16 @@ struct Row {
         describe(modelLabel(metadata),versionLabel(metadata),find<TextBlock>(card,L"SystemPath").Text());
     }
 
+    bool removable() const {
+        return !runtime.id.empty() && state != Working && state != Paused;
+    }
+
     void change(State next, hstring const& failure = {}) {
         state = next;
         use.IsEnabled(state == Ready);
         check.IsEnabled(state == Ready || state == Unverified);
+        unlist.IsEnabled(removable());
+        erase.IsEnabled(removable());
         visible(progress,state == Working || state == Paused);
         visible(pause,downloading || state == Paused);
         if (downloading || state == Paused) {
@@ -302,7 +310,8 @@ struct Row {
         }
         visible(find<Grid>(card,L"RowProblem"),state == Failed || state == Unverified);
         if (state == Failed || state == Unverified) {
-            find<TextBlock>(card,L"RowError").Text(state == Failed ? error(failure) : tr(L"NeedsVerification"));
+            if (state == Unverified || !failure.empty())
+                find<TextBlock>(card,L"RowError").Text(state == Failed ? error(failure) : tr(L"NeedsVerification"));
             visible(find<Button>(card,L"DismissTask"),state == Failed && runtime.id.empty());
         }
     }
@@ -351,7 +360,8 @@ struct Library : FirmwarePage, std::enable_shared_from_this<Library> {
     std::vector<Item> rows;
     hstring directory;
     uint64_t generation{};
-    bool closing{}, closed{};
+    std::function<void()> closing;
+    bool closed{};
 
     FrameworkElement content() const override { return root; }
 
@@ -437,6 +447,8 @@ struct Library : FirmwarePage, std::enable_shared_from_this<Library> {
             if (row->state == Row::Ready) page.use(row->runtime);
         });
         bind(row->check,[](Library& page,Item const& row) { page.verify(row); });
+        bind(row->unlist,[](Library& page,Item const& row) { page.confirmRemoval(row,false); });
+        bind(row->erase,[](Library& page,Item const& row) { page.confirmRemoval(row,true); });
         bind(row->pause,[](Library& page,Item const& row) {
             if (row->state == Row::Paused) page.run(row);
             else row->pauseDownload();
@@ -482,12 +494,65 @@ struct Library : FirmwarePage, std::enable_shared_from_this<Library> {
                 auto row = byPath(entry.GetNamedString(L"runtime"));
                 if (!row) row = newRow(false);
                 std::erase(previous,row);
-                if (!row->request) row->catalogEntry(entry);
+                if (!row->request && row->state != Row::Working) row->catalogEntry(entry);
             }
-            for (auto const& row : previous) if (!row->request) remove(row);
+            for (auto const& row : previous) if (!row->request && row->state != Row::Working) remove(row);
         }
         layout();
         if (auto ready = std::exchange(onReady,{})) ready();
+    }
+
+    fire_and_forget confirmRemoval(Item row, bool permanent) {
+        if (!row->removable() || form || !root.XamlRoot()) co_return;
+        auto alive = shared_from_this();
+        auto runtime = row->runtime;
+        auto label = format(L"FirmwareLabel",{find<TextBlock>(row->card,L"SystemName").Text(),
+                                               find<TextBlock>(row->card,L"SystemVersion").Text()});
+        ContentDialog dialog;
+        dialog.XamlRoot(root.XamlRoot());
+        dialog.Title(box_value(permanent ? row->erase.Text() : row->unlist.Text()));
+        dialog.Content(box_value(permanent ? format(L"DeleteFirmwarePrompt",{label,runtime.path})
+                                          : format(L"RemoveFirmwarePrompt",{label,runtime.path})));
+        dialog.PrimaryButtonText(tr(permanent ? L"DeleteButton" : L"RemoveButton"));
+        dialog.CloseButtonText(tr(L"CancelButton"));
+        dialog.DefaultButton(ContentDialogButton::Close);
+        try {
+            if (co_await dialog.ShowAsync() != ContentDialogResult::Primary) co_return;
+        } catch (hresult_error const&) { co_return; }
+        if (closed || closing || !row->removable() || byPath(runtime.path) != row ||
+            row->runtime.id != runtime.id) co_return;
+
+        auto req = op(permanent ? L"deleteFirmware" : L"removeFirmware");
+        put(req,L"runtime",runtime.path);
+        put(req,L"runtimeId",runtime.id);
+        auto previous = row->state;
+        ++row->attempt;
+        row->cancelling = false;
+        row->change(Row::Working);
+        if (permanent) row->report(L"delete");
+        else row->report(L"remove");
+        message.IsOpen(false);
+        changed();
+        apartment_context ui;
+        co_await resume_background();
+        auto result = call(req);
+        co_await ui;
+        if (closed) co_return;
+        if (!result.GetNamedBoolean(L"ok")) {
+            row->change(previous);
+            problem(result.GetNamedString(L"error"));
+        } else {
+            ++generation; // Discard catalog snapshots taken before the removal.
+            remove(row);
+            if (onReady) load();
+            if (result.HasKey(L"cleanupPath")) {
+                message.Severity(InfoBarSeverity::Warning);
+                message.Message(format(L"FirmwareCleanupFailed",{result.GetNamedString(L"cleanupPath")}));
+                visible(find<Button>(root,L"RetryLibrary"),false);
+                message.IsOpen(true);
+            } else if (!active() && message.Severity() == InfoBarSeverity::Informational) message.IsOpen(false);
+        }
+        changed();
     }
 
     void verify(Item const& row) {
@@ -619,7 +684,7 @@ struct Library : FirmwarePage, std::enable_shared_from_this<Library> {
         changed();
         if (!active()) {
             if (message.Severity() == InfoBarSeverity::Informational) message.IsOpen(false);
-            if (closing) window.Close();
+            if (closing) std::exchange(closing,{})();
         }
     }
 
@@ -627,7 +692,7 @@ struct Library : FirmwarePage, std::enable_shared_from_this<Library> {
         return std::ranges::any_of(rows,[](auto const& row) { return row->state == Row::Working; });
     }
 
-    bool canClose() override {
+    bool canClose(std::function<void()> onPaused) override {
         if (form) form->dialog.Hide();
         if (!active()) return true;
         for (auto const& row : rows) {
@@ -639,7 +704,7 @@ struct Library : FirmwarePage, std::enable_shared_from_this<Library> {
                 return false;
             }
         }
-        closing = true;
+        closing = std::move(onPaused);
         for (auto const& row : rows) row->pauseDownload();
         return false;
     }

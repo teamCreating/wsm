@@ -34,15 +34,6 @@ pub(crate) fn trailer_size(options: u32) -> u32 {
 
 pub(crate) const AUDIT_SESSION: u32 = 100001;
 
-pub(crate) const SETUP_SPRINGBOARD: &str =
-    "/System/Library/CoreServices/Setup Assistant.app/Contents/SharedSupport/SetupAssistantSpringboard";
-pub(crate) const SETUP_ASSISTANT: &str =
-    "/System/Library/CoreServices/Setup Assistant.app/Contents/MacOS/Setup Assistant";
-
-pub(crate) fn setup_image(path: &str) -> bool {
-    matches!(path, SETUP_SPRINGBOARD | SETUP_ASSISTANT)
-}
-
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct AuditInfo {
     pub auid: u32,
@@ -222,7 +213,6 @@ pub(crate) enum Request {
     IoPort,
     Disk(disk::Operation),
     DiskMatch(u32, disk::Match),
-    SetupExit(i32),
     HidGlobals(u32, Option<bool>),
     HidSetMouseLocation(u32, i32, i32),
     HidMap(u32, bool),
@@ -294,7 +284,6 @@ pub(crate) enum Request {
     WatchFrame([u32; 4], u32),
     FrameChange,
     WatchFrameMatch([u32; 4], Vec<u8>, u32),
-    SetupStarted,
 }
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) struct ReceivePoll {
@@ -715,12 +704,6 @@ impl Client {
     }
     pub fn self_port(&mut self, name: u32) -> Kr<u32> {
         self.value(Request::SelfPort(name))
-    }
-    pub(crate) fn setup_exit(&mut self, status: i32) {
-        let _ = self.call(Request::SetupExit(status));
-    }
-    pub(crate) fn setup_started(&mut self) {
-        let _ = self.call(Request::SetupStarted);
     }
     pub(crate) fn io_port(&mut self) -> Kr<u32> {
         self.value(Request::IoPort)

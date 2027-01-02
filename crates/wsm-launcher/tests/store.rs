@@ -259,6 +259,137 @@ fn firmware_registration_survives_restart_without_creating_an_instance() {
     );
 }
 
+fn firmware_action(root: &Path, op: &str, row: &Value) -> Value {
+    request(
+        root,
+        json!({"op":op,"runtime":row["runtime"],"runtimeId":row["runtimeId"]}),
+    )
+}
+
+#[test]
+fn firmware_removal_and_deletion_are_scoped_to_the_selected_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("系统");
+    let other = root.join("copy");
+    prepared(&path);
+    prepared(&other);
+    let register = |path: &Path| request(root, json!({"op":"prepareFirmware","runtime":path}));
+    let row = register(&path);
+    let copy = register(&other);
+    assert_eq!(row["runtimeId"], copy["runtimeId"]);
+    let catalog = || request(root, json!({"op":"catalog"}))["runtimes"].clone();
+    let delete = || firmware_action(root, "deleteFirmware", &row);
+    assert_eq!(firmware_action(root, "removeFirmware", &row)["ok"], true);
+    assert!(path.join("manifest.json").is_file());
+    assert_eq!(catalog().as_array().unwrap().len(), 1);
+    assert_eq!(catalog()[0]["runtime"], copy["runtime"]);
+    assert_eq!(delete()["error"], "runtime_changed");
+    assert_eq!(register(&path), row);
+
+    let unrelated = path.join("keep.ipsw");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    assert_eq!(delete()["error"], "firmware_mixed_directory");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+    fs::rename(unrelated, root.join("keep.ipsw")).unwrap();
+    assert_eq!(delete(), json!({"ok":true}));
+    assert!(!path.exists());
+    assert!(root.join("keep.ipsw").is_file());
+    assert_eq!(catalog().as_array().unwrap().len(), 1);
+    assert_eq!(catalog()[0]["runtime"], copy["runtime"]);
+    assert!(other.join("manifest.json").is_file());
+}
+
+#[test]
+#[cfg(windows)]
+fn firmware_deletion_rolls_back_when_the_catalog_cannot_be_committed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("system");
+    prepared(&path);
+    let row = request(root, json!({"op":"prepareFirmware","runtime":path}));
+    let catalog = || request(root, json!({"op":"catalog"}));
+    let before = catalog();
+    let _reader = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(root.join("WSM/runtimes.json"))
+        .unwrap();
+    assert_eq!(
+        firmware_action(root, "deleteFirmware", &row)["error"],
+        "library_error"
+    );
+    assert_eq!(catalog(), before);
+    assert!(path.join("manifest.json").is_file());
+}
+
+#[test]
+fn unlisted_managed_firmware_stays_hidden_until_added_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root
+        .join("WSM/Runtimes")
+        .join(format!("j313ap-26C62-{}-v1", "a".repeat(64)));
+    prepared(&path);
+    let catalog = || request(root, json!({"op":"catalog"}))["runtimes"].clone();
+    let row = catalog()[0].clone();
+    let installer = fs::File::create(root.join(format!("WSM/{}.lock", "a".repeat(64)))).unwrap();
+    installer.try_lock().unwrap();
+    for op in ["removeFirmware", "deleteFirmware"] {
+        assert_eq!(firmware_action(root, op, &row)["error"], "busy");
+    }
+    drop(installer);
+    assert_eq!(firmware_action(root, "removeFirmware", &row)["ok"], true);
+    assert_eq!(catalog(), json!([]));
+    let stale = json!({"op":"create","name":"A","catalogOnly":true,
+        "runtime":row["runtime"],"runtimeId":row["runtimeId"]});
+    assert_eq!(request(root, stale)["error"], "invalid_runtime");
+    assert_eq!(firmware_action(root, "prepareFirmware", &row)["ok"], true);
+    assert_eq!(catalog()[0], row);
+    assert_eq!(
+        firmware_action(root, "deleteFirmware", &row),
+        json!({"ok":true})
+    );
+    assert!(!path.exists());
+    assert_eq!(catalog(), json!([]));
+}
+
+#[test]
+fn unlisting_keeps_existing_instances_launchable_but_never_clears_a_failed_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let runtime = root.join("系统");
+    prepared(&runtime);
+    let instance = create(root);
+    let launch = || request(root, json!({"op":"launch","id":instance["id"]}));
+    let catalog = || request(root, json!({"op":"catalog"}))["runtimes"].clone();
+    let row = catalog()[0].clone();
+    assert_eq!(
+        firmware_action(root, "deleteFirmware", &row)["error"],
+        "firmware_in_use"
+    );
+    assert_eq!(firmware_action(root, "removeFirmware", &row)["ok"], true);
+    assert_eq!(catalog(), json!([]));
+    assert_eq!(launch()["instance"], instance);
+    let stale = json!({"op":"create","name":"A","catalogOnly":true,
+        "runtime":row["runtime"],"runtimeId":row["runtimeId"]});
+    assert_eq!(request(root, stale)["error"], "invalid_runtime");
+    assert_eq!(firmware_action(root, "prepareFirmware", &row)["ok"], true);
+    assert_eq!(catalog()[0], row);
+    fs::write(runtime.join("registry.bin"), b"corrupt").unwrap();
+    assert_eq!(
+        firmware_action(root, "prepareFirmware", &row)["error"],
+        "invalid_runtime"
+    );
+    assert_eq!(firmware_action(root, "removeFirmware", &row)["ok"], true);
+    assert_eq!(catalog(), json!([]));
+    assert_eq!(launch()["error"], "invalid_runtime");
+    assert!(Path::new(instance["data"].as_str().unwrap()).is_dir());
+}
+
 #[test]
 fn firmware_actions_reject_a_replaced_catalog_entry() {
     let tmp = tempfile::tempdir().unwrap();
@@ -289,6 +420,9 @@ fn firmware_actions_reject_a_replaced_catalog_entry() {
     let mut manifest: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     manifest["device_class"] = json!("j293ap");
     fs::write(file, manifest.to_string()).unwrap();
+    for op in ["removeFirmware", "deleteFirmware"] {
+        assert_eq!(firmware_action(root, op, &row)["error"], "runtime_changed");
+    }
     assert_eq!(check()["error"], "runtime_changed");
     assert_eq!(create()["error"], "runtime_changed");
     assert_eq!(request(root, json!({"op":"list"})), snapshot);
@@ -440,6 +574,10 @@ fn catalog_only_creation_requires_an_available_matching_system() {
         .unwrap();
     held.try_lock().unwrap();
     assert_eq!(catalog()["runtimes"][0]["ready"], false);
+    assert_eq!(
+        firmware_action(root, "removeFirmware", &catalog()["runtimes"][0])["error"],
+        "busy"
+    );
     assert_eq!(request(root, create())["error"], "busy");
     assert_eq!(check()["error"], "busy");
     drop(held);

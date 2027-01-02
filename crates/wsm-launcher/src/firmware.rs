@@ -167,14 +167,28 @@ fn managed_name(board: &str, build: &str, digest: &str) -> String {
 #[serde(untagged)]
 enum Registration {
     Available(String),
-    Failed { failed: String },
+    Failed {
+        failed: String,
+    },
+    // A managed directory or an existing instance can rediscover an unlisted
+    // system. Keep its integrity status separate from catalog visibility.
+    Hidden {
+        hidden: String,
+        verification_failed: bool,
+    },
 }
 
 impl Registration {
     fn id(&self) -> &str {
         match self {
-            Self::Available(id) | Self::Failed { failed: id } => id,
+            Self::Available(id) | Self::Failed { failed: id } | Self::Hidden { hidden: id, .. } => {
+                id
+            }
         }
+    }
+
+    fn hidden(&self, id: &str) -> bool {
+        matches!(self, Self::Hidden { hidden, .. } if hidden == id)
     }
 }
 
@@ -212,11 +226,16 @@ fn available(entry: Option<&Registration>, id: &str, linked: bool) -> bool {
     match entry.filter(|entry| entry.id() == id) {
         Some(Registration::Available(_)) => true,
         Some(Registration::Failed { .. }) => false,
+        Some(Registration::Hidden {
+            verification_failed,
+            ..
+        }) => linked && !verification_failed,
         None => linked,
     }
 }
 
 pub enum Membership {
+    Launch,
     Linked,
     Managed,
     Registered,
@@ -228,10 +247,13 @@ pub fn require_ready(root: &Path, path: &Path, id: &str, membership: Membership)
     }
     let entries = registrations(root)?;
     let entry = entries.get(path);
+    if !matches!(membership, Membership::Launch) && entry.is_some_and(|e| e.hidden(id)) {
+        return Err("invalid_runtime");
+    }
     // Mirror catalog discovery. The managed directory scan never overrides
     // a registration for a different manifest at the same path.
     let fallback = match membership {
-        Membership::Linked => true,
+        Membership::Launch | Membership::Linked => true,
         Membership::Managed => entry.is_none(),
         Membership::Registered => false,
     };
@@ -306,6 +328,124 @@ pub fn is_managed(root: &Path, storage: &Path, runtime: &Runtime) -> bool {
     })
 }
 
+pub fn current(path: &Path, id: &str) -> Result<Runtime> {
+    let (runtime, _) = read_manifest(path).map_err(|_| "runtime_changed")?;
+    if runtime.id != id {
+        return Err("runtime_changed");
+    }
+    Ok(runtime)
+}
+
+// Even a manually imported directory must be dedicated to fwprep output.
+// Never recursively delete a parent holding other files or a redirected tree.
+fn deletion_key(path: &Path) -> Result<String> {
+    let (_pin, key) = storage::pin_data(path).map_err(|_| "runtime_changed")?;
+    for child in fs::read_dir(path).map_err(|_| "firmware_delete_failed")? {
+        let child = child.map_err(|_| "firmware_delete_failed")?;
+        let kind = child.file_type().map_err(|_| "firmware_delete_failed")?;
+        match child.file_name().to_str() {
+            Some("rootfs" | "cache" | "Data") if kind.is_dir() => {}
+            Some(
+                "manifest.json"
+                | "fsmeta.bin"
+                | "registry.bin"
+                | trust_cache::FILENAME
+                | "CryptexAppTrustCache.bin"
+                | "CryptexSystemTrustCache.bin",
+            ) if kind.is_file() => {}
+            _ => return Err("firmware_mixed_directory"),
+        }
+    }
+    if !path.join("rootfs").is_dir()
+        || !path.join("cache").is_dir()
+        || path
+            .join("Data/.wsm-session.lock")
+            .try_exists()
+            .map_err(|_| "firmware_delete_failed")?
+    {
+        return Err("firmware_mixed_directory");
+    }
+    Ok(key)
+}
+
+/// Caller holds library.lock. Return only a detached directory for slow cleanup
+/// after the lock is released, never the original path another job could reuse.
+pub fn remove(
+    root: &Path,
+    runtime: &Runtime,
+    membership: Membership,
+    delete: bool,
+) -> Result<Option<PathBuf>> {
+    let path = &runtime.path;
+    let id = &runtime.id;
+    if checking(root, path) {
+        return Err("busy");
+    }
+    let digest = managed_digest(path);
+    let _install = digest
+        .map(|digest| storage::lock(&root.join(format!("{digest}.lock")), false))
+        .transpose()?;
+    let mut entries = registrations(root)?;
+    let entry = entries.get(path);
+    let linked = matches!(membership, Membership::Linked);
+    let listed = match entry {
+        Some(entry) if entry.id() == id => !entry.hidden(id),
+        None if matches!(membership, Membership::Managed) => quick_check(path).is_ok(),
+        _ => linked,
+    };
+    if !listed {
+        return Err("runtime_changed");
+    }
+    let index = root.join("runtimes.json");
+    let failed = matches!(entry, Some(Registration::Failed { failed }) if failed == id);
+    if !delete {
+        if linked || digest.is_some() || failed {
+            entries.insert(
+                path.clone(),
+                Registration::Hidden {
+                    hidden: id.clone(),
+                    verification_failed: failed,
+                },
+            );
+        } else {
+            entries.remove(path);
+        }
+        storage::save(&index, &entries)?;
+        return Ok(None);
+    }
+    if linked
+        || entries
+            .keys()
+            .any(|other| other != path && other.starts_with(path))
+    {
+        return Err("firmware_in_use");
+    }
+    let key = deletion_key(path)?;
+    // Two copies of the same manifest can share a parent.
+    let detached = path.with_file_name(format!(".deleting-firmware-{key}"));
+    if detached
+        .try_exists()
+        .map_err(|_| "firmware_delete_failed")?
+    {
+        return Err("firmware_delete_failed");
+    }
+    fs::rename(path, &detached).map_err(|_| "firmware_delete_failed")?;
+    let mut commit = || {
+        current(&detached, id)?;
+        if deletion_key(&detached)? != key {
+            return Err("runtime_changed");
+        }
+        if entries.remove(path).is_some() {
+            storage::save(&index, &entries)?;
+        }
+        Ok(())
+    };
+    commit().inspect_err(|_| {
+        let _ = fs::rename(&detached, path);
+    })?;
+    Ok(Some(detached))
+}
+
 pub fn catalog<'a>(
     root: &Path,
     storage: &Path,
@@ -322,6 +462,9 @@ pub fn catalog<'a>(
     // matching identity, and never discard a registration just because it is offline.
     let mut checked = HashMap::new();
     let mut include = |path: &Path, id: &str, linked: bool| {
+        if entries.get(path).is_some_and(|e| e.hidden(id)) {
+            return;
+        }
         let candidate = checked
             .entry(path.to_owned())
             .or_insert_with(|| read_manifest(path).ok());
@@ -340,11 +483,12 @@ pub fn catalog<'a>(
     }
     // Managed installers publish only after preparing and checking the system.
     if storage::directory(&managed).as_ref() == Some(&managed)
-        && let Ok(entries) = fs::read_dir(&managed)
+        && let Ok(children) = fs::read_dir(&managed)
     {
-        for entry in entries.flatten() {
+        for entry in children.flatten() {
             let path = entry.path();
             if managed_digest(&path).is_some()
+                && !entries.contains_key(&path)
                 && !checked.contains_key(&path)
                 && let Ok(runtime) = quick_check(&path)
                 && is_managed(root, storage, &runtime)

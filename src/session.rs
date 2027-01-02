@@ -481,21 +481,14 @@ fn supervise(
         worker.args(env::args_os().skip(1));
     }
     let mut child = worker.spawn()?;
-    let Some((runtime, data)) = desktop else {
+    let Some((runtime, _)) = desktop else {
         return Ok(child.wait()?.code().unwrap_or(1));
     };
     let result = (|| {
         let mut published = None;
-        let mut next_setup_check = std::time::Instant::now();
         while child.try_wait()?.is_none() {
             if host.is_some_and(DesktopHost::finished) {
                 return Ok(0);
-            }
-            if let Some(host) = host
-                && std::time::Instant::now() >= next_setup_check
-            {
-                host.observe_setup_marker(data);
-                next_setup_check = std::time::Instant::now() + Duration::from_secs(1);
             }
             if let Some(pid) = kernel.configd_pid()
                 && published != Some(pid)
@@ -517,11 +510,6 @@ fn supervise(
                         eprintln!("[wsm] configd network state: {err}");
                     }
                 });
-            }
-            if kernel.setup_failed_repeatedly() {
-                return Err(io::Error::other(
-                    "Apple Setup Assistant failed twice. Desktop stopped to prevent a loginwindow restart loop.",
-                ));
             }
             if host.is_none() && kernel.display_closed() {
                 // Dropping the session job also stops launchd's descendants.

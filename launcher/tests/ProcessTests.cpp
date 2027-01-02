@@ -62,7 +62,7 @@ static int guest() {
     check(env(L"WSM_GRAPHICS_CACHE") ==
           (dir / L"Cache" / std::wstring(64, L'0') / L"graphics-v1.pcs").wstring());
     wsm::GuestChannel channel;
-    channel.progress({17, 1, true});
+    channel.progress({.revision = 17, .presented = true});
     auto window = CreateWindowW(L"STATIC", nullptr, WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, nullptr, nullptr);
     channel.attach(window);
     auto deadline = GetTickCount64() + 15000;
@@ -151,7 +151,7 @@ static void test(fs::path const& exe) {
     eventually([&] { return one.hasWindow() && two.hasWindow(); });
     eventually([&] {
         auto status = one.progress();
-        return status && status->revision == 17 && status->presented && status->setup == 1;
+        return status && status->revision == 17 && status->presented;
     });
     preview(one, 'a');
     preview(two, 'b');

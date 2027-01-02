@@ -1,6 +1,6 @@
 #include "SessionLog.h"
+#include <windows.h>
 #include <format>
-#include <fstream>
 
 namespace ui {
 namespace fs = std::filesystem;
@@ -27,45 +27,6 @@ bool directory(fs::path const& dir) {
 }
 }
 
-SessionLog SessionLog::read(fs::path const& instance) noexcept try {
-    auto dir = instance / L"Logs";
-    if (!directory(instance) || !directory(dir)) return {};
-    auto path = dir / L"latest.json";
-    auto attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return {};
-    auto n = fs::file_size(path);
-    if (!n || n > 4096) return {};
-    std::string bytes(size_t(n), '\0');
-    if (!std::ifstream(path, std::ios::binary).read(bytes.data(), n)) return {};
-    auto data = JsonObject::Parse(to_hstring(bytes));
-    auto number = [&](hstring const& key) {
-        double v = data.GetNamedNumber(key);
-        if (v < 0 || v > 9007199254740991.0) throw hresult_invalid_argument();
-        return uint64_t(v);
-    };
-    if (number(L"schema") != 1) return {};
-    auto code = data.GetNamedNumber(L"exit");
-    if (code < -1 || code > 5) return {};
-    return {number(L"boot"), number(L"elapsedMs"), number(L"firstFrameMs"),
-        uint32_t(number(L"width")), uint32_t(number(L"height")), uint32_t(number(L"scale")),
-        uint32_t(number(L"setup")) & 3u, int(code)};
-} catch (...) { return {}; }
-
-bool SessionLog::dismissed(fs::path const& instance) const noexcept try {
-    if (!boot) return false;
-    auto path = instance / L"Logs" / L"dismissed";
-    auto attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-        return false;
-    uint64_t value{};
-    return (std::ifstream(path) >> value) && value == boot;
-} catch (...) { return false; }
-
-bool SessionLog::dismiss(fs::path const& instance) const noexcept try {
-    auto dir = instance / L"Logs";
-    return boot && directory(instance) && directory(dir) && saveFile(dir / L"dismissed", std::to_string(boot));
-} catch (...) { return false; }
-
 bool SessionLog::write(fs::path const& instance, bool rotate) const noexcept try {
     if (!directory(instance)) return false;
     auto dir = instance / L"Logs";
@@ -73,22 +34,14 @@ bool SessionLog::write(fs::path const& instance, bool rotate) const noexcept try
     if (!directory(dir)) return false;
     auto path = dir / L"latest.json";
     auto bytes = std::format(
-        R"({{"schema":1,"boot":{},"elapsedMs":{},"firstFrameMs":{},"width":{},"height":{},"scale":{},"setup":{},"exit":{}}})",
-        boot, elapsed, firstFrame, width, height, scale, setup, exitCode);
-    if (rotate && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        R"({{"schema":1,"boot":{},"elapsedMs":{},"firstFrameMs":{},"width":{},"height":{},"scale":{}}})",
+        boot, elapsed, firstFrame, width, height, scale);
+    if (rotate) {
         auto attrs = GetFileAttributesW(path.c_str());
-        if (!(attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
             MoveFileExW(path.c_str(), (dir / L"previous.json").c_str(), MOVEFILE_REPLACE_EXISTING);
     }
     return saveFile(path, bytes);
 } catch (...) { return false; }
 
-hstring SessionLog::describe() const {
-    if (!boot) return tr(L"NoSessionLog");
-    auto phase = (setup & 2) ? tr(L"SetupRecorded") : (setup & 1) ? tr(L"SetupObserved") : tr(L"SetupUnknown");
-    auto frame = firstFrame ? format(L"FirstFrame", {to_hstring(firstFrame), to_hstring(width),
-        to_hstring(height), to_hstring(scale)}) : tr(L"NoFrame");
-    auto reason = exitCode < 0 ? tr(L"ExitUnknown") : format(L"ExitCode", {to_hstring(exitCode)});
-    return format(L"LastSession", {to_hstring(elapsed / 1000), frame, phase, reason});
-}
-}
+} // namespace ui

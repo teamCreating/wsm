@@ -59,6 +59,14 @@ enum Request {
         #[serde(flatten)]
         source: FirmwareSource,
     },
+    RemoveFirmware {
+        runtime: PathBuf,
+        runtime_id: String,
+    },
+    DeleteFirmware {
+        runtime: PathBuf,
+        runtime_id: String,
+    },
     ImportInstance {
         path: PathBuf,
     },

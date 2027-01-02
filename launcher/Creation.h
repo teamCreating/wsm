@@ -30,7 +30,7 @@ struct FirmwarePage {
     virtual FrameworkElement content() const = 0;
     virtual void refresh(hstring const& directory, std::function<void()> ready = {}) = 0;
     virtual bool available(RuntimeRef const& runtime) const = 0;
-    virtual bool canClose() = 0;
+    virtual bool canClose(std::function<void()> onPaused) = 0;
 };
 std::shared_ptr<FirmwarePage> firmwarePage(Window const& owner, hstring const& storage,
     std::function<void(RuntimeRef const&)> use, std::function<void()> changed);

@@ -74,7 +74,7 @@ static int run(bool failure) {
         HWND window = guestWindow(process.dwProcessId);
         if (!window) continue;
         if (auto state = session.progress())
-            observed |= state->revision == 1 && state->presented && state->setup == 1;
+            observed |= state->revision == 1 && state->presented;
         if (!rendered && session.preview(frame)) {
             auto i = frame.size() - 4;
             rendered = frame[0] == 0 && frame[1] == 0 && frame[i] == (wsm::previewWidth - 1) % 256 &&
@@ -102,11 +102,14 @@ static int run(bool failure) {
     std::ifstream file(data.parent_path() / L"Logs" / L"latest.json");
     std::string log;
     std::getline(file, log);
-    bool recorded = log.find(R"("setup":1)") != std::string::npos &&
-                    log.find("\"exit\":" + std::to_string(code)) != std::string::npos &&
+    bool recorded = log.find(R"("elapsedMs":)") != std::string::npos &&
+                    log.find(R"("firstFrameMs":)") != std::string::npos &&
+                    log.find(R"("width":2560,"height":1440,"scale":2)") != std::string::npos &&
+                    log.find(R"("setup")") == std::string::npos &&
+                    log.find(R"("exit")") == std::string::npos &&
                     log.find("Renamed") == std::string::npos;
     std::cout << "connected=" << connected << " rendered=" << rendered << " renamed=" << renamed
-              << " restored=" << restored << " saved=" << saved << " setup=" << observed
+              << " restored=" << restored << " saved=" << saved << " presented=" << observed
               << " log=" << recorded << " exit=" << code << '\n';
     CloseHandle(done);
     CloseHandle(process.hProcess);

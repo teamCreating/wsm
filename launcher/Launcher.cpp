@@ -4,7 +4,6 @@
 #include "Creation.h"
 #include "Details.h"
 #include "Preflight.h"
-#include "SessionLog.h"
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
@@ -19,6 +18,7 @@
 #include <wtsapi32.h>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <vector>
@@ -59,20 +59,22 @@ struct Launcher {
     std::map<hstring,NavigationViewItem> items;
     std::map<hstring,wsm::Session> sessions;
     std::map<hstring,hstring> failures;
-    std::map<hstring,SessionLog> reports;
-    std::set<hstring> hiddenReports;
     std::map<hstring,wsm::SessionProgress> progress;
     std::set<hstring> starting, removing, removed;
     hstring selected, subscribed, storage, pendingSelection;
     unsigned downloadThreads{6};
-    bool settingsDirty{}, savingSettings{}, closeAfterSave{};
+    enum class CloseAction { None, Hide, Exit };
+    CloseAction closeAfterSave{CloseAction::None};
+    bool settingsDirty{}, savingSettings{};
     std::vector<std::function<void()>> settingsWaiters;
     WriteableBitmap bitmap{nullptr};
     bool switching{}, loading{}, selecting{}, hasFrame{}, locked{};
     uint64_t retryAfter{};
     static constexpr UINT trayMessage = WM_APP + 42;
     UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-    bool trayAdded{}, background{}, trayMenuOpen{};
+    bool trayAdded{}, background{};
+    Window trayHost{nullptr};
+    MenuFlyout trayFlyout{nullptr};
     uint64_t retryTrayAfter{};
 
     void updateTray() {
@@ -104,33 +106,94 @@ struct Launcher {
         retryTrayAfter = 0;
     }
 
-    void trayMenu(HWND owner, POINT at) {
-        if (trayMenuOpen) return;
-        // TrackPopupMenu runs a nested message loop. Resolve the chosen ID
-        // against the live sessions again after the menu closes.
-        std::vector<hstring> ids;
-        std::unique_ptr<std::remove_pointer_t<HMENU>,decltype(&DestroyMenu)> popup(CreatePopupMenu(),DestroyMenu);
-        if (!popup) return;
-        AppendMenuW(popup.get(),MF_STRING,1,tr(L"AppName").c_str());
-        SetMenuDefaultItem(popup.get(),1,FALSE);
+    void createTrayHost() {
+        // A flyout needs an active XamlRoot even when the launcher is hidden.
+        trayHost = Window();
+        auto window = trayHost.AppWindow();
+        auto presenter = Microsoft::UI::Windowing::OverlappedPresenter::CreateForContextMenu();
+        presenter.SetBorderAndTitleBar(false,false);
+        presenter.IsResizable(false);
+        presenter.IsAlwaysOnTop(true);
+        window.SetPresenter(presenter);
+
+        // Hide the anchor from the taskbar and Alt+Tab. The unconstrained
+        // flyout renders in its own popup, independently of the anchor's alpha.
+        auto h = hwnd(trayHost);
+        auto style = GetWindowLongPtrW(h,GWL_EXSTYLE) & ~WS_EX_APPWINDOW;
+        SetWindowLongPtrW(h,GWL_EXSTYLE,style | WS_EX_TOOLWINDOW | WS_EX_LAYERED);
+        check_bool(SetLayeredWindowAttributes(h,0,0,LWA_ALPHA));
+
+        Grid anchor;
+        anchor.Loaded([this](auto&&,auto&&) { showTrayFlyout(); });
+        trayHost.Content(anchor);
+        trayFlyout = MenuFlyout();
+        trayFlyout.ShouldConstrainToRootBounds(false);
+        trayFlyout.Closed([this](auto&&,auto&&) {
+            if (trayHost) trayHost.AppWindow().Hide();
+        });
+        trayHost.Activated([this](auto&&,auto const& args) {
+            if (args.WindowActivationState() == WindowActivationState::Deactivated && trayFlyout)
+                trayFlyout.Hide();
+        });
+        window.Closing([this](auto&&,auto const& args) {
+            args.Cancel(true);
+            trayFlyout.Hide();
+        });
+    }
+
+    void destroyTrayHost() {
+        if (auto host = std::exchange(trayHost,nullptr)) host.Close();
+        trayFlyout = nullptr;
+    }
+
+    void showTrayFlyout() {
+        if (!trayHost || !trayHost.AppWindow().IsVisible() || trayFlyout.IsOpen()) return;
+        try {
+            trayFlyout.ShowAt(trayHost.Content(),Windows::Foundation::Point{0,0});
+        } catch (hresult_error const&) {
+            trayHost.AppWindow().Hide();
+        }
+    }
+
+    void trayMenu(POINT at) {
+        if (!trayHost) {
+            try { createTrayHost(); }
+            catch (...) { destroyTrayHost(); throw; }
+        }
+        if (trayFlyout.IsOpen()) return;
+        auto entries = trayFlyout.Items();
+        entries.Clear();
+        auto add = [&](hstring const& id, hstring const& text, IconElement const& icon, auto invoke) {
+            MenuFlyoutItem item;
+            AutomationProperties::SetAutomationId(item,id);
+            item.Text(text);
+            item.Icon(icon);
+            item.Click([this,invoke](auto&&,auto&&) { afterInvoke(invoke); });
+            entries.Append(item);
+        };
+        add(L"TrayShow",tr(L"AppName"),SymbolIcon(Symbol::Home),[this] { openMain(); });
+        if (!sessions.empty()) entries.Append(MenuFlyoutSeparator());
         for (auto const& [id,session] : sessions) {
-            if (ids.empty()) AppendMenuW(popup.get(),MF_SEPARATOR,0,nullptr);
-            auto name = std::wstring{records.at(id).GetNamedString(L"name")};
-            for (size_t i = 0; (i = name.find(L'&',i)) != name.npos; i += 2) name.insert(i,1,L'&');
-            ids.push_back(id);
-            AppendMenuW(popup.get(),MF_STRING,ids.size()+1,name.c_str());
+            add(L"TrayGuest_" + id,records.at(id).GetNamedString(L"name"),view(L"InstanceIcon").as<PathIcon>(),[this,id] {
+                if (auto it = sessions.find(id); it != sessions.end()) it->second.activate();
+            });
         }
-        trayMenuOpen = true;
-        SetForegroundWindow(owner);
-        auto choice = TrackPopupMenu(popup.get(),TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            at.x,at.y,0,owner,nullptr);
-        trayMenuOpen = false;
-        PostMessageW(owner,WM_NULL,0,0);
-        if (choice == 1) openMain();
-        else if (choice >= 2 && size_t(choice-2) < ids.size()) {
-            auto it = sessions.find(ids[choice-2]);
-            if (it != sessions.end()) it->second.activate();
+        entries.Append(MenuFlyoutSeparator());
+        add(L"TrayExit",tr(L"TrayExit"),SymbolIcon(Symbol::Cancel),[this] { closeMain(CloseAction::Exit); });
+
+        // Shell coordinates are physical pixels. WinUI handles scaling and
+        // edge placement on the monitor containing the notification icon.
+        if (at.x == -1 && at.y == -1) {
+            NOTIFYICONIDENTIFIER icon{sizeof(icon),hwnd(main),1};
+            RECT bounds{};
+            if (SUCCEEDED(Shell_NotifyIconGetRect(&icon,&bounds)))
+                at = {(bounds.left + bounds.right) / 2,(bounds.top + bounds.bottom) / 2};
+            else GetCursorPos(&at);
         }
+        trayHost.AppWindow().MoveAndResize({at.x,at.y,1,1});
+        activate(trayHost);
+        // First activation finishes asynchronously in the anchor's Loaded event.
+        if (trayHost.Content().as<FrameworkElement>().IsLoaded()) showTrayFlyout();
     }
 
     static LRESULT CALLBACK sessionMessage(HWND h, UINT msg, WPARAM w, LPARAM l,
@@ -145,7 +208,7 @@ struct Launcher {
                 switch (LOWORD(l)) {
                 case NIN_SELECT:
                 case NIN_KEYSELECT: self->openMain(); break;
-                case WM_CONTEXTMENU: self->trayMenu(h,{GET_X_LPARAM(w),GET_Y_LPARAM(w)}); break;
+                case WM_CONTEXTMENU: self->trayMenu({GET_X_LPARAM(w),GET_Y_LPARAM(w)}); break;
                 }
             } catch (...) {}
             return 0;
@@ -290,7 +353,6 @@ struct Launcher {
         find<Button>(overview,L"Edit").Click([this](auto&&,auto&&) {
             afterInvoke([this,id = selected] { edit(id); });
         });
-        find<Button>(overview,L"Diagnostics").Click([this](auto&&,auto&&) { diagnostics(); });
         auto preview = find<Button>(overview,L"Preview");
         label(preview,L"PreviewName");
         preview.Click([this](auto&&,auto&&) {
@@ -323,28 +385,14 @@ struct Launcher {
         find<TextBox>(prefs,L"Storage").TextChanging(changed);
         find<NumberBox>(prefs,L"DownloadThreads").ValueChanged(changed);
         main.AppWindow().Closing([this](auto&&,auto const& args) {
-            // NumberBox commits typed input on focus loss.
-            if (current == L"settings") find<Button>(prefs,L"Browse").Focus(FocusState::Programmatic);
-            if (firmware && !firmware->canClose()) {
-                args.Cancel(true);
-                navigate(L"firmware");
-            }
+            // Keep the tray owner and its pages alive across ordinary window closes.
+            args.Cancel(true);
+            closeMain(CloseAction::Hide);
         });
-        main.Closed([this](auto&&,auto const& args) {
-            if (settingsDirty) saveSettings();
-            if (savingSettings) {
-                args.Handled(true);
-                closeAfterSave = true;
-                return;
-            }
-            clearPreview();
-            if (!sessions.empty() || !starting.empty()) {
-                args.Handled(true);
-                background = true;
-                main.AppWindow().Hide();
-                return;
-            }
+        main.Closed([this](auto&&,auto&&) {
             removeTray(hwnd(main));
+            destroyTrayHost();
+            background = false;
             firmware.reset();
             main = nullptr;
             nav = nullptr;
@@ -359,6 +407,28 @@ struct Launcher {
         main.AppWindow().Resize({MulDiv(1080,dpi,96),MulDiv(690,dpi,96)});
         main.Activate();
         updateTray();
+    }
+
+    void closeMain(CloseAction action) {
+        // NumberBox commits typed input on focus loss.
+        if (current == L"settings") find<Button>(prefs,L"Browse").Focus(FocusState::Programmatic);
+        if (firmware && !firmware->canClose([this,action] { closeMain(action); })) {
+            if (background) openMain();
+            navigate(L"firmware");
+            return;
+        }
+        if (settingsDirty) saveSettings();
+        if (savingSettings) {
+            closeAfterSave = action;
+            return;
+        }
+        clearPreview();
+        if (action == CloseAction::Exit) {
+            main.Close();
+        } else {
+            background = true;
+            main.AppWindow().Hide();
+        }
     }
 
     float record(hstring const& destination) {
@@ -521,8 +591,6 @@ struct Launcher {
         }
         removed.insert(id);
         records.erase(id);
-        reports.erase(id);
-        hiddenReports.erase(id);
         progress.erase(id);
         failures.erase(id);
         if (pendingSelection == id) pendingSelection.clear();
@@ -619,53 +687,7 @@ struct Launcher {
         switching = false;
         show(overview,offset);
         describe();
-        if (!sessions.contains(id)) readReport(id);
         if (remember) rememberSelection(id);
-    }
-
-    fire_and_forget readReport(hstring id) {
-        auto dir = std::filesystem::path(records.at(id).GetNamedString(L"data").c_str()).parent_path();
-        apartment_context ui;
-        co_await resume_background();
-        auto report = SessionLog::read(dir);
-        bool hidden = report.dismissed(dir);
-        co_await ui;
-        if (!records.contains(id) || sessions.contains(id) || starting.contains(id)) co_return;
-        if (hidden) hiddenReports.insert(id);
-        else if (report.boot != reports[id].boot) hiddenReports.erase(id);
-        reports[id] = report;
-        if (selected == id) describe();
-    }
-
-    fire_and_forget diagnostics() {
-        auto id = selected;
-        auto obj = records.at(id);
-        auto report = reports[id];
-        ContentDialog dialog;
-        dialog.XamlRoot(overview.XamlRoot());
-        dialog.Title(box_value(obj.GetNamedString(L"name")));
-        dialog.Content(box_value(report.describe()));
-        dialog.PrimaryButtonText(tr(L"DismissDiagnostics"));
-        dialog.CloseButtonText(tr(L"GuestOK"));
-        dialog.DefaultButton(ContentDialogButton::Close);
-        try {
-            if (co_await dialog.ShowAsync() != ContentDialogResult::Primary) co_return;
-        } catch (...) { co_return; }
-        if (report.boot) {
-            auto dir = std::filesystem::path(obj.GetNamedString(L"data").c_str()).parent_path();
-            apartment_context ui;
-            co_await resume_background();
-            bool saved = report.dismiss(dir);
-            co_await ui;
-            if (!saved) {
-                if (main) problem(L"dismiss_diagnostics");
-                co_return;
-            }
-        }
-        if (records.contains(id) && reports[id].boot == report.boot) {
-            hiddenReports.insert(id);
-            if (selected == id) describe();
-        }
     }
 
     // Serialize selection commits so rapid A -> B -> A navigation cannot
@@ -705,8 +727,6 @@ struct Launcher {
         primary.Content(box_value(tr(live || boot ? L"ShowGuest" : failed ? L"Restart" : L"Start")));
         primary.IsEnabled(!boot);
         text(L"Status",tr(live || boot ? L"Running" : L"Off"));
-        find<Button>(overview,L"Diagnostics").Visibility(!live && !boot && !hiddenReports.contains(selected) && (failed || reports[selected].boot)
-            ? Visibility::Visible : Visibility::Collapsed);
         auto preview = find<Button>(overview,L"Preview");
         preview.IsHitTestVisible(live);
         preview.IsTabStop(live);
@@ -829,7 +849,8 @@ struct Launcher {
         savingSettings = false;
         if (settingsDirty) co_return;
         auto waiters = std::exchange(settingsWaiters,{});
-        if (std::exchange(closeAfterSave,false)) main.Close();
+        auto action = std::exchange(closeAfterSave,CloseAction::None);
+        if (action != CloseAction::None) closeMain(action);
         else for (auto& action : waiters) action();
     }
 
@@ -837,7 +858,6 @@ struct Launcher {
         if (!records.contains(id) || removing.contains(id)) co_return;
         if (sessions.contains(id)) { sessions.at(id).activate(); co_return; }
         if (!starting.insert(id).second) co_return;
-        hiddenReports.erase(id);
         failures.erase(id);
         describe();
         apartment_context ui;
@@ -882,24 +902,16 @@ struct Launcher {
             if (it->first == subscribed) clearPreview();
             if (*code) {
                 switch (*code) {
-                case 1: failures[it->first] = error(L"session_failed"); break;
                 case 2: break; // Explicitly confirmed by the user.
                 case 3: failures[it->first] = error(L"guest_config"); break;
                 case 4: failures[it->first] = error(L"data_unavailable"); break;
                 case 5: failures[it->first] = error(L"display_failed"); break;
-                default: failures[it->first] = format(L"ExitReason",{to_hstring(uint32_t(*code))});
+                default: failures[it->first] = error(L"session_failed");
                 }
             }
-            auto id = it->first;
-            progress.erase(id);
+            progress.erase(it->first);
             it = sessions.erase(it);
-            readReport(id);
             describe();
-        }
-        if (background && sessions.empty() && starting.empty() && !trayMenuOpen) {
-            background = false;
-            main.Close();
-            return;
         }
         updateTray();
         if (!main || background || frame.Content() != overview || !sessions.contains(selected) || locked || IsIconic(hwnd(main))) {

@@ -1,5 +1,4 @@
 #include "Details.h"
-#include "SessionLog.h"
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <filesystem>
 #include <format>
@@ -196,7 +195,6 @@ struct Editor : std::enable_shared_from_this<Editor> {
         auto dir = fs::path{base.GetNamedString(L"data").c_str()};
         apartment_context ui;
         co_await resume_background();
-        auto report = SessionLog::read(dir.parent_path());
         uint64_t bytes{};
         std::error_code ec;
         // Never follow directory junctions into another volume.
@@ -211,7 +209,6 @@ struct Editor : std::enable_shared_from_this<Editor> {
         co_await ui;
         if (done) co_return;
         field.Text(ec ? error(L"data_unavailable") : format(L"DataUsage", {gibibytes(bytes)}));
-        find<TextBlock>(root, L"LastSession").Text(report.boot ? report.describe() : tr(L"NoHistory"));
     }
 };
 

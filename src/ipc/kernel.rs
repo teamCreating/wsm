@@ -27,7 +27,6 @@ pub(crate) struct Kernel {
     state: Mutex<State>,
     presenter: Mutex<display::Presenter>,
     capture_next: std::sync::atomic::AtomicBool,
-    setup_started: std::sync::atomic::AtomicBool,
     changed: Condvar,
     _timer_period: TimerPeriod,
 }
@@ -102,7 +101,6 @@ impl Drop for TimerPeriod {
 struct State {
     disk: disk::RamDisk,
     disk_matches: BTreeMap<Id, (Id, disk::Match)>,
-    setup_failures: u32,
     next_asid: u32,
     // A typed session port pins metadata and the first exporter's audit
     // mask while any task, queued message or staged spawn holds a send.
@@ -1714,13 +1712,6 @@ impl Kernel {
         state.tasks.insert(t, task);
         t
     }
-    pub(crate) fn setup_failed_repeatedly(&self) -> bool {
-        self.state.lock().unwrap().setup_failures >= 2
-    }
-
-    pub(crate) fn setup_started(&self) -> bool {
-        self.setup_started.load(std::sync::atomic::Ordering::Relaxed)
-    }
 
     pub(crate) fn configd_pid(&self) -> Option<u32> {
         self.state.lock().unwrap().tasks.iter().find_map(|(&pid, task)| {
@@ -1986,18 +1977,6 @@ impl Kernel {
                 let result = self.display(state, t, req);
                 self.changed.notify_all();
                 return result.unwrap_or_else(|e| Reply::Value(Err(e)));
-            }
-            Request::SetupStarted => {
-                let image = state.tasks[&t].image.as_ref();
-                if !image.is_some_and(|(path, ..)| setup_image(path)) {
-                    return Reply::Value(Err(INVALID_VALUE));
-                }
-                self.setup_started.store(true, std::sync::atomic::Ordering::Relaxed);
-                return Reply::Value(Ok(0));
-            }
-            Request::SetupExit(status) => {
-                state.setup_failures = if status == 0 { 0 } else { state.setup_failures.saturating_add(1) };
-                Reply::Value(Ok(0))
             }
             Request::DiskMatch(iterator, registration) => {
                 return Reply::Value(state.arm_disk_match(t, iterator, registration));

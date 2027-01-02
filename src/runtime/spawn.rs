@@ -128,13 +128,6 @@ pub fn run_child() -> Result<i32, String> {
         .map_err(|e| e.to_string())?;
     drop(out);
     let result = child.run();
-    if child.loaded.canonical_exe_path == crate::ipc::SETUP_SPRINGBOARD {
-        let code = result.as_ref().copied().unwrap_or(-1);
-        if code != 0 {
-            eprintln!("[wsm] SetupAssistantSpringboard exited with status {code}");
-        }
-        child.ipc.setup_exit(code);
-    }
     if child.trace_exec {
         eprintln!(
             "[wsm] exit pid={} path={} status={:?}",

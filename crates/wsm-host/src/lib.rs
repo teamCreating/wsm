@@ -109,13 +109,6 @@ pub unsafe extern "C" fn wsm_host_stop(host: *const DesktopHost) {
 }
 
 /// # Safety
-/// A non-null handle must remain live throughout this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wsm_host_setup(host: *const DesktopHost) -> u32 {
-    unsafe { host.as_ref() }.map_or(0, DesktopHost::setup)
-}
-
-/// # Safety
 /// The handle must remain live throughout this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wsm_host_input(
@@ -195,8 +188,6 @@ mod tests {
             callbacks.size += 1;
             let host = wsm_host_create(&callbacks);
             assert!(!host.is_null());
-            assert_eq!(wsm_host_setup(ptr::null()), 0);
-            assert_eq!(wsm_host_setup(host), 0);
             let mut pixels = [7; 4];
             assert_eq!(wsm_host_preview(host, pixels.as_mut_ptr(), 1, 1, 0), 0);
             assert_eq!(pixels, [7; 4]);

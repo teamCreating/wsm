@@ -13,7 +13,6 @@
 #include <winrt/Windows.UI.Core.h>
 #include <microsoft.ui.xaml.media.dxinterop.h>
 #include <inspectable.h>
-#include <commdlg.h>
 #include <shellscalingapi.h>
 #include <algorithm>
 #include <cmath>
@@ -26,7 +25,6 @@
 namespace ABI::Microsoft::UI::Input { struct IInputCursor; }
 #include <Microsoft.UI.Input.InputCursor.Interop.h>
 
-#pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shcore.lib")
 
@@ -175,7 +173,7 @@ struct GuestWindow {
     std::future<Preview> preview;
     std::future<std::string> request;
     JsonObject prefs{nullptr};
-    uint64_t lastFrame{}, started = GetTickCount64(), nextSetup{};
+    uint64_t lastFrame{}, started = GetTickCount64();
     wsm::SessionProgress state;
     SessionLog log;
     std::future<bool> logging;
@@ -381,14 +379,6 @@ struct GuestWindow {
             requestSettings(op(L"list"));
         }
         if (!host && prefs && viewport.ActualWidth() > 0 && viewport.ActualHeight() > 0) start();
-        if (host && GetTickCount64() >= nextSetup) {
-            nextSetup = GetTickCount64() + 500;
-            state.setup = wsm_host_setup(host);
-            if (log.setup != state.setup) {
-                log.setup = state.setup;
-                changed = true;
-            }
-        }
         if (host && frameWidth && !state.presented) {
             // A bound chain does not yet prove that Present succeeded.
             uint8_t sample[4]{};
@@ -425,11 +415,7 @@ struct GuestWindow {
         finished = true;
         timer.Stop();
         if (state.presented) placement.save(handle, fullscreen, frameWidth, frameHeight, guestScale, true);
-        if (host && code != 4) {
-            log.setup = wsm_host_setup(host);
-            log.exitCode = code;
-            record(true);
-        }
+        if (host && code != 4) record(true);
         if (host) {
             panel.as<::ISwapChainPanelNative>()->SetSwapChain(nullptr);
             wsm_host_destroy(host);
@@ -726,20 +712,11 @@ struct GuestWindow {
         toggle(display, L"GuestFull", [this] { toggleFull(); }).KeyboardAcceleratorTextOverride(tr(L"GuestF11"));
 
         auto input = group(L"GuestInput");
-        action(input, L"GuestFocus", [this] { focusGuest(); });
-        action(input, L"GuestRelease", [this] { focusMenu(); });
         action(input, L"GuestMapping", [this] { message(tr(L"GuestMappingText")); });
+
         auto help = group(L"GuestHelp");
         action(help, L"GuestInstructions", [this] { message(tr(L"GuestInstructionsText")); });
-        action(help, L"GuestSummary", [this] { message(summary()); });
-        action(help, L"GuestExport", [this] { exportSummary(); });
         action(help, L"GuestAbout", [this] { message(tr(L"GuestAboutText")); });
-    }
-
-    hstring summary() {
-        return ui::format(L"GuestSummaryText", {to_hstring((GetTickCount64() - started) / 1000),
-            to_hstring(frameWidth), to_hstring(frameHeight), to_hstring(MulDiv(GetDpiForWindow(handle), 100, 96)),
-            prefs ? prefs.GetNamedString(L"build") : hstring{}});
     }
 
     ContentDialog dialog(hstring const& text) {
@@ -760,30 +737,6 @@ struct GuestWindow {
         box.CloseButtonText(tr(L"GuestOK"));
         try { co_await box.ShowAsync(); } catch (...) {}
         dialogOpen = false;
-    }
-
-    fire_and_forget exportSummary() {
-        if (dialogOpen) co_return;
-        auto text = summary();
-        auto box = dialog(ui::format(L"GuestExportText", {text}));
-        box.PrimaryButtonText(tr(L"GuestExport"));
-        ContentDialogResult response{};
-        try { response = co_await box.ShowAsync(); } catch (...) {}
-        dialogOpen = false;
-        if (response != ContentDialogResult::Primary) co_return;
-        wchar_t file[MAX_PATH] = L"WSM.txt";
-        OPENFILENAMEW picker{sizeof(picker)};
-        picker.hwndOwner = handle;
-        picker.lpstrFile = file;
-        picker.nMaxFile = MAX_PATH;
-        picker.lpstrDefExt = L"txt";
-        picker.Flags = OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-        if (GetSaveFileNameW(&picker)) {
-            std::ofstream output(fs::path(file), std::ios::binary);
-            output << to_string(text);
-            output.close();
-            if (!output) message(tr(L"GuestSaveFailed"));
-        }
     }
 
     fire_and_forget confirmClose() {

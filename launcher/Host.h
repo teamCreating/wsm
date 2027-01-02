@@ -26,9 +26,6 @@ WsmHost* wsm_host_create(const WsmCallbacks*);
 // 4 unavailable/locked volume, 5 display failure.
 int wsm_host_run(WsmHost*);
 void wsm_host_stop(WsmHost*); // request forced termination, does not wait
-// Sticky observations for this boot only. 1 = Apple setup process ran,
-// 2 = .AppleSetupDone observed on the locked Data volume. Neither proves login.
-uint32_t wsm_host_setup(WsmHost const*);
 // WM_* input relative to the visible desktop panel in physical pixels.
 void wsm_host_input(WsmHost*, UINT, WPARAM, LPARAM, int width, int height);
 // Caller supplies width * height * 4 writable bytes (max 1920 x 1080).

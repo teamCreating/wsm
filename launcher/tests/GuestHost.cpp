@@ -11,7 +11,6 @@
 #pragma comment(linker, "/export:wsm_host_create")
 #pragma comment(linker, "/export:wsm_host_run")
 #pragma comment(linker, "/export:wsm_host_stop")
-#pragma comment(linker, "/export:wsm_host_setup")
 #pragma comment(linker, "/export:wsm_host_input")
 #pragma comment(linker, "/export:wsm_host_preview")
 #pragma comment(linker, "/export:wsm_host_destroy")
@@ -75,7 +74,6 @@ int wsm_host_run(WsmHost* host) {
 }
 
 void wsm_host_stop(WsmHost* host) { host->stopped = true; }
-uint32_t wsm_host_setup(WsmHost const* host) { return host && host->ready ? 1u : 0u; }
 void wsm_host_input(WsmHost*, UINT, WPARAM, LPARAM, int, int) {}
 
 uint64_t wsm_host_preview(WsmHost* host, uint8_t* dst, uint32_t w, uint32_t h, uint64_t previous) {

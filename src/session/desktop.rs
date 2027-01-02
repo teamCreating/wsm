@@ -26,7 +26,6 @@ pub struct DesktopHost {
     started: AtomicBool,
     running: AtomicBool,
     stop: AtomicBool,
-    marker_seen: AtomicBool,
 }
 
 struct Attached<'a>(&'a DesktopHost);
@@ -68,7 +67,6 @@ impl DesktopHost {
             started: AtomicBool::new(false),
             running: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            marker_seen: AtomicBool::new(false),
         }
     }
 
@@ -102,8 +100,6 @@ impl DesktopHost {
             &self.kernel,
             Some(self),
         );
-        // Catch a marker written just before exit, still under the volume lock.
-        self.observe_setup_marker(&data);
         if self.stop.load(Ordering::Acquire) {
             Err(DesktopError::Stopped)
         } else if self.target.failed() {
@@ -117,34 +113,6 @@ impl DesktopHost {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-    }
-
-    /// Session-local evidence only. Neither bit implies a usable login.
-    /// The UI thread never waits for a worker or performs filesystem I/O.
-    pub fn setup(&self) -> u32 {
-        u32::from(self.kernel.setup_started())
-            | (u32::from(self.marker_seen.load(Ordering::Relaxed)) << 1)
-    }
-
-    pub(super) fn observe_setup_marker(&self, data: &Path) {
-        if !self.marker_seen.load(Ordering::Relaxed) {
-            self.observe_marker_file(&data.join("private/var/db/.AppleSetupDone"));
-        }
-    }
-
-    fn observe_marker_file(&self, marker: &Path) {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
-        // Data is canonical and pinned. Reject redirected ancestors and links,
-        // and treat missing or unreadable metadata as absence of evidence.
-        if let Ok(meta) = marker.symlink_metadata()
-            && meta.is_file()
-            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && marker.canonicalize().is_ok_and(|path| path == marker)
-        {
-            self.marker_seen.store(true, Ordering::Relaxed);
-        }
     }
 
     pub(super) fn finished(&self) -> bool {
@@ -190,67 +158,6 @@ mod tests {
         fn cursor(&self, _: *mut std::ffi::c_void) {
             panic!("cancelled startup reached the cursor")
         }
-    }
-
-    #[test]
-    fn setup_requires_execution_of_an_exact_image_and_is_session_local() {
-        use crate::ipc::{Reply, Request, SETUP_ASSISTANT, SETUP_SPRINGBOARD};
-
-        for path in [SETUP_SPRINGBOARD, SETUP_ASSISTANT] {
-            let host = DesktopHost::new(UnusedPanel);
-            let kernel = &host.kernel;
-            let task = kernel.attach();
-            let other = kernel.attach();
-            assert_eq!(host.setup(), 0);
-            kernel.dispatch(task, Request::SetImage("/tmp/Setup Assistant".into(), 1, 1));
-            assert!(matches!(
-                kernel.dispatch(task, Request::SetupStarted),
-                Reply::Value(Err(_))
-            ));
-            kernel.dispatch(task, Request::SetImage(path.into(), 1, 1));
-            kernel.dispatch(other, Request::SetupStarted);
-            assert_eq!(host.setup(), 0);
-            assert!(matches!(
-                kernel.dispatch(task, Request::SetupStarted),
-                Reply::Value(Ok(0))
-            ));
-            kernel.dispatch(task, Request::SetupExit(0));
-            kernel.detach(task);
-            kernel.detach(other);
-            assert_eq!(host.setup(), 1);
-            assert_eq!(DesktopHost::new(UnusedPanel).setup(), 0);
-        }
-    }
-
-    #[test]
-    fn setup_marker_observation_is_read_only_and_independent_of_process_state() {
-        use crate::ipc::{Request, SETUP_ASSISTANT};
-
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().canonicalize().unwrap();
-        let host = DesktopHost::new(UnusedPanel);
-        host.observe_setup_marker(&data);
-        assert!(fs::read_dir(&data).unwrap().next().is_none());
-        let db = data.join("private/var/db");
-        fs::create_dir_all(&db).unwrap();
-        host.observe_marker_file(&db);
-        // Exercise the positive metadata check with an unrelated file.
-        let probe = db.join("probe");
-        fs::write(&probe, b"untouched").unwrap();
-        host.observe_setup_marker(&data);
-        assert_eq!(host.setup(), 0);
-        host.observe_marker_file(&probe);
-        assert_eq!(host.setup(), 2);
-        assert_eq!(fs::read(&probe).unwrap(), b"untouched");
-        fs::remove_file(&probe).unwrap();
-        host.observe_setup_marker(&data);
-        assert_eq!(host.setup(), 2);
-        let task = host.kernel.attach();
-        host.kernel
-            .dispatch(task, Request::SetImage(SETUP_ASSISTANT.into(), 1, 1));
-        host.kernel.dispatch(task, Request::SetupStarted);
-        host.kernel.detach(task);
-        assert_eq!(host.setup(), 3);
     }
 
     #[test]

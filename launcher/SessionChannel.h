@@ -24,7 +24,7 @@ inline constexpr size_t previewBytes = previewWidth * previewHeight * 4;
 // Session liveness is determined by the process handle, never by this snapshot.
 struct SessionProgress {
     uint64_t revision{};
-    uint32_t setup{};
+    uint32_t reserved{}; // Preserve the protocol 3 offset of presented.
     bool presented{};
 };
 

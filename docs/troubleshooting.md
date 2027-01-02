@@ -10,7 +10,7 @@
 
 ## 独立桌面无法启动
 
-[`start.bat`](../target/start.bat) 先检查运行目录中的 `manifest.json` 和图形 DLL。缺少前者时先[准备固件](firmware.md)，缺少后者时先[构建图形后端](reims-vgpu.md#构建与复测)，保留 DLL 同级的 `GPUBundles`。启动后查看 `target\wsm.log`。WinUI 实例可从客户机窗口的“帮助”查看本次会话诊断。
+[`start.bat`](../target/start.bat) 先检查运行目录中的 `manifest.json` 和图形 DLL。缺少前者时先[准备固件](firmware.md)，缺少后者时先[构建图形后端](reims-vgpu.md#构建与复测)，保留 DLL 同级的 `GPUBundles`。启动后查看 `target\wsm.log`。使用 WinUI 启动实例时，请先查看实例页的错误提示。首帧耗时和画面参数保存在实例目录的 `Logs\latest.json` 中。
 
 出现 `cannot lock` 时，先确认使用同一数据目录的客户机是否仍在运行。桌面使用的 `WSM_DATA_DIR` 必须在运行目录之外，两个目录不能相互包含。不要让两个会话同时写入同一数据卷。
 
