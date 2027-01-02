@@ -4,7 +4,7 @@
 
 [苹果菜单与 Finder 菜单延迟研究](phase5-menu-latency.md#3-从-idroid-核对匿名页回收)对照了 iDroid 与 WSM 的 `madvise` 处理，列出 26C62 固件实际发出的回收请求和 Windows 上的实现边界。
 
-**最大收益在于提前知道要观察什么、哪些边界最容易出错，以及什么结果可以拿来验收。** WSM 可以把一部分开放式排查改成有明确输入和预期结果的工作。这里按独立实现估算收益，不假设直接搬入 iDroid 的 GPL 代码、脚本或测试数据。没有足够依据把这些收益换算成项目完成百分比。
+**最大收益在于提前知道要观察什么、哪些边界最容易出错，以及什么结果可以拿来验收。** WSM 可以把一部分开放式排查改成有明确输入和预期结果的工作。这里的评估以 WSM 独立实现为前提，不打算直接引入 iDroid 的 GPL 代码、脚本或测试数据，因此也很难把省下的工作量折算成具体的完成百分比。
 
 ## 1. 可沿用的研究成果
 
@@ -16,7 +16,7 @@
 | 服务依赖 | [核心服务与裁剪说明](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tools/fwprep/macos.go#L534-L565)能帮助区分启动即需、按需启动和可暂缓的服务 | 在选定版本上，哪些服务真的影响当前启动阶段。保留调用方、服务名和第一条未完成的请求 |
 | 显示与输入 | [显示服务注册](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tools/fwprep/macos.go#L331-L353)、[桌面与光标交换](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/kernel/iokit.cpp#L3639-L3706)及像素格式已有实例 | Windows 共享表面、键鼠事件与呈现仍需独立实现。缺少 Metal 设备时 WindowServer 是否会出帧还要验证 |
 
-例如，iDroid 维护者记录了 macOS 27 的部分设置面板会等待特定服务的 XPC 回复。删掉这些服务会使面板挂起，保留其 Mach 服务注册并允许按需启动可以避免这项问题。WSM 在遇到相似停顿时，可以先查服务注册、请求与回复，再考虑 CPU 或图形性能。此结论来自特定构建，不能把整份裁剪清单当成所有版本的最小依赖。
+例如，iDroid 维护者记录了 macOS 27 的部分设置面板会等待特定服务的 XPC 回复。删掉这些服务会使面板挂起，保留其 Mach 服务注册并允许按需启动可以避免这项问题。WSM 在遇到相似停顿时，可以先查服务注册、请求与回复，再考虑 CPU 或图形性能。不过这份裁剪清单对应的是特定版本，不能直接当成所有 macOS 版本的通用最小依赖。
 
 ## 2. 可以转成验收标准的证据
 
@@ -28,7 +28,7 @@
 | [用户事件](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tests/abi/expected/kquser.txt) | 注册时带 EV_CLEAR，两次轮询得到 1、0。仅更新时添加该标志，得到 1、1 | 注册和更新必须分别测试 |
 | [信号量](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/tests/abi/expected/semaphore.txt#L45) | 重复销毁时 Mac 记录为 268435466，iKernel 记录为 15 | 要区分消息发送阶段与对象处理阶段的失败。优先核对目标 XNU 的行为 |
 
-另有 [BSD 与 Mach 名称表](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/kernel/gen/trap_names.inc)和 [MIG 消息表](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/kernel/gen/mig_names.inc)。固定版本有 457 个命名 BSD 槽位、62 个命名 Mach 槽位和 367 个 MIG ID。MIG 表中仍有 7 项名称是未展开的宏。按子系统和编号核对，保留缺项与冲突。名称表适合诊断，不能推导已实现的功能数量或启动所需的最小集合。
+另有 [BSD 与 Mach 名称表](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/kernel/gen/trap_names.inc)和 [MIG 消息表](https://github.com/tiann/iDroid/blob/834398f123d02d449437b4c7cfeef511346d1b64/kernel/gen/mig_names.inc)。固定版本有 457 个命名 BSD 槽位、62 个命名 Mach 槽位和 367 个 MIG ID。MIG 表中仍有 7 项名称是未展开的宏。按子系统和编号核对，保留缺项与冲突。这些名称表主要用来辅助日志诊断，不能拿来推算实际已实现的功能量或启动所需的最小接口集。
 
 ## 3. 正式实现时如何分工
 

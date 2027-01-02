@@ -1,12 +1,12 @@
 # WSM 开发路线图与阶段规划（Phase 0 – Phase 6）
 
-[总体设计](02-design.md) · [技术调研](01-research.md) · [架构取舍](05-tradeoffs.md) · [iDroid 参考范围](06-idroid.md)
+[总体设计](02-design.md) · [技术调研](01-research.md) · [架构取舍](05-tradeoffs.md) · [iDroid 参考范围](06-idroid.md) · [回归测试](testing.md)
 
-**项目目标**：在 Windows x64 上通过用户态兼容层与 AArch64→x86_64 动态翻译，运行用户自备的 Apple Silicon 版 macOS 官方固件（IPSW），完整启动 `launchd`、系统守护进程与 `WindowServer`，在原生 Windows 窗口中呈现可交互的 macOS 桌面（Finder、Dock、Terminal）。
+**项目目标**：在 Windows x64 上通过用户态兼容层与 AArch64→x86_64 动态翻译，运行从官方 Apple Silicon macOS 固件（IPSW）提取的用户空间程序，完整启动 `launchd`、系统守护进程与 `WindowServer`，在原生 Windows 窗口中呈现可交互的 macOS 桌面（Finder、Dock、Terminal）。
 
 **核心约束**：
-- **固件依赖**：正式运行依赖用户提供的官方 macOS ARM64 IPSW 固件（提取 `dyld`、`dyld_shared_cache`、系统二进制与框架）；WSM 仓库本身不包含任何 Apple 专有代码或二进制文件。
-- **独立实现**：借鉴 iDroid（`fwprep` + `ikernel`）与 Apfelkern 的架构经验，使用 Rust 独立实现 Windows 运行时、Darwin 兼容层与转译器适配。
+- 运行 macOS 程序需要官方 IPSW 或已准备的运行目录，可通过[启动器固件库](../launcher/README.md#固件库)下载、导入或关联。WSM 仓库不包含 Apple 专有代码或二进制文件。
+- WSM 借鉴 iDroid（`fwprep` + `ikernel`）与 Apfelkern 的架构经验，使用 Rust 独立实现 Windows 运行时、Darwin 兼容层与转译器适配。
 
 ---
 
@@ -24,6 +24,8 @@
 
 ## 2. 里程碑总览
 
+Phase 0 至 Phase 5 已通过相应的阶段验收。Phase 5 的图形登录测试使用预置账户。后续[独立桌面验证](08-launcher.md#6-首次设置决定能否日用)还覆盖了空数据卷建号及同一会话内的重新登录。WinUI 首次设置、冷启动登录和多实例验收见[日常使用的交付标准](08-launcher.md#7-日常使用的交付标准)。
+
 | 阶段 | 名称 | 核心目标 | 关键验收产物 |
 |---|---|---|---|
 | **Phase 0** | 执行器原型（已完成） | 验证 A64 解码、解释器与基础 x86-64 JIT 块缓存一致性 | `src/arm.rs`、`src/jit.rs`、`tests/execution.rs` 双执行器差分通过 |
@@ -38,25 +40,24 @@
 
 ## 3. 各阶段详细拆解
 
-### Phase 0：执行器原型（当前状态：已完成）
+### Phase 0：执行器原型（已完成）
 - **已完成工作**：
   - 实现基础 A64 指令解码器与单步解释器（`src/arm.rs`）。
   - 实现基于 `iced-x86` 的基本块 JIT 编译器与 Win64 ABI 边界切换（`src/jit.rs`）。
   - 实现单任务 `svc #0x80` 分派器，覆盖基础 `write`/`exit`/`getpid` 与同任务内联 `mach_msg`（`src/darwin.rs`）。
-- **遗留局限**：代码区与数据区分离、不支持真实 Mach-O 格式、仅单任务单线程。
+- 这个阶段的原型将代码区与数据区分离，仅支持单任务单线程。后续阶段加入了 Mach-O 装载和多进程支持。
 
 ---
 
 ### Phase 1：固件准备工具链（`wsm-fwprep`）
-参照 iDroid `tools/fwprep`（`macos.go`、`cache.go`、`registry.go`、`data.go`）设计离线预处理管线，将官方 IPSW 转换为 Windows 可直接映射的根文件系统：
-1. **IPSW 与 AEA/APFS 解包（`fwprep install`）**：
-   - 解析 `BuildManifest.plist`，定位 `System` 卷与 `Cryptex1,SystemOS`（`.dmg.aea`）。
+[固件准备工具](firmware.md)参考 iDroid `tools/fwprep` 的处理流程，在本地将官方 IPSW 转换为运行目录。加密镜像缺少所需材料时，工具会联网从 Apple 获取。
+1. **IPSW 与 AEA/APFS 解包（`wsm-fwprep install`）**
+   - 解析 `BuildManifest.plist`，定位系统卷、System Cryptex、可选 App Cryptex 和对应的信任缓存。
    - 实现 AEA 镜像解密与只读 APFS 卷提取，还原 macOS 目录树与符号链接（在 Windows NTFS 上妥善处理大小写敏感与符号链接权限）。
-2. **dyld 共享缓存预处理（`fwprep cache`）**：
+2. **dyld 共享缓存预处理**
    - 读取 `dyld_shared_cache_arm64e` 及子缓存（subcaches），将其预先 rebase 至固定基址（`slide 0`）。
-   - 扫描并重写线程局部存储（TLS）寄存器读取指令（适配宿主维护的 `TPIDRRO_EL0` / `TPIDR_EL0` 模拟槽位）。
-   - 剥离或重写指针认证（PAC）签名/验证指令（`PAC*` / `AUT*` / `BLRAA` / `RETAA`），使 arm64e 二进制可在无硬件 PAuth 密钥下按普通指针语义执行。
-3. **IOKit 设备注册表与 Data 卷生成（`fwprep registry` & `fwprep data`）**：
+   - `wsm-fwprep install` 默认保留 TLS 和指针认证指令，由 Dynarmic 直接执行。独立的 `wsm-fwprep cache` 子命令仍采用旧的静态改写路径。原始缓存保留认证信息，运行时核对预处理副本后按进程生成签名，详见 [arm64e 装载与认证](03-translator.md#arm64e-装载与认证)。
+3. **IOKit 设备注册表与 Data 卷生成（`wsm-fwprep registry` 和 `wsm-fwprep data`）**
    - 从 IPSW 提取目标 Mac 机型（如 `MacBookAir10,1`）的 DeviceTree，编译生成二进制 `registry.bin`，注入虚拟显示帧缓冲与 HID 设备节点。
    - 初始化可写的 `Data` 目录（`/private/var`）。新卷的 `overrides.plist` 和 `disabled.plist` 均为空字典，服务按固件原有策略启动。再次初始化时保留已有的服务设置和 `WindowServer` 偏好。
 - **Phase 1 验收标准**：
@@ -77,7 +78,7 @@
    - 按 macOS ABI 构造初始用户栈（`argc`、`argv`、`envp`、`apple[]` 向量含 `executable_path`、缓存 UUID 等），跳转至 `dyld` 入口执行。
 - **Phase 2 验收标准**：
   - 使用苹果官方固件中的 `/usr/lib/dyld` 与 `libSystem.B.dylib`，成功装载并执行固件自带的动态链接命令行程序（如 `/bin/echo hello`、`/bin/pwd`），输出正确且退出码为 0。
-  - **2026-12-18 验证记录**　Windows x64 与 macOS 27.3（26C62）通过 [真实固件回归](../tests/phase2_firmware.rs)，覆盖 `echo`、`pwd` 和 `ls`。按 [README](../README.md#phase-2-发布验收) 复测。静态 `LC_UNIXTHREAD` 的入口栈和执行由[合成测试](../tests/loader_semantics.rs)覆盖，尚未验证官方静态 CLI。
+  - **2026-12-18 验证记录**　Windows x64 与 macOS 27.3（26C62）通过 [真实固件回归](../tests/phase2_firmware.rs)，覆盖 `echo`、`pwd` 和 `ls`。按[固件命令行测试](testing.md#固件命令行测试)复测。静态 `LC_UNIXTHREAD` 的入口栈和执行由[合成测试](../tests/loader_semantics.rs)覆盖，尚未验证官方静态 CLI。
 
 ---
 
@@ -93,7 +94,7 @@
 - **Phase 3 验收标准**：
   - 运行双进程 IPC 测试套件：进程 A 向进程 B 传递端口发送权与 16 MiB OOL 共享内存块；强杀进程 B 后，进程 A 准确收到 `DEAD_NAME` 通知且无内存/句柄泄漏。
   - 复现并 100% 通过 iDroid `tests/abi/` 中的端口集（portsets）与信号量（semaphore）边界测试用例。
-  - **2026-12-18 验证记录**　Windows x64 上的[双进程测试](../tests/phase3_ipc.rs)通过三轮 16 MiB 共享、反向写入、强杀与回收检查。[ABI 复测](../tests/phase3_abi.rs)通过端口集 18/18 和信号量 45/45 条观测。采用固定版本 `834398f` 的 macOS 预期值，按[README](../README.md#phase-3-跨任务-mach-ipc-验收)复测。
+  - **2026-12-18 验证记录**　Windows x64 上的[双进程测试](../tests/phase3_ipc.rs)通过三轮 16 MiB 共享、反向写入、强杀与回收检查。[ABI 复测](../tests/phase3_abi.rs)通过端口集 18/18 和信号量 45/45 条观测。采用固定版本 `834398f` 的 macOS 预期值，按[跨任务通信测试](testing.md#跨任务通信)复测。
 
 ---
 
@@ -109,7 +110,7 @@
    - 映射 `launchd` 为客体 PID 1，提供特权引导端口（Bootstrap Port）与 `sysctl` 硬件/内核查询表。
 - **Phase 4 验收标准**：
   - 真实 `launchd` 启动并保持存活，成功拉起 `xpcproxy`、`notifyd`、`configd`、`opendirectoryd` 等基础后台服务，完成一次跨进程 XPC 服务查找与消息往返。
-  - **2026-12-18 验证记录**　Windows x64 上使用本地 27.3（26C62，j313ap）固件通过[启动与 XPC 集成测试](../tests/phase4_firmware.rs)。`xpcproxy` 在原 PID 上切换到上述三个服务。独立的 `notifyutil` 查找通知服务、写入并读回状态值 `4198461`，收到一次通知。为控制宿主内存，PID 1 仅加载三个核心作业，`notifyd` 设为加载时启动。范围及复测方法见 [README](../README.md#phase-4-核心服务启动与-xpc-验收)。
+  - **2026-12-18 验证记录**　Windows x64 上使用本地 27.3（26C62，j313ap）固件通过[启动与 XPC 集成测试](../tests/phase4_firmware.rs)。`xpcproxy` 在原 PID 上切换到上述三个服务。独立的 `notifyutil` 查找通知服务、写入并读回状态值 `4198461`，收到一次通知。为控制宿主内存，PID 1 仅加载三个核心作业，`notifyd` 设为加载时启动。范围及复测方法见[启动与 XPC 测试](testing.md#启动与-xpc)。
 
 ---
 
@@ -148,7 +149,7 @@
 
 ### Phase 6：完整桌面交互与性能优化
 
-桌面开发以精简服务集为基线，不再继续优化完整服务集的图形登录。借鉴 iDroid 的三级策略，核心服务正常启动，普通服务按需启动，无法兼容的服务彻底禁用。详见[图形登录实测与精简服务集三级策略](phase5-login-services.md)。
+图形桌面默认使用[三级服务策略](phase5-login-services.md)，保留精简和完整服务集作为对照。
 
 实现可用的 macOS 桌面应用环境，并完成性能基准评估与编译器优化：
 1. **桌面核心组件与网络/音频桥接**：

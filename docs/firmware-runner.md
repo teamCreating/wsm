@@ -14,7 +14,7 @@ teamCreating/wsm/.github/workflows/firmware.yml@refs/heads/main
 
 ## 准备专用 Windows 桌面
 
-使用独立的非管理员账户，安装 x64 PowerShell 7.2 或以上版本、Git、Rustup、CMake、Visual Studio C++ 构建工具、Windows SDK 和显卡驱动。工作流会安装 Rust 1.90.0 MSVC x64 工具链。准备好 [WSM 固件目录](../README.md) 和 [Reims 图形后端](reims-vgpu.md#构建与复测)，保留 DLL 旁边的 `GPUBundles`。请把两者放在 runner 目录之外，以免被检出清理覆盖。
+使用独立的非管理员账户，安装 x64 PowerShell 7.2 或以上版本、Git、Rustup、CMake、Visual Studio C++ 构建工具、Windows SDK 和显卡驱动。工作流会安装 Rust 1.90.0 MSVC x64 工具链。准备好 [WSM 固件目录](firmware.md) 和 [Reims 图形后端](reims-vgpu.md#构建与复测)，保留 DLL 旁边的 `GPUBundles`。请把两者放在 runner 目录之外，以免被检出清理覆盖。
 
 在可信的 WSM 检出根目录打开 PowerShell 7。将下例路径替换成机器上的实际路径。为避免 MSVC 的路径长度限制，使用短的 runner 路径。
 

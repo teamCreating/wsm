@@ -4,6 +4,7 @@ use super::*;
 use crate::ipc::DisplayMode;
 use crate::ipc::disk::Container;
 use plist::{Dictionary, Value, XmlWriteOptions};
+use std::path::Path;
 
 pub(super) fn available(i: usize) -> bool {
     i < NODES.len() && (i != 7 || std::env::var_os("WSM_REIMS_DLL").is_some_and(|s| !s.is_empty()))
@@ -391,8 +392,17 @@ fn any(v: &Value, check: impl Fn(&Value) -> bool) -> bool {
     }
 }
 
-fn current_properties(i: usize, container: Option<&Container>, mode: DisplayMode) -> Dictionary {
+fn current_properties(
+    i: usize,
+    container: Option<&Container>,
+    mode: DisplayMode,
+    data_dir: &Path,
+) -> Dictionary {
     let mut props = snapshot(i, mode);
+    if i == DATA_VOLUME {
+        let uuid = wsm_fwprep::cache::dsc::format_uuid(&data_volume_uuid(data_dir));
+        props.insert("UUID".into(), uuid.to_ascii_uppercase().into());
+    }
     if let Some(container) = container {
         if i == DISK_MEDIA {
             props.insert("Content".into(), "Apple_APFS".into());
@@ -415,14 +425,15 @@ pub(super) fn accepts_with_container(
     query: &Dictionary,
     container: &impl Fn() -> Option<Container>,
     mode: DisplayMode,
+    data_dir: &Path,
 ) -> bool {
     // Service discovery usually only checks class and name. Avoid building
     // full timing and colour dictionaries for those queries.
     let props = std::cell::LazyCell::new(|| {
         if matches!(i, DISK_MEDIA..=APFS_VOLUME) {
-            current_properties(i, container().as_ref(), mode)
+            current_properties(i, container().as_ref(), mode, data_dir)
         } else {
-            snapshot(i, mode)
+            current_properties(i, None, mode, data_dir)
         }
     });
     query.iter().all(|(key, v)| match key.as_str() {
@@ -452,6 +463,7 @@ pub(super) fn accepts_with_container(
                         parent,
                         container,
                         mode,
+                        data_dir,
                     )
                 })
         }
@@ -465,9 +477,14 @@ pub(super) fn accepts_with_container(
     })
 }
 
-pub(super) fn matching_services(query: &Dictionary, mode: DisplayMode) -> Vec<usize> {
-    SERVICES.into_iter()
-        .filter(|&i| available(i) && accepts_with_container(i, query, &|| None, mode))
+pub(super) fn matching_services(
+    query: &Dictionary,
+    mode: DisplayMode,
+    data_dir: &Path,
+) -> Vec<usize> {
+    SERVICES
+        .into_iter()
+        .filter(|&i| available(i) && accepts_with_container(i, query, &|| None, mode, data_dir))
         .collect()
 }
 
@@ -516,7 +533,14 @@ fn write_object(out: &mut Vec<u8>, value: &Value, last: bool) -> Result<(), u32>
 
 #[cfg(test)]
 pub(super) fn properties(i: usize, key: Option<&str>, binary: bool) -> Result<Vec<u8>, u32> {
-    entry_properties(i, key, binary, None, DisplayMode::default())
+    entry_properties(
+        i,
+        key,
+        binary,
+        None,
+        DisplayMode::default(),
+        Path::new("Data"),
+    )
 }
 
 pub(super) fn entry_properties(
@@ -525,11 +549,12 @@ pub(super) fn entry_properties(
     binary: bool,
     container: Option<&Container>,
     mode: DisplayMode,
+    data_dir: &Path,
 ) -> Result<Vec<u8>, u32> {
     if !available(i) {
         return Err(NOT_FOUND);
     }
-    let mut props = current_properties(i, container, mode);
+    let mut props = current_properties(i, container, mode, data_dir);
     let value = match key {
         None => Value::Dictionary(props),
         Some(k) => props.remove(k).ok_or(NOT_FOUND)?,
@@ -552,11 +577,17 @@ mod tests {
     use super::*;
 
     fn matches(query: &Dictionary) -> Vec<usize> {
-        matching_services(query, DisplayMode::default())
+        matching_services(query, DisplayMode::default(), Path::new("Data"))
     }
 
     fn accepts(i: usize, query: &Dictionary) -> bool {
-        accepts_with_container(i, query, &|| None, DisplayMode::default())
+        accepts_with_container(
+            i,
+            query,
+            &|| None,
+            DisplayMode::default(),
+            Path::new("Data"),
+        )
     }
 
     #[test]
@@ -578,7 +609,13 @@ mod tests {
         assert_eq!(props["RoleValue"].as_unsigned_integer(), Some(0x40));
         assert_eq!(props["BSD Minor"].as_unsigned_integer(), Some(2));
         assert_eq!(props["Removable"].as_boolean(), Some(false));
+        assert_eq!(props["Encrypted"].as_boolean(), Some(false));
         assert!(!snapshot(DATA_DEVICE, DisplayMode::default()).contains_key("DiskImageURL"));
+        let data = properties(DATA_VOLUME, None, true).unwrap();
+        let props = codec::dictionary(&data).unwrap();
+        let query = dict([("UUID", props["UUID"].clone())]);
+        assert_eq!(matches(&query), [DATA_VOLUME]);
+        assert!(matching_services(&query, DisplayMode::default(), Path::new("Other")).is_empty());
     }
 
     #[test]
@@ -606,13 +643,23 @@ mod tests {
         let formatted = dict([("Content", "Apple_APFS".into()), ("Leaf", false.into())]);
         let query = dict([("IOPropertyMatch", formatted.into())]);
         assert!(!accepts(DISK_MEDIA, &query));
-        assert!(accepts_with_container(DISK_MEDIA, &query, &uuid, DisplayMode::default()));
+        let data = Path::new("Data");
+        let mode = DisplayMode::default();
+        assert!(accepts_with_container(
+            DISK_MEDIA, &query, &uuid, mode, data
+        ));
         let parent = dict([("UUID", "test-container".into())]);
         let query = dict([("IOParentMatch", parent.into())]);
-        assert!(accepts_with_container(APFS_CONTAINER, &query, &uuid, DisplayMode::default()));
+        assert!(accepts_with_container(
+            APFS_CONTAINER,
+            &query,
+            &uuid,
+            mode,
+            data
+        ));
         assert!(!accepts(APFS_CONTAINER, &query));
         let container = uuid().unwrap();
-        let media = current_properties(APFS_MEDIA, Some(&container), DisplayMode::default());
+        let media = current_properties(APFS_MEDIA, Some(&container), mode, data);
         assert_eq!(media["UUID"].as_string(), Some("test-container"));
         assert_eq!(media["Whole"].as_boolean(), Some(true));
         assert_eq!(media["Leaf"].as_boolean(), Some(false));
@@ -657,10 +704,11 @@ mod tests {
                 "IOPropertyMatch",
                 dict([("width", w.into()), ("height", h.into())]).into(),
             )]);
-            assert_eq!(matching_services(&query, mode), [4]);
-            assert!(matching_services(&query, DisplayMode::default()).is_empty());
+            let dir = Path::new("Data");
+            assert_eq!(matching_services(&query, mode, dir), [4]);
+            assert!(matches(&query).is_empty());
             for binary in [false, true] {
-                let data = entry_properties(4, None, binary, None, mode).unwrap();
+                let data = entry_properties(4, None, binary, None, mode, dir).unwrap();
                 let props = codec::dictionary(&data).unwrap();
                 assert_eq!(props["bytes-per-row"], Value::from(w * 4));
                 assert_eq!(
@@ -676,7 +724,7 @@ mod tests {
                     assert_eq!(fields["Active"], Value::from(pixels));
                     assert!(fields["Total"].as_unsigned_integer().unwrap() > u64::from(pixels));
                 }
-                let chosen = entry_properties(10, None, binary, None, mode).unwrap();
+                let chosen = entry_properties(10, None, binary, None, mode, dir).unwrap();
                 assert_eq!(
                     codec::dictionary(&chosen).unwrap()["display-scale"],
                     Value::Data(scale.to_le_bytes().to_vec())
@@ -807,7 +855,10 @@ mod tests {
         for i in (0..NODES.len()).filter(|&i| available(i)) {
             for binary in [false, true] {
                 let data = properties(i, None, binary).unwrap();
-                assert_eq!(codec::dictionary(&data).unwrap(), snapshot(i, DisplayMode::default()));
+                assert_eq!(
+                    codec::dictionary(&data).unwrap(),
+                    current_properties(i, None, DisplayMode::default(), Path::new("Data"))
+                );
             }
         }
         let data = properties(2, Some("IORegistryEntryID"), true).unwrap();

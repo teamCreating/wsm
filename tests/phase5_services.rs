@@ -240,10 +240,16 @@ struct Guest {
     data: tempfile::TempDir,
 }
 
+enum Services {
+    Core,
+    LaunchServices,
+    Full,
+}
+
 impl Guest {
     fn boot(full: bool) -> Self {
         Self::boot_with_data(
-            full,
+            if full { Services::Full } else { Services::Core },
             tempfile::tempdir().unwrap(),
             if full {
                 "/usr/sbin/notifyd"
@@ -253,7 +259,7 @@ impl Guest {
         )
     }
 
-    fn boot_with_data(full: bool, data: tempfile::TempDir, ready: &'static str) -> Self {
+    fn boot_with_data(services: Services, data: tempfile::TempDir, ready: &'static str) -> Self {
         let runtime = PathBuf::from(
             std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into()),
         );
@@ -268,17 +274,20 @@ impl Guest {
             std::fs::create_dir_all(data.path().join(dir)).unwrap();
         }
         let daemon = env!("CARGO_BIN_EXE_wsm-sessiond");
-        let session = if full {
-            Session::start_phase5(daemon)
-        } else {
-            Session::start(daemon)
+        let session = match services {
+            Services::Core => Session::start(daemon),
+            Services::LaunchServices | Services::Full => Session::start_phase5(daemon),
         }
         .unwrap();
+        let mut worker = Command::new(env!("CARGO_BIN_EXE_wsm"));
+        worker.env_remove("WSM_LAUNCHSERVICES_PROBE");
+        if matches!(services, Services::LaunchServices) {
+            worker.env("WSM_LAUNCHSERVICES_PROBE", "1");
+        }
         let mut init = session
-            .configure(&mut Command::new(env!("CARGO_BIN_EXE_wsm")))
+            .configure(&mut worker)
             .env("WSM_DATA_DIR", data.path())
             .env_remove("WSM_REIMS_DLL")
-            .env_remove("WSM_LAUNCHSERVICES_PROBE")
             .args(["run", "--runtime"])
             .arg(&runtime)
             .args(["--trace-exec", "/sbin/launchd"])
@@ -381,11 +390,55 @@ impl Guest {
 
 #[test]
 #[ignore = "boots local Apple firmware with a disposable directory record"]
+fn directory_password_creation() {
+    let data = tempfile::tempdir().unwrap();
+    // Enable the virtual disk services without booting a graphical session.
+    let mut guest = Guest::boot_with_data(
+        Services::LaunchServices,
+        data,
+        "/usr/libexec/opendirectoryd",
+    );
+    let dscl = "/usr/bin/dscl";
+    let record = "/Users/wsmnew";
+    for (key, value) in [
+        ("UniqueID", "501"),
+        ("PrimaryGroupID", "20"),
+        ("NFSHomeDirectory", "/Users/wsmnew"),
+        ("UserShell", "/bin/zsh"),
+    ] {
+        guest.command(&[dscl, ".", "-create", record, key, value], "");
+    }
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).unwrap();
+    let password = format!("Tmp!{:032x}", u128::from_le_bytes(bytes));
+    guest.command(&[dscl, ".", "-passwd", record, &password], "");
+    let path = guest
+        .data
+        .path()
+        .join("private/var/db/dslocal/nodes/Default/users/wsmnew.plist");
+    let user = plist::Value::from_file(path).unwrap();
+    assert!(
+        user.as_dictionary()
+            .and_then(|d| d.get("ShadowHashData"))
+            .and_then(plist::Value::as_array)
+            .and_then(|values| values.first())
+            .and_then(plist::Value::as_data)
+            .is_some_and(|data| !data.is_empty())
+    );
+    let auth =
+        |pass: &str, code| guest.run_client(&[dscl, ".", "-authonly", "wsmnew", pass], "", code);
+    assert!(auth(&password, 0).trim().is_empty());
+    assert!(auth(&format!("{password}x"), 10).contains("(-14090, eDSAuthFailed)"));
+    assert!(guest.init.try_wait().unwrap().is_none());
+}
+
+#[test]
+#[ignore = "boots local Apple firmware with a disposable directory record"]
 fn directory_authentication() {
     let data = tempfile::tempdir().unwrap();
     let runtime = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
     let password = directory::local_user(&data, &runtime);
-    let mut guest = Guest::boot_with_data(false, data, "/usr/libexec/opendirectoryd");
+    let mut guest = Guest::boot_with_data(Services::Core, data, "/usr/libexec/opendirectoryd");
     let dscl = "/usr/bin/dscl";
     let user = guest.command(&["/usr/bin/id", "wsmtest"], "");
     assert!(

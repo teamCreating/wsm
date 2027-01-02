@@ -132,6 +132,9 @@ const DEMAND_AGENTS: &[&str] = &[
     "com.apple.mbbackgrounduseragent",
     "com.apple.mbfloagent",
     "com.apple.mbuseragent",
+    // AuthKit requests com.apple.ak.auth.xpc from the new Aqua session
+    // even if the user chooses to set up their Apple Account later.
+    "com.apple.akd",
     "com.apple.FontRegistryUIAgent",
     "com.apple.FontValidator",
     "com.apple.FontWorker",
@@ -1096,6 +1099,8 @@ mod tests {
         let profile = Profile::TieredGraphics;
         for (dir, name, visible) in [
             (AGENTS, "com.apple.wallpaper", true),
+            (AGENTS, "com.apple.akd", true),
+            (DAEMONS, "com.apple.akd", false),
             (AGENTS, "com.apple.quicklook.ThumbnailsAgent", true),
             (DAEMONS, "com.apple.InstallerProgress", true),
             (DAEMONS, "com.apple.FileCoordination", true),
@@ -1129,7 +1134,7 @@ mod tests {
         let jobs = registry.as_dictionary().unwrap()["LaunchDaemons"]
             .as_dictionary()
             .unwrap();
-        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs.len(), 5);
         for (path, job) in jobs {
             assert_eq!(job, &expected, "{path}");
             assert_eq!(job, &profile_view(profile, path, &source).unwrap());

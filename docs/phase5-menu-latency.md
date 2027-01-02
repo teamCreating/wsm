@@ -4,7 +4,7 @@
 
 2026-12-29，macOS 26C62，1920×1080，Windows x64，Ryzen 5 5600，16 GiB 内存。源码基准为 WSM `014bce7`、Dynarmic `47c2f42`、reims-vGPU `85d71eb`。本文根据已有日志、诊断栈和源码分析可行性，候选方案尚未逐项实测。
 
-**目标是预热后两个菜单各 6 次均在 1000 ms 内展开。已有完整实验合计 0/12 达标。** 建议先分别验证匿名页回收和 GPU 内存按需提交，再评估 Dynarmic 的访存与间接分支开销。现有数据不足以预测单项优化能缩短多少毫秒。
+**目标是预热后两个菜单各 6 次均在 1000 ms 内展开，但已有完整实验中尚无一次达标（0/12）。** 建议先分别验证匿名页回收和 GPU 内存按需提交，再评估 Dynarmic 的访存与间接分支开销。具体每项优化能省下多少毫秒，还需要实际测量才能知道。
 
 ## 1. 测量结果与适用范围
 
@@ -23,7 +23,7 @@
 
 原始基线 `baseline.log` 的两个菜单预热及关闭用时 38.946 秒，第一次正式点击苹果菜单在 90 秒内未检测到响应，无法计算正式基线。上表来自 `burst.log`，该轮预热及关闭用时 9.795 秒，菜单文字、关闭和计算器读数校验均通过。
 
-该实验同时包含 JIT 代码区增量提交、寄存器读写消除、返回地址预测和输入后的后台进程等待。后台等待随后已撤销。表中数据只适用于当时的组合版本，无法归因到其中某一项，也不能代表撤销等待后的版本。不同历史会话使用过不同的 LaunchServices 缓存，不宜直接计算加速比。
+该实验同时包含 JIT 代码区增量提交、寄存器读写消除、返回地址预测和输入后的后台进程等待（后台等待随后已撤销）。因此表中数据只反映当时这套组合版本，没法拆开归因到某一项改动，也不能直接代表撤销等待后的表现。另外，不同历史会话用过不同的 LaunchServices 缓存，也不适合直接对比计算加速比。
 
 ### 计时与等待
 
@@ -40,7 +40,7 @@
 
 ## 2. 内存压力与 CPU 活动
 
-从预热关闭截图到最后一次正式展开截图，约 38.5 秒内，宿主可用物理内存的最低值为 **9 MiB**，中位数为 **256 MiB**，最高值为 **713 MiB**。最后三次点击附近的可用内存最低值均超过 400 MiB，耗时仍为 1231 至 1370 ms。内存压力值得处理，现有记录无法说明消除换页后能否达到一秒目标。
+从预热关闭截图到最后一次正式展开截图，约 38.5 秒内，宿主可用物理内存的最低值为 **9 MiB**，中位数为 **256 MiB**，最高值为 **713 MiB**。最后三次点击附近的可用内存最低值均超过 400 MiB，耗时仍为 1231 至 1370 ms。内存压力确实值得优化，但仅凭目前的数据还看不出消除换页后能不能压进 1 秒。
 
 | 宿主进程 | 12 次打开期间 | 相邻打开之间（含截图、关闭等操作） |
 |---|---:|---:|
@@ -76,7 +76,7 @@
 | malloc 释放小块中的空闲页 | 6 | 返回地址 `0x181ed219c`，下游 `0x181ead314` 设置 `w2 = 7` |
 | Finder 的 AttributeGraph 重新使用页面 | 1 | 返回地址 `0x19368016c`，调用者传入 0，`make_pages_reusable` 选择 8 |
 
-59 个释放样本来自其他服务进程，说明可以从后台服务的内存占用入手。栈样本比例不能外推为全部调用的参数分布。多次请求还可能覆盖同一页，不能将调用次数乘以页大小估算收益。
+59 个释放样本来自其他服务进程，说明可以从后台服务的内存占用入手。不过栈样本比例不代表全部调用的参数分布，而且多次请求可能落在同一页上，不能简单把调用次数乘以页大小来估算节省量。
 
 ### Windows 上的实现边界
 
@@ -91,7 +91,7 @@
 
 [WSM 按进程创建图形设备](../crates/wsm-vgpu/bridge/control.rs#L32)。reims-vGPU 的 [BAR2 大小为 1 GiB](https://github.com/steelbrain/reims-vgpu/blob/85d71eb0220e3e71d7670c792057a36fe324b54c/crates/reims-vgpu-graphics/src/device.rs#L343)。Windows 路径由 [Region::with_tail](https://github.com/steelbrain/reims-vgpu/blob/85d71eb0220e3e71d7670c792057a36fe324b54c/crates/reims-vgpu-graphics/src/region.rs#L127-L137) 对核心区[一次性提交](https://github.com/steelbrain/reims-vgpu/blob/85d71eb0220e3e71d7670c792057a36fe324b54c/crates/reims-vgpu-graphics/src/region/windows.rs#L18-L43)，额外尾区按需提交。
 
-正式测量前日志累计出现 17 次 `opened RGFX context=1 region=1073741824`。打开次数不能确定同时存活的设备数。[Windows 的 MEM_COMMIT](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) 消耗提交额度，物理页在实际访问时分配。不能据此推算占用了 17 GiB 物理内存。
+正式测量前日志累计出现 17 次 `opened RGFX context=1 region=1073741824`。这里的打开次数不等于同时存活的设备数；另外，[Windows 的 MEM_COMMIT](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) 消耗的是提交额度，物理页要到实际访问时才分配，所以不能直接按此推算占用了 17 GiB 物理内存。
 
 建议保留 BAR2 的完整长度和稳定基址，预先提交控制环、设备信息、扫描输出和光标等固定区域。在[授权或共享块](../crates/wsm-vgpu/bridge/control.rs#L195)之前提交对应范围，失败时回滚。回收要等释放成功、[客体映射撤销](../src/runtime/mach/iokit/rgfx.rs#L459)且异步命令、队列和其他引用全部结束。先记录实际授权峰值，再估算可节省的提交量。
 
@@ -108,16 +108,16 @@
 
 ## 5. Dynarmic 的 x86-64 热点
 
-以下占比来自较早版本的高频客体 PC 采样 `edges200-hot.txt`。Finder 有 21774 个样本，WindowServer 有 29482 个。客体 PC 分布只能用于选取研究对象，无法代替本次实验的宿主 CPU 耗时或端到端加速比。
+以下占比来自较早版本的高频客体 PC 采样 `edges200-hot.txt`。Finder 有 21774 个样本，WindowServer 有 29482 个。这份客体 PC 分布只用来挑出热点研究对象，并不代表本次实验的宿主 CPU 耗时或端到端加速比。
 
 | 进程 | 主要模块及采样占比 |
 |---|---|
 | Finder | CoreFoundation 21.11%，两个 libobjcMsgSend 合计 18.87%，libobjc.A 15.75%，malloc 8.62%，SwiftCore 6.20%，QuartzCore 5.58%，AppKit 5.08% |
 | WindowServer | QuartzCore 20.82%，malloc 14.92%，CoreFoundation 13.69%，libsystem_platform 11.65%。其中 `__platform_memmove` 占总样本的 8.42% |
 
-**成对访存。** 26C62 的热点 `0x1855eadb8` 位于每轮搬运 32 字节的 `STNP/LDNP` 循环。[前端](../vendor/dynarmic/src/dynarmic/frontend/A64/translate/impl/load_store_no_allocate_pair.cpp#L18)将其交给[成对访存翻译](../vendor/dynarmic/src/dynarmic/frontend/A64/translate/impl/load_store_register_pair.cpp#L124-L130)，每条指令拆成两次访存。[x86-64 页表路径](../vendor/dynarmic/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc#L168)分别查询地址。可试验同页内共用一次地址及权限检查，保留原访问顺序。跨页、特殊映射和异常继续走原路径，核对故障 PC、寄存器及故障前已完成的写入。
+**成对访存。** 26C62 的热点 `0x1855eadb8` 位于每轮搬运 32 字节的 `STNP/LDNP` 循环。[前端](https://github.com/yushu789/dynarmic/blob/47c2f4228f5ca99f4dafbcce0382b00275149ae5/src/dynarmic/frontend/A64/translate/impl/load_store_no_allocate_pair.cpp#L18)将其交给[成对访存翻译](https://github.com/yushu789/dynarmic/blob/47c2f4228f5ca99f4dafbcce0382b00275149ae5/src/dynarmic/frontend/A64/translate/impl/load_store_register_pair.cpp#L124-L130)，每条指令拆成两次访存。[x86-64 页表路径](https://github.com/yushu789/dynarmic/blob/47c2f4228f5ca99f4dafbcce0382b00275149ae5/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc#L168)分别查询地址。可试验同页内共用一次地址及权限检查，保留原访问顺序。跨页、特殊映射和异常继续走原路径，核对故障 PC、寄存器及故障前已完成的写入。
 
-**间接分支。** 两处消息发送热点 `0x190000844`、`0x188000844` 所在的 arm64e 路径包含指针认证和不同的选择器散列。[上游手写 objc_msgSend](../vendor/dynarmic/src/dynarmic/backend/x64/a64_emit_x64.cpp#L499)针对模拟器布局，直接解引用地址，不能直接用于 WSM。可先测[通用间接分派](../vendor/dynarmic/src/dynarmic/backend/x64/a64_emit_x64.cpp#L3155)的命中率、失误成本和代码膨胀。保留指针认证、页权限、FPCR、指令预算与代码失效语义。
+**间接分支。** 两处消息发送热点 `0x190000844`、`0x188000844` 所在的 arm64e 路径包含指针认证和不同的选择器散列。[上游手写 objc_msgSend](https://github.com/yushu789/dynarmic/blob/47c2f4228f5ca99f4dafbcce0382b00275149ae5/src/dynarmic/backend/x64/a64_emit_x64.cpp#L499)针对模拟器布局，直接解引用地址，不能直接用于 WSM。可先测[通用间接分派](https://github.com/yushu789/dynarmic/blob/47c2f4228f5ca99f4dafbcce0382b00275149ae5/src/dynarmic/backend/x64/a64_emit_x64.cpp#L3155)的命中率、失误成本和代码膨胀。保留指针认证、页权限、FPCR、指令预算与代码失效语义。
 
 **跨进程代码共享。** [会话缓存](../src/session/blocks.rs#L14)已有 768 MiB 未链接翻译存储。[RestoreBlock](../crates/wsm-dynarmic-sys/cpp/block_cache.inc#L124) 仍把机器码复制到进程私有区并重建链接。每进程 [384 MiB 代码区](../src/dynarmic.rs#L278)按需提交。进一步共享可执行页涉及进程私有回调、线程局部存储、跳转修补和失效同步，先测重复代码的实际驻留量。
 

@@ -20,10 +20,10 @@
 
 注：`login27`、`login28`、`login29`、`login30` 中 `iconservicesagent`（PID 214）均正常启动一次，未复现早期反复崩溃；`MenuBarAgent` 在 `loginwindow` 域注销后均于 `gui/501` 域正常拉起（PID 184/185）。
 
-**目视复核**（以下路径位于被 Git 忽略的 `target/phase5/`）：
+**目视复核**　以下截图路径相对于本机 `target/phase5/`，文件未纳入版本控制。
 
-- [login28 登录页 007163](../target/phase5/login28-20261221-235325-frames/wsm-29848-frame-007163.png)：金门大桥壁纸、顶部时钟、`WSM Test` 账户与空密码框完整。
-- [login28 桌面 008896](../target/phase5/login28-20261221-235325-frames/wsm-29848-frame-008896.png)、[login29 桌面 007834](../target/phase5/login29-20261222-001209-frames/wsm-7072-frame-007834.png) 与 [login30 末帧 008929](../target/phase5/login30-20261222-002905-frames/wsm-17080-frame-008929.bmp)：蓝绿渐变桌面、右上状态区与底部 Dock 均正常显示，**Finder 主目录异常警告弹窗已彻底消失**；但左上角应用菜单栏仍然完全空白，Dock 上仍有部分应用图标呈白色禁止符或问号。
+- login28 登录页 007163（`login28-20261221-235325-frames/wsm-29848-frame-007163.png`）：金门大桥壁纸、顶部时钟、`WSM Test` 账户与空密码框完整。
+- login28 桌面 008896（`login28-20261221-235325-frames/wsm-29848-frame-008896.png`）、login29 桌面 007834（`login29-20261222-001209-frames/wsm-7072-frame-007834.png`）与 login30 末帧 008929（`login30-20261222-002905-frames/wsm-17080-frame-008929.bmp`）：蓝绿渐变桌面、右上状态区与底部 Dock 均正常显示，**Finder 主目录异常警告弹窗已彻底消失**；但左上角应用菜单栏仍然完全空白，Dock 上仍有部分应用图标呈白色禁止符或问号。
 - 按 [`menu_visible`](../tests/phase5_graphics.rs#L670) 重算 1920×1080 原始 BMP：`login28`（008410、008896、009115）、`login29`（007834、008318）与 `login30`（007845、008929）顶部 27 行五分区边缘计数全部为 `[0, 0, 0, 0, 0]`，与画面一致。
 
 ## 二、本轮已解决的问题与回归结果
@@ -40,7 +40,7 @@
 
 1. **VFS 挂载别名与逻辑设备号**：[`src/vfs.rs`](../src/vfs.rs#L80-L118) 定义 `DATA_MOUNT = "/System/Volumes/Data"` 及 4 条 firmlink（`/Users`、`/Library/Preferences`、`/private/tmp`、`/private/var`）；通过 [`canonical_data_alias`](../src/vfs.rs#L95)、[`path_without_firmlink`](../src/vfs.rs#L101) 与 [`data_mount_children`](../src/vfs.rs#L111) 使 `/System/Volumes/Data/...` 与合并路径共享同一可写卷内容与文件 ID，并正确枚举挂载目录项。[`GuestStat::logical_device`](../src/vfs.rs#L160) 对合并路径下的 Data 节点返回 `GUEST_DEV_ROOTFS`，而 [`statfs64`](../src/runtime/files.rs#L451) 与显式物理设备查询保留 `GUEST_DEV_ROOTFS` / `GUEST_DEV_DATA` 的区分。
 2. **`getattrlist` 与 `fsgetpath_ext` / `F_GETPATH`**：[`src/runtime/files/attrs.rs`](../src/runtime/files/attrs.rs#L10-L77) 支持 `COMMON_EXTENDED (0x20)` 与 `RETURN_REALDEV (0x200)`，按请求返回物理设备号或无 firmlink 路径；[`src/runtime.rs`](../src/runtime.rs#L1050) 与 [`sys_fsgetpath`](../src/runtime.rs#L1999) 支持 `fsgetpath_ext` 第 5 参数（`NO_FIRMLINK = 0x80`、`REAL_FSID = 0x200`），配合 [`Vfs::path_for_fsid`](../src/vfs.rs#L405) 和 [`F_GETPATH` / `F_GETPATH_NOFIRMLINK`](../src/runtime.rs#L1818)。
-3. **测试与文档**：在 [`tests/phase4_files.rs`](../tests/phase4_files.rs#L405) 新增 `mounted_data_and_the_home_firmlink_share_one_directory`，[`src/vfs/vault.rs`](../src/vfs/vault.rs#L68) 增加 Data 挂载点同 inode 断言，同步更新 [`docs/04-darwin.md`](04-darwin.md#L80)。
+3. **测试与文档**：在 [`tests/phase4_files.rs`](../tests/phase4_files.rs#L405) 新增 `mounted_data_and_the_home_firmlink_share_one_directory`，[`src/vfs/vault.rs`](../src/vfs/vault.rs#L68) 增加 Data 挂载点同 inode 断言，同步更新 [`docs/04-darwin.md`](04-darwin.md#7-文件与进程派生)。
 
 `login28`–`login30` 全日志均无 `NSFilePath=/System/Volumes/Data/wsmtest`、`invalid path returned by NSFileManager` 或 `_NSAlertPanel` 模态警告。
 
@@ -59,7 +59,7 @@ wsm child error: guest exception code=8 at pc=0x18058c4e4 insn=0xd4360020
 
 1. [`src/runtime.rs`](../src/runtime.rs#L1177) 扩展分派范围为 `301..=308 | 312 => self.sys_psynch(...)`。
 2. [`src/runtime/psynch.rs`](../src/runtime/psynch.rs#L23-L36) 与 [`rwlock`](../src/runtime/psynch.rs#L282)（配合 [`src/runtime/threads.rs`](../src/runtime/threads.rs)）补齐进程内读写锁等待队列（`RwWaitQueue`、`RwHandoff`），支持按 libpthread 保留序号移交锁权、批量唤醒排在下一写者之前的读者、先解锁后入队以及 32 位计数回绕。
-3. [`src/runtime/psynch.rs`](../src/runtime/psynch.rs#L443-L489) 新增 `rwlock_grants_readers_before_the_next_writer` 与 `rwlock_unlock_before_wait_keeps_ticket_order_across_wrap` 单测，同步更新 [`docs/04-darwin.md`](04-darwin.md#L66)。
+3. [`src/runtime/psynch.rs`](../src/runtime/psynch.rs#L443-L489) 新增 `rwlock_grants_readers_before_the_next_writer` 与 `rwlock_unlock_before_wait_keeps_ticket_order_across_wrap` 单测，同步更新 [`docs/04-darwin.md`](04-darwin.md#5-客体线程与工作队列)。
 
 **本轮已运行的无固件回归**（落盘于 `target/phase5/login29-20261222-001209-{psynch,unit}.log`，全部通过；`login30` 仅增加诊断打印，未重跑全套单测）：
 

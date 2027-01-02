@@ -120,6 +120,33 @@ fn exercise(graphics: bool, test: &str) {
         display_device_tree(&mut p, main);
         return;
     }
+    if test == "data_volume_disk_user" {
+        let client = connect(&mut p, main, "AppleAPFSContainer", 0);
+        method(&mut p, client, 0x37, &[], &words(&[0]), 8, 0);
+        assert_eq!(p.vm.read_u64(BUF + 40), Some(1));
+        let list = |p: &mut DarwinProcess| {
+            method(p, client, 0x0e, &[], &words(&[0, 1]), 24, 0);
+            assert_eq!(p.vm.read_u64(BUF + 40), Some(1));
+            let mut uuid = [0; 16];
+            assert!(p.vm.guest_read_bytes(BUF + 48, &mut uuid));
+            uuid
+        };
+        let uuid = list(&mut p);
+        assert_ne!(uuid, [0; 16]);
+        assert_eq!(list(&mut p), uuid);
+        // Invalid slot, wrong count, short buffer and a per-user lookup.
+        for (selector, input, cap) in [
+            (0x37, words(&[1]), 8),
+            (0x0e, words(&[1, 1]), 24),
+            (0x0e, words(&[0, 0]), 24),
+            (0x0e, words(&[0, 1]), 8),
+            (0x0d, vec![0; 24], 520),
+        ] {
+            let body = method_body(selector, &[], &input, cap, 0);
+            assert_eq!(rpc_status(&mut p, client, 2865, &body), 0xe00002c7);
+        }
+        return;
+    }
     let root = connect(&mut p, main, "IOSurfaceRoot", 0);
     let fb = connect(&mut p, main, "IOMobileFramebuffer", 0);
     if test == "swap_waits_for_guest_writer_and_honors_cancel" {
@@ -324,6 +351,11 @@ fn exercise(graphics: bool, test: &str) {
         assert_eq!(p.vm.read_u32(base).is_some(), refs == 1);
     }
     assert!(p.ipc.lookup_surface(id).is_err());
+}
+
+#[test]
+fn data_volume_disk_user() {
+    exercise(false, "data_volume_disk_user")
 }
 
 #[test]

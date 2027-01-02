@@ -18,7 +18,7 @@ Phase 2 的 [DarwinProcess](../src/runtime.rs) 使用统一的 16 KiB `VmSpace` 
 
 正常返回时，BSD 把结果放在 `x0` 并清除 NZCV 的 C 位。失败时置 C 位，`x0` 返回正的 Darwin 错误码。两种情况都清零 `x1`。无效描述符、越界访存、长度超过 `INT_MAX`、未知调用分别返回 `EBADF`、`EFAULT`、`EINVAL`、`ENOSYS`。Mach 只改 `x0`，保留标志位，未实现的陷阱返回 `KERN_NOT_SUPPORTED`。
 
-编号与调用约定参照 Apple XNU 固定提交 `f6217f8` 的 [BSD 调用表](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/syscalls.master)、[ARM64 返回路径](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/dev/arm/systemcalls.c#L468-L531) 和 [Mach 陷阱表](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/syscall_sw.c#L122-L186)。该提交用来核对接口，未确认其与目标系统构建逐项相同。
+编号与调用约定参考 Apple XNU 固定提交 `f6217f8` 的 [BSD 调用表](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/syscalls.master)、[ARM64 返回路径](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/dev/arm/systemcalls.c#L468-L531) 和 [Mach 陷阱表](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/syscall_sw.c#L122-L186)，具体细节与目标系统版本可能存在细微出入。
 
 ## 2. 端口名与权利
 
@@ -79,7 +79,7 @@ Phase 2 的 [DarwinProcess](../src/runtime.rs) 使用统一的 16 KiB `VmSpace` 
 
 ## 7. 文件与进程派生
 
-[GuestVfs](../src/vfs.rs) 从只读 `rootfs/` 和 `fsmeta.bin` 读取系统文件。客体 `/private/var`、`/private/tmp`（含 `/tmp` 别名）、`/Users` 和 `/Library/Preferences` 的写入落在同一运行目录的 `Data/` 下，跨会话保留。通过 `/System/Volumes/Data` 访问这些目录时，仍使用相同的文件 ID 和可写卷内容。合并视图中的 `stat` 和普通文件属性查询返回 System 的逻辑设备 ID。`statfs` 和显式查询物理设备的调用可区分 System 和 Data。`F_GETPATH` 和 `fsgetpath` 默认返回合并后的路径。`F_GETPATH_NOFIRMLINK` 和启用 `FSOPT_NOFIRMLINKPATH` 的 `fsgetpath_ext` 可返回 Data 卷下的路径。
+[GuestVfs](../src/vfs.rs) 从只读 `rootfs/` 和 `fsmeta.bin` 读取系统文件。客体 `/private/var`、`/private/tmp`（含 `/tmp` 别名）、`/Users` 和 `/Library/Preferences` 的写入落在当前会话的可写卷中。普通命令行默认使用运行目录的 `Data/`，`WSM_DATA_DIR` 可覆盖该路径。图形会话按[启动入口](../README.md#数据存放位置)选择独立的持久目录。通过 `/System/Volumes/Data` 访问这些目录时，仍使用相同的文件 ID 和可写卷内容。合并视图中的 `stat` 和普通文件属性查询返回 System 的逻辑设备 ID。`statfs` 和显式查询物理设备的调用可区分 System 和 Data。`F_GETPATH` 和 `fsgetpath` 默认返回合并后的路径。`F_GETPATH_NOFIRMLINK` 和启用 `FSOPT_NOFIRMLINKPATH` 的 `fsgetpath_ext` 可返回 Data 卷下的路径。
 
 新建的客体符号链接使用 Windows 文件的 `:wsm.symlink` 数据流，运行目录所在卷需支持备用数据流。运行时支持文件描述符关闭时机标志 `FD_CLOEXEC`，也支持 `guarded_open_np` 和对应的写入、关闭操作。guard ID 暂未强制校验。
 
@@ -93,8 +93,8 @@ Phase 2 的 [DarwinProcess](../src/runtime.rs) 使用统一的 16 KiB `VmSpace` 
 
 启动时，运行时将固件自带的 `Search.plist` 和 `Contacts.plist` 复制到 `Data/Library/Preferences/OpenDirectory/Configurations`，已有文件保持不变。仅当本地用户和组目录都为空时，才从固件的 `DefaultLocalDB` 初始化这两类记录。
 
-[启动配置](../src/runtime/boot.rs)只作用于 PID 1 的 `/sbin/launchd`。运行时过滤 `/System/Library/xpc/launchd.plist` 中的系统作业和 `LaunchDaemons` 目录枚举，保留 `com.apple.notifyd`、`com.apple.configd`、`com.apple.opendirectoryd`，并在临时 plist 中为 `notifyd` 设置 `RunAtLoad`。其他进程仍读取原始配置。每个作业都需要独立的 Windows 工作进程，限制作业数量可避免在启动时耗尽宿主内存。
+[默认核心服务配置](../src/runtime/boot.rs)只作用于 PID 1 的 `/sbin/launchd`。运行时过滤 `/System/Library/xpc/launchd.plist` 中的系统作业和 `LaunchDaemons` 目录枚举，保留 `com.apple.notifyd`、`com.apple.configd`、`com.apple.opendirectoryd`，并在临时 plist 中为 `notifyd` 设置 `RunAtLoad`。其他进程仍读取原始配置。每个作业都需要独立的 Windows 工作进程，限制作业数量可避免在启动时耗尽宿主内存。
 
 `launchd` 通过 `xpcproxy` 启动服务。同一会话中由宿主直接接入的客户进程继承引导端口。当 PID 1 清空自己的引导端口槽位时，会话服务使用其第一个注册端口。由 `posix_spawn` 创建的子进程则接收父进程准备的端口快照。Mach 消息可附带发送方的审计信息。若服务为接收权登记了备用端口，服务退出时可通过 `MACH_NOTIFY_PORT_DESTROYED` 将接收权和队列交还登记方。
 
-[固件测试](../tests/phase4_firmware.rs)在同一会话中启动独立的 `notifyutil`。它通过 XPC 向 PID 1 查询 `com.apple.system.notification_center`，取得发送权后通过 Mach 消息与 `notifyd` 交互。测试保留一个注册令牌，在写入、读回状态后发布并接收一次通知。最后一个令牌注销后，服务可丢弃该名称的状态。该检查覆盖启动、服务查询、通知往返与进程存活。涉及用户目录解析的 `launchctl print` 尚未验证通过。会话结束时，Windows 作业对象负责回收仍在运行的工作进程和后代，见[会话测试](../tests/phase4_session.rs)。运行命令见 [README](../README.md#phase-4-核心服务启动与-xpc-验收)。
+[固件测试](../tests/phase4_firmware.rs)在同一会话中启动独立的 `notifyutil`。它通过 XPC 向 PID 1 查询 `com.apple.system.notification_center`，取得发送权后通过 Mach 消息与 `notifyd` 交互。测试保留一个注册令牌，在写入、读回状态后发布并接收一次通知。最后一个令牌注销后，服务可丢弃该名称的状态。该检查覆盖启动、服务查询、通知往返与进程存活。[独立的服务查询测试](phase5-services.md#launchctl-查询)在客户端使用本地文件查询用户的条件下，已验证 `launchctl print system` 和 `launchctl print system/com.apple.notifyd`。会话结束时，Windows 作业对象负责回收仍在运行的工作进程和后代，见[会话测试](../tests/phase4_session.rs)。运行命令见[启动与 XPC 测试](testing.md#启动与-xpc)。

@@ -66,6 +66,13 @@ const DATA_DEVICE: usize = 28;
 const DATA_CONTAINER: usize = 29;
 const CONTAINER_PATH: &str = "IOService:/IOBlockStorageDevice/AppleAPFSContainer";
 const DATA_PATH: &str = "IOService:/IOBlockStorageDevice/AppleAPFSContainer/AppleAPFSVolume";
+
+// Like the platform UUID, this identifies the installation across guest
+// processes and boots. It is public metadata and never a login credential.
+fn data_volume_uuid(data: &std::path::Path) -> [u8; 16] {
+    DarwinProcess::installation_uuid(b"WSM Data volume UUID\0", data)
+}
+
 const SERVICES: [usize; 20] = [
     1,
     2,
@@ -300,7 +307,13 @@ impl DarwinProcess {
                 let query = codec::dictionary(data)?;
                 let mode = self.ipc.display_mode()?;
                 let container = std::cell::LazyCell::new(|| self.ipc.disk_container());
-                let result = registry::accepts_with_container(*i, &query, &|| container.clone(), mode);
+                let result = registry::accepts_with_container(
+                    *i,
+                    &query,
+                    &|| container.clone(),
+                    mode,
+                    &self.vfs.data_dir,
+                );
                 Ok(Value(result as u32))
             }
             (2869, Entry(i)) => {
@@ -333,7 +346,7 @@ impl DarwinProcess {
                         | "IOServicePublish"
                         | "IOServiceFirstMatch"
                         | "IOServiceMatched",
-                    ) => registry::matching_services(&query, mode),
+                    ) => registry::matching_services(&query, mode, &self.vfs.data_dir),
                     // A termination iterator must not report all live devices as removed.
                     Some("IOServiceTerminate") => Vec::new(),
                     Some(_) => return Err(BAD),
@@ -345,7 +358,13 @@ impl DarwinProcess {
                         let container = std::cell::LazyCell::new(|| self.ipc.disk_container());
                         (DISK_DEVICE..=APFS_VOLUME)
                             .filter(|&idx| {
-                                registry::accepts_with_container(idx, &query, &|| container.clone(), mode)
+                                registry::accepts_with_container(
+                                    idx,
+                                    &query,
+                                    &|| container.clone(),
+                                    mode,
+                                    &self.vfs.data_dir,
+                                )
                             })
                             .collect::<Vec<_>>()
                     };
@@ -423,6 +442,7 @@ impl DarwinProcess {
                     !matches!(id, 2811 | 2805 | 2855),
                     container.as_ref(),
                     self.ipc.display_mode()?,
+                    &self.vfs.data_dir,
                 )?;
                 let size = data.len() as u64;
                 let buffered = matches!(id, 2888 | 2889);

@@ -93,6 +93,108 @@ fn native_fp16_conversion_executes_following_instructions() {
 }
 
 #[test]
+fn appkit_scroll_work_interval_lifecycle() {
+    let f = Fixture::new();
+    let mut p = f.spawn("/").unwrap();
+    let params = p.ctx.sp - 128;
+    let sample = params + 16;
+    // Language Chooser on 26C62 sends CREATE2 with just WORK_INTERVAL_TYPE_CA_CLIENT.
+    assert!(p.vm.guest_write_bytes(params, &[0; 56]));
+    assert!(p.vm.write_u32(params + 12, 0x3000_0000));
+    let create = [4, 0, params, 16];
+    let before = p.ipc.stats().unwrap().ports;
+    assert_eq!(trap(&mut p, 499, &create), 0);
+    let id = p.vm.read_u64(params).unwrap();
+    assert_ne!(id, 0);
+    assert_eq!(p.vm.read_u32(params + 8), Some(0)); // no join port
+    assert_eq!(p.vm.read_u32(params + 12), Some(0x3000_0000));
+    assert_eq!(trap(&mut p, 499, &create), 37); // EALREADY
+    assert_eq!(trap(&mut p, 499, &[3, id, sample, 39]), 22);
+    assert_eq!(trap(&mut p, 499, &[3, id, 1, 40]), 14);
+    assert_eq!(trap(&mut p, 499, &[2, id + 1, 0, 0]), 22);
+    assert_eq!(trap(&mut p, 499, &[3, id, sample, 40]), 0);
+    assert_eq!(trap(&mut p, 499, &[2, id, 0, 0]), 0);
+    assert_eq!(trap(&mut p, 499, &create), 0);
+    assert_ne!(p.vm.read_u64(params), Some(id));
+    assert_eq!(trap(&mut p, 499, &[3, id, sample, 40]), 22);
+    assert_eq!(trap(&mut p, 499, &[2, id, 0, 0]), 22);
+    assert_eq!(trap(&mut p, 499, &[5, 0, 0, 0]), 0);
+    assert_eq!(p.ipc.stats().unwrap().ports, before);
+}
+
+#[test]
+fn rejected_work_interval_creation_leaves_the_thread_available() {
+    let f = Fixture::new();
+    let mut p = f.spawn("/").unwrap();
+    let params =
+        p.vm.map_anon(0, GUEST_PAGE_SIZE, PROT_READ | PROT_WRITE, false)
+            .unwrap();
+    let create = [4, 0, params, 16];
+    assert_eq!(trap(&mut p, 499, &[4, 0, params, 15]), 22);
+    assert_eq!(trap(&mut p, 499, &[4, 1, params, 16]), 22);
+    assert_eq!(trap(&mut p, 499, &[4, 0, 0, 16]), 22);
+    assert!(p.vm.write_u32(params + 12, 0x2000_0001));
+    assert_eq!(trap(&mut p, 499, &create), 45); // joinable render server
+    assert!(p.vm.write_u32(params + 12, 0x3000_0000));
+    p.vm.protect(params, GUEST_PAGE_SIZE, PROT_READ).unwrap();
+    assert_eq!(trap(&mut p, 499, &create), 14); // copyout failed
+    assert_eq!(p.vm.read_u64(params), Some(0));
+    p.vm.protect(params, GUEST_PAGE_SIZE, PROT_READ | PROT_WRITE)
+        .unwrap();
+    assert_eq!(trap(&mut p, 499, &create), 0);
+}
+
+#[test]
+fn ca_client_interval_is_exclusive_until_its_thread_exits() {
+    let f = Fixture::new();
+    let mut p = f.spawn("/").unwrap();
+    let params = p.ctx.sp - 128;
+    assert!(p.vm.guest_write_bytes(params, &[0; 16]));
+    assert!(p.vm.write_u32(params + 12, 0x3000_0000));
+    let worker = code(
+        &mut p,
+        &[
+            0xaa0103f3, // mov x19,x1 (thread port)
+            0xaa0303e2, // mov x2,x3 (params)
+            mov(0, 4),
+            mov(1, 0),
+            mov(3, 16),
+            mov(16, 499),
+            SVC, // CREATE2, then yield to the main thread
+            mov(0, 0),
+            mov(1, 0),
+            0xaa1303e2, // mov x2,x19
+            mov(3, 0),
+            mov(16, 361),
+            SVC, // terminate without explicitly destroying the interval
+            BRK,
+        ],
+    );
+    register(&mut p, worker);
+    p.ctx.pc = code(
+        &mut p,
+        &[
+            SVC,        // bsdthread_create
+            0xaa0103e2, // mov x2,x1 (params)
+            mov(0, 4),
+            mov(1, 0),
+            mov(3, 16),
+            mov(16, 499),
+            SVC, // competing CREATE2
+            mov(16, 1),
+            SVC,
+        ],
+    );
+    p.ctx.x[16] = 360;
+    p.ctx.x[..5].copy_from_slice(&[0, params, GUEST_PAGE_SIZE, 0, 0]);
+    assert_eq!(p.run().unwrap(), 37); // EALREADY
+    let worker_id = p.vm.read_u64(params).unwrap();
+    assert_ne!(worker_id, 0);
+    assert_eq!(trap(&mut p, 499, &[4, 0, params, 16]), 0);
+    assert_ne!(p.vm.read_u64(params), Some(worker_id));
+}
+
+#[test]
 fn custom_stack_tls_identity_and_termination() {
     let f = Fixture::new();
     let mut p = f.spawn("/").unwrap();

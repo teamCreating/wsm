@@ -26,13 +26,35 @@ $env:WSM_REIMS_DLL = (Resolve-Path .\target\wsm-vgpu\release\wsm_reims.dll).Path
 
 只将 `WSM_REIMS_DLL` 设置为受信任的宿主 DLL 绝对路径。加载器检查版本化入口 `wsm_reims_bgra_v1`，进程运行期间保留库引用。未指定路径时 `Reims::from_env` 返回 `None`。指定路径后，加载失败和 GPU 提交失败均作为错误返回。
 
+## 启动独立桌面
+
+先[准备运行目录](firmware.md)并按上节构建图形后端。在仓库根目录运行 [`.\target\start.bat`](../target/start.bat)。脚本检查 `manifest.json` 和图形 DLL，只编译 Release 版 `wsm` 二进制及其依赖，然后以 `--desktop` 启动 `/sbin/launchd`。它不运行图形测试。保留控制台窗口，启动日志写入 `target\wsm.log`。
+
+若要直接启动同一桌面，先设置上节的 `WSM_REIMS_DLL`，然后执行以下命令。
+
+```powershell
+cargo run --locked --release -- run --runtime .\runtime-out --desktop
+```
+
+| 选项 | 独立桌面的默认行为 |
+| --- | --- |
+| `WSM_RUNTIME_DIR` | 脚本默认使用仓库的 `runtime-out`。直接运行命令时用 `--runtime` 指定。 |
+| `WSM_DATA_DIR` | 默认使用 `%LOCALAPPDATA%\WSM\DesktopData`。可指定运行目录之外的独立可写目录，账户和文件保留在这里。 |
+| `WSM_REIMS_DLL` | 脚本默认使用 `target\wsm-vgpu\release\wsm_reims.dll`。直接调用 `--desktop` 时需显式设置。 |
+| `WSM_DISPLAY_MODE` | [默认模式](../src/ipc/display.rs)为 `1920x1080@1`，即 1920×1080、1 倍缩放。只影响客户机。WinUI 新实例默认在启动时跟随窗口并自动选择倍率。 |
+| `WSM_GRAPHICS_SERVICES` | 默认使用[三级服务管理](phase5-login-services.md)。可用 `minimal` 对照旧精简集，或用 `full` 检查完整清单。 |
+
+首次启动空数据卷时由 macOS 设置助理创建账户，详见[首次设置记录](08-launcher.md#6-首次设置决定能否日用)。持久数据卷以外，每个桌面会话还提供一块 [512 MiB 稀疏内存盘](../src/ipc/disk.rs)和一个临时虚拟 APFS 卷。[临时挂载](../src/vfs/mount.rs)使用宿主临时目录，挂载点由客体请求决定，结束会话后不会保留，也无法导出完整的 APFS 磁盘镜像。
+
 ## 客体 Metal 插件
 
 构建脚本校验上游 `RgfxGate` 镜像的 SHA-256 为 `d0eeddc789d2235d3b5aa2771acf7678ec3a12a1b7e1b746a556226905795339`，随后提取内嵌的通用 Mach-O、Info.plist、协议版本标记和签名资源，存放在 DLL 同级的 `GPUBundles/reims-graphics.bundle`。整个过程不加载内核扩展，不修改固件。
 
-启用 `WSM_PHASE5=1` 且配置了 `WSM_REIMS_DLL` 绝对路径时，客体通过只读路径 `/Library/GPUBundles/reims-graphics.bundle` 访问插件。[RGFX 用户客户端](../src/runtime/mach/iokit/rgfx.rs)管理上下文、共享区、命令队列和完成通知。GPU 写入期间保留 IOSurface 写锁，退役时释放。
+`--desktop` 启动时由[会话服务](../src/session.rs)为工作进程设置 `WSM_SYSTEM_SERVICES=1`。配置 `WSM_REIMS_DLL` 绝对路径后，客体通过只读路径 `/Library/GPUBundles/reims-graphics.bundle` 访问插件。[RGFX 用户客户端](../src/runtime/mach/iokit/rgfx.rs)管理上下文、共享区、命令队列和完成通知。GPU 写入期间保留 IOSurface 写锁，退役时释放。
 
 ## 真实固件验证
+
+26C62 的[隔离会话测试](../tests/phase5_graphics.rs)中，`WindowServer` 通过 reims-vgpu 和 DXGI 呈现了 1920×1080 的登录画面。键鼠登录后进入 `gui/501`，可见 Dock 和访达菜单栏（`Finder File Edit View Go Window Help`）。苹果菜单和访达菜单都能展开并按 Esc 关闭，注销后返回登录界面。
 
 使用本地 26C62 固件、可交互的 Windows 桌面和上文构建的 DLL。探测程序在临时可写卷上建立本地测试账户和安装完成标记，按[三级服务策略](phase5-login-services.md)向 PID 1 提供作业清单，使用客体 launchctl 启动 WindowServer。固件按原始策略启动 logind，由它请求独立的 loginwindow 控制台实例。图形启动会提前拉起 lsd、coreservicesd、cfprefsd 和 trustd。作业注册和按需启动由[系统服务测试](phase5-services.md)另行核对。
 
@@ -139,7 +161,7 @@ try {
 | 展开 Finder 菜单 | 16.49 | 6.81 | 58.7% | 18.31 | 7.93 |
 | 计算器按下数字至读数变化 | 3.62 | 1.95 | 46.2% | 4.41 | 4.24 |
 
-两轮苹果菜单在预热时均有两次未能在 90 秒内确认展开。计算器第一键包含窗口激活，分别耗时 22.77 秒和 10.01 秒。上述耗时均未计入表中。两轮都依次输入 1 到 7，最终读数均为 `1,234,567`。基线通过坐标文件指定显示区，复测自动定位，两个区域的边界相差至多 2 像素。后台服务和宿主负载会影响结果，这两次会话只能反映组合改动下的观测差异。
+两轮苹果菜单在预热时均有两次未能在 90 秒内确认展开。计算器第一键包含窗口激活，分别耗时 22.77 秒和 10.01 秒，这些预热耗时均未计入表中。两轮都依次输入 1 到 7，最终读数均为 `1,234,567`。基线通过坐标文件指定显示区，复测自动定位，两个区域的边界相差至多 2 像素。由于后台服务和宿主负载都会带来波动，这两次数据反映的是整批组合改动的综合效果。
 
 ### 键鼠登录与注销
 
@@ -161,7 +183,7 @@ try {
 
 通过 `launchctl print gui/501` 及作业详情确认同一个 Aqua 进程持续运行，审计令牌的登录 UID、有效 UID 均为 501，并有独立的审计会话。Finder 必须在同一审计会话内稳定运行至少 5 秒。注销前依次点击苹果菜单和 Finder 菜单，检查各自的下拉菜单展开、按 Esc 后消失。
 
-注销时记录原审计会话编号和 Aqua 代理、Finder 的 PID。两进程均须退出。直接查询 `gui/501` 返回 112 且明确报告该域不存在时，测试确认原域已消失。26C62 上普通用户域 `user/501` 留存时，查询可能持续返回 125。仅当诊断匹配且本次注销后 `launchd` 依次记录原审计会话的 `cleaning up` 和父域的 `removing child: gui/501` 时，测试才接受 125。查询超时不能证明注销，新图形会话启动会使原移除记录失效。
+注销时记录原审计会话编号和 Aqua 代理、Finder 的 PID，两进程均须退出。直接查询 `gui/501` 返回 112 且明确报告该域不存在时，测试确认原域已消失。26C62 上普通用户域 `user/501` 留存时，查询可能持续返回 125；只有当诊断匹配，且本次注销后 `launchd` 依次记录了原审计会话的 `cleaning up` 和父域的 `removing child: gui/501` 时，测试才接受 125。查询超时不算注销成功，而新图形会话启动也会使原移除记录失效。
 
 完整登录/注销测试中，新 SecurityAgent 启动后，返回的密码框应对测试字符和退格产生可逆的像素变化。相同分辨率下，注销后的登录页可能从 2 倍缩放切换到 1 倍。测试分别检查两种布局，要求在同一位置看到输入变化和退格后的恢复。输入检查后再次确认原域已消失。最后目视检查各阶段截图，排除黑屏、过渡动画和残留登录页。该交互检查不属于 60 秒启动验收。
 
@@ -195,7 +217,7 @@ Windows 管理光标位置。WSM 从最大 256×256 的 BGRA8 光标层读取 IO
 | 联合路径 | `reims_to_dxgi` 连续三帧将 321×241 的 Vulkan 回读结果送至 DXGI 并比对后缓冲 |
 | 输入与光标 | 验证扩展扫描码、按键和按钮在失焦后释放、带符号滚轮、鼠标捕获、光标更新与隐藏、窗口关闭后拒绝提交 |
 
-日志 `reims-vgpu Vulkan BGRA8 321x241 upload and readback completed` 只证明该尺寸下的 GPU 拷贝已完成。上游虚拟机还会使用专用客体驱动和 Metal bundle。这里的测试没有运行这些驱动，也没有验证客体 Metal 命令解码、真实 WindowServer 合成或图形登录。Vulkan 与 DXGI 之间目前通过 CPU 回读传递像素。
+日志 `reims-vgpu Vulkan BGRA8 321x241 upload and readback completed` 仅代表该尺寸下的 GPU 拷贝已完成。上游虚拟机还会使用专用客体驱动和 Metal bundle；这里的测试没有运行这些驱动，也没有覆盖客体 Metal 命令解码、真实 WindowServer 合成或图形登录。Vulkan 与 DXGI 之间目前通过 CPU 回读传递像素。
 
 ## IOHID 事件队列
 

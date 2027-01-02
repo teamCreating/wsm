@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 mod psynch;
 
 const EAGAIN: i32 = 35;
+const EALREADY: i32 = 37;
 const ETIMEDOUT: i32 = 60;
 const IDLE_WAIT: Duration = Duration::from_micros(MAX_SOURCE_WAIT_US as u64);
 // Host sleeps and GPU completions have no port notification.
@@ -40,6 +41,12 @@ struct Registration {
     port_offset: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+struct WorkInterval {
+    id: u64,
+    flags: u32,
+}
+
 #[derive(Default)]
 struct Thread {
     // Zero denotes the main thread internally. Guest thread IDs start at one.
@@ -50,6 +57,7 @@ struct Thread {
     fixed_priority: bool,
     precedence: i32,
     time_constraint: [u32; 4],
+    work_interval: Option<WorkInterval>,
     exception_ports: Vec<ExceptionPort>,
     mach_wait: Option<Instant>,
     socket_wait: Option<(Instant, Option<net::Socket>)>,
@@ -116,6 +124,7 @@ pub(super) struct Threads {
     workq_open: bool,
     next_workq_scan: Option<Instant>,
     last_id: u64,
+    last_work_interval: u32,
     current: Thread,
     ready: VecDeque<(Thread, ThreadContext)>,
     parked: Vec<Thread>,
@@ -710,6 +719,7 @@ impl DarwinProcess {
             368 => self.workq_kernreturn(a as u32, b, c as u32, d as u32),
             372 => Ok(self.thread_id()),
             478 => self.bsdthread_ctl(a as u32, b, c, d),
+            499 => self.work_interval_ctl(a as u32, b, c, d),
             515 | 516 | 544 => self.ulock(num, a as u32, b, c, d),
             _ => Err(EINVAL),
         };
@@ -721,6 +731,84 @@ impl DarwinProcess {
             Err(errno) => self.set_bsd_err(errno),
         }
         None
+    }
+
+    // Darwin sys/work_interval.h. Non-joinable intervals are bound to the
+    // creating thread and disappear with it. AppKit starts a CA client
+    // interval on the first animated scroll.
+    fn work_interval_ctl(&mut self, op: u32, id: u64, arg: u64, len: u64) -> Result<u64, i32> {
+        const DESTROY: u32 = 2;
+        const NOTIFY: u32 = 3;
+        const CREATE2: u32 = 4;
+        const JOIN: u32 = 5;
+        const CA_CLIENT: u32 = 0x3000_0000;
+
+        let t = &mut self.threads;
+        match op {
+            CREATE2 => {
+                let mut params = [0; 16]; // uint64_t id, mach_port_t port, uint32_t flags
+                if id != 0 || arg == 0 || len < params.len() as u64 {
+                    return Err(EINVAL);
+                }
+                if !self.vm.guest_read_bytes(arg, &mut params) {
+                    return Err(EFAULT);
+                }
+                let flags = u32::from_le_bytes(params[12..].try_into().unwrap());
+                // Joinable intervals require a transferable Mach send right.
+                if !matches!(flags, 0 | CA_CLIENT) {
+                    return Err(ENOTSUP);
+                }
+                if t.current.work_interval.is_some() {
+                    return Err(EALREADY);
+                }
+                // At most one CA client interval per task, even when the
+                // owning thread is asleep or parked in the workqueue.
+                if flags == CA_CLIENT
+                    && t.ready
+                        .iter()
+                        .map(|(thread, _)| thread)
+                        .chain(&t.parked)
+                        .chain(t.waiting.iter().map(|w| &w.thread))
+                        .filter_map(|thread| thread.work_interval)
+                        .any(|wi| wi.flags == CA_CLIENT)
+                {
+                    return Err(EALREADY);
+                }
+                let next = t.last_work_interval.checked_add(1).ok_or(ENOMEM)?;
+                let id = (u64::from(self.ipc.pid()) << 32) | u64::from(next);
+                params[..8].copy_from_slice(&id.to_le_bytes());
+                params[8..12].fill(0); // MACH_PORT_NULL
+                if !self.vm.guest_write_bytes(arg, &params) {
+                    return Err(EFAULT);
+                }
+                t.last_work_interval = next;
+                t.current.work_interval = Some(WorkInterval { id, flags });
+            }
+            NOTIFY => {
+                // The timing samples are advisory. WSM has no host power
+                // regulator, but still checks the full notification and owner.
+                let mut notification = [0; 40];
+                if id == 0 || arg == 0 || len < notification.len() as u64 {
+                    return Err(EINVAL);
+                }
+                if !self.vm.guest_read_bytes(arg, &mut notification) {
+                    return Err(EFAULT);
+                }
+                if t.current.work_interval.map(|wi| wi.id) != Some(id) {
+                    return Err(EINVAL);
+                }
+            }
+            DESTROY => {
+                if arg != 0 || t.current.work_interval.map(|wi| wi.id) != Some(id) {
+                    return Err(EINVAL);
+                }
+                t.current.work_interval = None;
+            }
+            JOIN if arg != 0 => return Err(EINVAL),
+            JOIN if id == 0 => t.current.work_interval = None, // leave
+            _ => return Err(ENOTSUP),
+        }
+        Ok(0)
     }
 
     fn bsd_semwait(&mut self, [wait, signal, timed, relative, secs, nanos]: [u64; 6]) {

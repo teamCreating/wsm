@@ -21,11 +21,11 @@
 
 表中时间取自登录状态机，行号分别对应 `target/phase5/login24.log`（UTF-16LE）和 `target/phase5/login25.log`（UTF-8）。两个测试最终都为 `FAILED`，超时时 `gui/501` 仍在运行。
 
-**目视复核**。以下链接指向本机 `target/phase5/`，该目录已被 Git 忽略。清理构建产物前保留两份日志与关键帧。
+**目视复核**　以下截图路径相对于本机 `target/phase5/`，文件未纳入版本控制。清理构建产物前请保留两份日志与关键帧。
 
-- [login24 登录页 007000](../target/phase5/login24-frames/wsm-29720-frame-007000.png) 可见金门大桥壁纸、时钟、WSM Test 和空密码框。
-- [login24 桌面 008787](../target/phase5/login24-frames/wsm-29720-frame-008787.png) 与 [末次采样 010079](../target/phase5/login24-frames/wsm-29720-frame-010079.png) 可见右上状态区、`Macintosh HD` 和底部 Dock。左上角缺少苹果图标、Finder 和 File/Edit 等菜单，Dock 多个项目显示禁止符号或问号。Finder 提示用户 `wsmtest` 的主目录位置异常或无法访问。截图中未见协作记录所写的错误码 `-50`，也不能据此认定所有应用图标已正常加载。
-- [login25 弹窗前 008250](../target/phase5/login25-frames/wsm-34632-frame-008250.bmp) 已有 Dock 和状态区，左上仍空白。[末次采样 008526](../target/phase5/login25-frames/wsm-34632-frame-008526.bmp) 可见同一主目录警告。按 [`menu_visible`](../tests/phase5_graphics.rs#L670) 重算 008156、008250、008344、008422、008526 五张 1920×1080 原始 BMP，顶部 27 行的五个分区边缘计数均为 `[0, 0, 0, 0, 0]`。当前门槛为至少三个分区各达到 40，画面与测试判断一致。
+- login24 登录页 007000（`login24-frames/wsm-29720-frame-007000.png`）可见金门大桥壁纸、时钟、WSM Test 和空密码框。
+- login24 桌面 008787（`login24-frames/wsm-29720-frame-008787.png`）与末次采样 010079（`login24-frames/wsm-29720-frame-010079.png`）可见右上状态区、`Macintosh HD` 和底部 Dock。左上角缺少苹果图标、Finder 和 File/Edit 等菜单，Dock 多个项目显示禁止符号或问号。Finder 提示用户 `wsmtest` 的主目录位置异常或无法访问。截图中未见协作记录所写的错误码 `-50`，也不能据此认定所有应用图标已正常加载。
+- login25 弹窗前 008250（`login25-frames/wsm-34632-frame-008250.bmp`）已有 Dock 和状态区，左上仍空白。末次采样 008526（`login25-frames/wsm-34632-frame-008526.bmp`）可见同一主目录警告。按 [`menu_visible`](../tests/phase5_graphics.rs#L670) 重算 008156、008250、008344、008422、008526 五张 1920×1080 原始 BMP，顶部 27 行的五个分区边缘计数均为 `[0, 0, 0, 0, 0]`。当前门槛为至少三个分区各达到 40，画面与测试判断一致。
 
 ## 二、记录 5 遗留问题的处理结果
 

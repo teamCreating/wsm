@@ -51,8 +51,8 @@ loop_x64:
 
 - **地址。** 先用显式映射表实现 16 KiB 客体页，在本机对应四个 4 KiB 宿主页。映射视图还受 Windows 分配粒度约束。仅对可连续映射的窗口使用上述偏移寻址。跨界、别名和写时复制走受检路径。代码缓存按地址空间、PC、执行模式及源页版本索引。写入可执行页的别名或更改映射时撤销相关链接，等所有线程离开旧代码再回收。
 - **宿主调用。** JIT 内部可自定寄存器分工。进出 [Windows x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170) 时保存用到的非易失寄存器，调用前保持 16 字节栈对齐并留 32 字节影子空间。非叶代码按需[注册展开表](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable)。生成页写完再切到可执行并刷新指令缓存。只接管已登记的客体访存故障点。
-- **arm64e。** 按 [Clang 指针认证 ABI](https://clang.llvm.org/docs/PointerAuthentication.html) 让装载器的认证重定位与 PAC、AUT、认证跳转及返回共用签名语义。覆盖正确签名、错密钥、错修饰值、地址变化和认证失败后使用指针的行为。只跑通普通 arm64 无法验收这一层。
-- **原子操作。** 先串行轮转，切换时处理独占保留。并行前验证 LL/SC 的冲突与重试，验证 LSE 的 CAS、LDADD 及成对原子操作。两个任务把同一对象映射到不同地址时仍须相互同步。用消息传递测试检查 acquire、release 与屏障，记录禁止结果和无进展循环。单次计数正确不足以证明内存序。
+- **arm64e。** 按 [Clang 指针认证 ABI](https://clang.llvm.org/docs/PointerAuthentication.html) 让装载器的认证重定位与 PAC、AUT、认证跳转及返回共用签名语义。覆盖正确签名、错密钥、错修饰值、地址变化和认证失败后使用指针的行为，不能只靠跑通普通 arm64 来替代验收。
+- **原子操作。** 先串行轮转，切换时处理独占保留。并行前验证 LL/SC 的冲突与重试，验证 LSE 的 CAS、LDADD 及成对原子操作。两个任务把同一对象映射到不同地址时仍须相互同步。用消息传递测试检查 acquire、release 与屏障，记录禁止结果和无进展循环——单靠普通计数器结果正确，还验证不了内存序语义。
 - **向量。** 本机 Ryzen 5 5600 有 SSE4.1、AVX2、BMI2 和 FMA，缺少 AVX-512F。先将常用 NEON 整数运算映射到 XMM，浮点逐项核对舍入、NaN、非正规数及异常标志。仅在精度和舍入语义匹配时使用 FMA。按客体实际需求决定 SVE 范围。
 
 ### arm64e 装载与认证
@@ -94,7 +94,7 @@ x64 分派器在查找和编译客体块时切换到宿主 MXCSR，并在执行�
 
 [计时脚本](https://github.com/sunshineinabox/xef/blob/4befbafbac3a3b101c59093360f855ae0194bb76/bench/run.py#L110-L141)测量启动子进程到退出的实际经过时间，包含进程创建、装载与运行时翻译，按负载核对退出码或输出摘要。[汇总逻辑](https://github.com/sunshineinabox/xef/blob/4befbafbac3a3b101c59093360f855ae0194bb76/bench/run.py#L154-L197)默认每项最多三轮，任一轮超过 20 秒即停，取各执行器最短时间。两边样本数可能不同。
 
-同一转译器在短进程启动时落后，在持续计算时领先。这个差异支持将启动与稳态分开验收。上述数据未经本项目复现，也未测 Windows、Darwin 服务或 arm64e，不能据此估算 WSM 的加速倍数。
+同一转译器在短进程启动时落后，在持续计算时领先。这说明冷启动与稳态性能应当分开衡量。需要注意的是，以上数据来自上游 Linux 环境，未在本项目复现，也没有覆盖 Windows、Darwin 服务或 arm64e，因此不能直接套用来估算 WSM 的加速比。
 
 ## 5. 先比正确性，再比时间
 

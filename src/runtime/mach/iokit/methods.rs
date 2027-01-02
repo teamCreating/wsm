@@ -270,7 +270,6 @@ impl DarwinProcess {
         match (node, selector) {
             (KEY_STORE, 0) if count == 0 && n == 0 && cap == 0 && data.is_empty() => {}
             (KEY_STORE, 0x54) if n == 0 && data.is_empty() => {
-                eprintln!("[wsm] AKS request op={:?} size={:?}", input.first(), input.get(3));
                 let [0x1a, 0, address, 10] = input.as_slice() else {
                     return Err(UNSUPPORTED);
                 };
@@ -297,12 +296,26 @@ impl DarwinProcess {
                     return Err(0xe00002db);
                 }
             }
-            // The persistent directory-backed Data slice is unencrypted.
-            // APFS asks for a u64 record count by zero-based volume index.
+            // APFSVolumeListUUIDsOfUnlockRecords first requests the count,
+            // then the UUIDs for the same zero-based volume slot. Model the
+            // host-mounted Data directory as one virtual APFS disk user.
+            // An empty list would start first-user SEP enrollment on 26C62.
+            // Data is unencrypted. No user key, unlock or verification
+            // operation is provided here; login is handled by opendirectoryd.
             (DATA_CONTAINER, 0x37)
                 if kind == 0 && count == 0 && n == 0 && cap == 8 && data == [0; 4] =>
             {
-                bytes.extend(0u64.to_le_bytes());
+                bytes.extend(1u64.to_le_bytes());
+            }
+            (DATA_CONTAINER, 0x0e)
+                if kind == 0
+                    && count == 0
+                    && n == 0
+                    && cap == 24
+                    && data == [0, 0, 0, 0, 1, 0, 0, 0] =>
+            {
+                bytes.extend(1u64.to_le_bytes());
+                bytes.extend(data_volume_uuid(&self.vfs.data_dir));
             }
             (APFS_CONTAINER, 0) if kind == 0 && count == 0 && n == 0 && cap == 4 => {
                 // APFSVolumeCreate supplies a UUID, optional reserve/quota,

@@ -450,6 +450,55 @@ fn empty_index() -> FirmwareIndex {
     local_index(FsMetaIndex { entries: vec![] }.to_bytes()).unwrap()
 }
 
+const LIBRARY_DEFAULTS: [&str; 2] = ["/Library/User Pictures", "/Library/User Template"];
+
+fn installed_default_path(path: &str) -> bool {
+    path.starts_with("/private/etc")
+        || LIBRARY_DEFAULTS.iter().any(|root| {
+            path.strip_prefix(root)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        })
+}
+
+// The installer normally populates these trees on Data. ContactsUI enumerates
+// the stock pictures and DirectoryTools copies the home skeleton from here.
+fn installed_defaults(index: &FirmwareIndex, rootfs: &Path, data: &Path) -> Vec<FsMetaEntry> {
+    const TEMPLATE: &str = "/System/Library/Templates/Data";
+    let mut entries = Vec::new();
+    for installed in LIBRARY_DEFAULTS {
+        let source = format!("{TEMPLATE}{installed}");
+        let Some(start) = index.find(&source) else {
+            continue;
+        };
+        if !index.get(start).is_some_and(|entry| entry.is_dir())
+            || index.find(installed).is_some()
+            || !checked_child(rootfs, &installed[1..])
+                .is_ok_and(|path| matches!(path.try_exists(), Ok(false)))
+        {
+            continue;
+        }
+        let prefix = format!("{source}/");
+        for i in start..index.len() {
+            let path = index.path(i).unwrap();
+            if !path.starts_with(&source) {
+                break;
+            }
+            if i != start && !path.starts_with(&prefix) {
+                continue;
+            }
+            let mut entry = index.get(i).unwrap().clone();
+            entry.guest_path = path[TEMPLATE.len()..].to_string();
+            if entry.is_dir() {
+                entry.host_rel_path.clear();
+            }
+            entries.push(entry);
+        }
+    }
+    entries.extend(etc_defaults(index, rootfs, data));
+    entries.sort_unstable_by(|a, b| a.guest_path.cmp(&b.guest_path));
+    entries
+}
+
 // Project the installer's PAM policy, CA bundle and default timezone link for a
 // fresh system. Keep the original link so the guest can select its zoneinfo
 // database and ICU can read the timezone name without scanning every zone.
@@ -545,7 +594,7 @@ impl GuestVfs {
             .map_err(|err| format!("resolve Data directory: {err}"))?
             .unwrap_or_else(|| runtime_dir.join("Data"));
         let cache_dir = runtime_dir.join("cache");
-        let policy = etc_defaults(&index, &rootfs_dir, &data_dir);
+        let policy = installed_defaults(&index, &rootfs_dir, &data_dir);
         let next_dynamic_ino = (index.len() + policy.len()) as u64 + 1_000_000;
         let catalog_time = fs::metadata(runtime_dir.join("fsmeta.bin"))
             .and_then(|m| m.modified())
@@ -669,7 +718,7 @@ impl GuestVfs {
         if let Some(i) = self.index.find(path) {
             return Some((i, self.index.get(i)?));
         }
-        if !path.starts_with("/private/etc") {
+        if !installed_default_path(path) {
             return None;
         }
         let i = self
@@ -976,7 +1025,7 @@ impl GuestVfs {
             normalized = normalize_guest_path(canonical_path);
             &normalized
         };
-        if !lookup.starts_with("/private/etc") {
+        if !installed_default_path(lookup) {
             return self.index.symlink_target(lookup).map(str::to_owned);
         }
         let (_, entry) = self.root_entry(lookup)?;
@@ -1557,11 +1606,13 @@ impl GuestVfs {
             }
         }
 
-        if dir == "/private" || dir.starts_with("/private/etc") {
-            for (i, entry) in self.policy.iter().enumerate() {
-                if let Some(name) = entry.guest_path.strip_prefix(&prefix)
-                    && !name.contains('/')
-                {
+        if dir == "/private" || dir == "/Library" || installed_default_path(dir) {
+            let start = self.policy.partition_point(|e| e.guest_path < prefix);
+            for (i, entry) in self.policy.iter().enumerate().skip(start) {
+                let Some(name) = entry.guest_path.strip_prefix(&prefix) else {
+                    break;
+                };
+                if !name.contains('/') {
                     entries.entry(name.into()).or_insert_with(|| GuestDirEntry {
                         name: name.into(),
                         ino: (self.index.len() + i) as u64 + 2,
@@ -1923,6 +1974,98 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|e| e.name == "GPUBundles")
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn setup_resources_are_read_only_and_enumerable_at_installed_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rootfs");
+        let template = "/System/Library/Templates/Data";
+        let mut entries = Vec::new();
+        let mut add = |path: &str, directory: bool| {
+            let host = root.join(&path[1..]);
+            if directory {
+                fs::create_dir_all(host).unwrap();
+            } else {
+                fs::write(host, b"fixture").unwrap();
+            }
+            entries.push(FsMetaEntry {
+                guest_path: path.into(),
+                host_rel_path: path[1..].into(),
+                symlink_target: String::new(),
+                mode: if directory {
+                    S_IFDIR | 0o755
+                } else {
+                    S_IFREG | 0o444
+                },
+                uid: 0,
+                gid: 0,
+                bsd_flags: 0,
+                size: if directory { 0 } else { 7 },
+                xattrs: BTreeMap::new(),
+            });
+        };
+        add("/Library", true);
+        let examples = [
+            ("User Pictures", "Animals", "Owl.heic"),
+            ("User Template", "Non_localized", ".localized"),
+        ];
+        for (folder, category, file) in examples {
+            let base = format!("{template}/Library/{folder}");
+            add(&base, true);
+            add(&format!("{base}/{category}"), true);
+            add(&format!("{base}/{category}/{file}"), false);
+            add(&format!("{base}.bak"), true);
+        }
+        let mut link = entries.last().unwrap().clone();
+        link.guest_path = format!("{template}/Library/User Pictures/Default");
+        link.host_rel_path.clear();
+        link.mode = S_IFLNK | 0o777;
+        link.symlink_target = "Animals/Owl.heic".into();
+        entries.push(link);
+        FsMetaIndex { entries }
+            .write_to_file(tmp.path().join("fsmeta.bin"))
+            .unwrap();
+        let mut vfs = GuestVfs::open(tmp.path()).unwrap();
+        assert_eq!(
+            vfs.stat("/", "/Library/User Pictures/Default", true)
+                .unwrap()
+                .canonical_path,
+            "/Library/User Pictures/Animals/Owl.heic"
+        );
+        for (folder, category, file) in examples {
+            let mut path = "/Library".to_string();
+            for name in [folder, category, file] {
+                let listing = vfs.read_dir(&path).unwrap();
+                let child = listing.iter().find(|e| e.name == name).unwrap();
+                path.push('/');
+                path.push_str(name);
+                let st = vfs.stat_canonical(&path).unwrap();
+                assert_eq!(child.ino, st.ino);
+                assert_eq!(child.d_type, mode_to_dtype(st.mode));
+                assert_eq!(vfs.path_for_dev_ino(st.dev, st.ino), Some(path.as_str()));
+                assert!(vfs.data_overlay_host_path(&path).is_none());
+            }
+            let alias = vfs.stat_canonical(&path).unwrap();
+            let source = vfs.stat_canonical(&format!("{template}{path}")).unwrap();
+            assert_ne!(alias.ino, source.ino);
+            assert_eq!(alias.host_path, source.host_path);
+            assert_eq!(fs::read(alias.host_path.unwrap()).unwrap(), b"fixture");
+            assert_eq!(
+                vfs.stat_canonical(&format!("/Library/{folder}.bak"))
+                    .unwrap_err(),
+                2
+            );
+        }
+        fs::create_dir_all(root.join("Library/User Pictures")).unwrap();
+        let mut installed = GuestVfs::open(tmp.path()).unwrap();
+        assert_eq!(
+            installed
+                .stat_canonical("/Library/User Pictures/Animals")
+                .unwrap_err(),
+            2
         );
     }
 
